@@ -1,6 +1,7 @@
 # Upstream Contribution: `shared-tensor-filter-key` for the EdgeTPU Subplugin
 
-- Status: Implemented on the local feature branch; upstream submission pending
+- Status: Implemented and reviewed on the local feature branch; ready for
+  upstream submission after the test-coverage note below; not pushed
 - Target project: NNStreamer
 - Related: [RFC 0001](../rfc/0001-phase1-detection-frames.md),
   [ADR 0001](../adr/0001-one-pipeline-per-camera.md),
@@ -27,6 +28,63 @@ NNStreamer and should be submitted upstream.
   pipelines per process can avoid duplicate model loads and duplicate device
   contexts.
 - The change is local to the subplugin plus tests and documentation.
+
+## Submission readiness
+
+Reviewed on 2026-12-12:
+
+- Branch: `feature/edgetpu-shared-tensor-filter-key`.
+- Commit: `bc02a65d`, based on upstream `526d59de`.
+- Author and `Signed-off-by` are both `zebaretta <ze.baretta@gmail.com>`; the
+  DCO check passes and `git show --check bc02a65d` is clean.
+- `clang-format-21 --dry-run --Werror` passes on the changed C++ files inside
+  `tools/docker/EdgeTpuBuild`. The Dockerfile builds successfully.
+- The target tests pass sequentially on the USB Coral:
+
+  ```text
+  1/3 nnstreamer:unittest_filter_common       OK   0.79s
+  2/3 nnstreamer:unittest_filter_shared_model OK   2.83s
+  3/3 nnstreamer:unittest_edgetpu             OK  26.79s
+  Ok: 3  Fail: 0
+  ```
+
+- Files in the patch: `tensor_filter_edgetpu.cc`, the EdgeTPU unit tests and
+  their Meson timeout, the shared-model paragraph in
+  `Documentation/writing-subplugin-tensor-filter.md`, and the reproducible
+  `tools/docker/EdgeTpuBuild` environment.
+
+Open items before submission:
+
+- NNStreamer asks for at least as many new negative tests as positive ones.
+  The current patch adds six positive tests and two negative tests
+  (`differentModelNotShared_n`, `differentDeviceTypeNotShared_n`). Consider
+  adding negative cases for a different key not sharing, a missing model
+  failing without registering an entry, an invalid custom property with a
+  shared key, and the reversed dummy/USB device order. Add them in a new
+  DCO-signed commit; do not amend `bc02a65d` after it is published.
+- The commit body paragraphs are 278, 231, and 176 columns. Reflow them to
+  about 72 columns when preparing the final branch. Do not amend the commit if
+  it has already been pushed. Suggested message:
+
+  ```text
+  [Filter/EdgeTPU] Implement shared-tensor-filter-key
+
+  Share one loaded model, EdgeTPU context, and interpreter between the
+  tensor_filter instances that use the same shared-tensor-filter-key. The
+  shared object owns the model, context, and interpreter. Invocations are
+  serialized with a mutex because a TFLite interpreter is stateful.
+
+  Instances with a different model path or device type fall back to a private
+  model instead of sharing the wrong one. The last instance releases the
+  shared object. Keep the existing private-model path and dummy device mode
+  unchanged.
+
+  Add lifecycle, restart, concurrent invoke, and USB sharing tests, update the
+  subplugin documentation, and add the Docker build environment used to build
+  and test the subplugin.
+
+  Signed-off-by: zebaretta <ze.baretta@gmail.com>
+  ```
 
 ## Current behavior
 
@@ -122,23 +180,23 @@ not to share. Mirror that behavior and log clearly.
 
 ## Tests
 
-Add tests to the NNStreamer test suite, not only to Pharus:
+Tests added in `tests/nnstreamer_filter_edgetpu/unittest_edgetpu.cc`:
 
-1. Two EdgeTPU filters with the same key and model share one model
-   representation.
-2. Two filters with the same key but different models do not share and log a
-   warning.
-3. Two filters with different device types do not share.
-4. Stopping one pipeline does not invalidate the other pipeline's interpreter.
-5. Stopping the last pipeline releases the shared model.
-6. Concurrent invocations from two pipelines return correct, non-crossed
-   results.
-7. A pipeline restart does not leak model references or deadlock.
-8. `device_type=dummy` still works, with or without a key.
+| Case | Covers |
+|---|---|
+| `sameKeySharesModel` | Two dummy instances share one representation; the first close keeps it, the last close releases it. |
+| `differentModelNotShared_n` | Same key, different models fall back to private models and log a warning. |
+| `differentDeviceTypeNotShared_n` | USB and dummy with the same key do not share. |
+| `restartWhileShared` | 20 restarts keep the other instance's interpreter valid. |
+| `restartReleasesModel` | The last close releases the entry for a fresh open. |
+| `concurrentInvoke` | Two threads on the shared interpreter get their own results. |
+| `usbSameKeySharesModel` | Sharing on a real USB Coral; skips cleanly without one. |
+| `usbRestart` | Release and reacquire on a real USB Coral; skips cleanly without one. |
 
-The tests should run on the target with a real USB Coral for at least the
-sharing and restart cases. The remaining lifecycle tests can use the dummy
-path where possible.
+The existing negative custom-property tests now skip when a USB device is
+available, because `device_type:usb` is no longer guaranteed to fail there.
+Only the USB cases need hardware; the lifecycle and concurrency cases use
+`device_type:dummy`.
 
 ## Upstreaming notes
 
@@ -154,17 +212,91 @@ path where possible.
 - Be ready for maintainers to prefer a shared EdgeTPU/TFLite helper refactor;
   the behavior and tests matter more than the exact internal structure.
 
+## Build and test the branch
+
+On the machine that carries the local branch:
+
+```bash
+git format-patch -1 bc02a65d
+```
+
+On a clean NNStreamer checkout, apply the patch and build:
+
+```bash
+git am 0001-Filter-EdgeTPU-Implement-shared-tensor-filter-key.patch
+meson setup build -Denable-edgetpu=true -Dprefix=/usr
+ninja -C build
+meson test -C build unittest_edgetpu unittest_filter_shared_model unittest_filter_common
+sudo ninja -C build install
+sudo ldconfig
+```
+
+`libtensorflow-lite-dev` on Ubuntu may not ship a `tensorflow-lite.pc`.
+`tools/docker/EdgeTpuBuild/Dockerfile` creates one; do the same if
+`meson setup` cannot find TensorFlow Lite. The Docker image is also the
+reproducible build and format-check environment:
+
+```bash
+docker build -t nnstreamer-edgetpu-build tools/docker/EdgeTpuBuild
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  --group-add "$(getent group plugdev | cut -d: -f3)" \
+  -e HOME=/tmp -v "$PWD:/work" -w /work \
+  nnstreamer-edgetpu-build bash
+```
+
+Add `--privileged -v /dev/bus/usb:/dev/bus/usb` when the container needs the
+Coral. Do not push to the upstream `nnstreamer` remote; push to a fork only
+when explicitly asked.
+
+## Pull request draft
+
+Title:
+
+```text
+[Filter/EdgeTPU] Implement shared-tensor-filter-key
+```
+
+Body:
+
+```text
+The shared-tensor-filter-key property already exists for every tensor_filter
+subplugin. The TensorFlow Lite subplugin implements the shared-model lifecycle,
+but the EdgeTPU subplugin opens a device and builds an interpreter per
+instance.
+
+Make the EdgeTPU subplugin use the shared-model helpers. The shared object owns
+the loaded model, the EdgeTPU context, and the interpreter. Invocations are
+serialized through a mutex because a TensorFlow Lite interpreter is stateful.
+The last instance releases the shared object.
+
+Instances with a different model path or device type fall back to a private
+model and log a warning instead of sharing the wrong model. The private-model
+path and device_type=dummy are unchanged.
+
+Tests cover lifecycle, restart, concurrent invocation, model/device mismatch,
+and the USB Coral sharing and restart cases. They skip cleanly when no device
+is present. The patch also adds tools/docker/EdgeTpuBuild for a reproducible
+build and test environment.
+
+Self evaluation:
+1. Build test: Passed
+2. Run test: Passed
+```
+
 ## Pharus integration
 
 The patch is carried on NNStreamer branch
 `feature/edgetpu-shared-tensor-filter-key`, commit `bc02a65d` based on
-`526d59de`. Build NNStreamer from source and install the resulting subplugin
-and decoder libraries on the target.
+`526d59de`. The target has NNStreamer 2.7.2 built from this branch and
+installed under `/usr`, so `gst-inspect-1.0 tensor_filter` reports 2.7.2 with
+the shared-key property.
 
 The Pharus tests cover two pipelines sharing a key on the CPU and Coral, real
-RTSP loopback sources, and reconnect numbering. Keep the D5b single-pipeline
-fallback working until the change is merged and packaged. Once it is upstream,
-remove the local patch and update
+RTSP loopback sources, reconnect numbering, and the contention and sustained
+runs in [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md). Keep
+the D5b single-pipeline fallback working until the change is merged and
+packaged. Once it is upstream, remove the local patch and update
 [ADR 0001](../adr/0001-one-pipeline-per-camera.md).
 
 ## Decision tree
