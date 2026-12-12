@@ -26,6 +26,7 @@ Share the Coral USB Accelerator with WSL and attach it via usbipd-win.
 Options:
   --status        Show Coral state in Windows and WSL, then exit
   --reset         Detach and re-attach (use after firmware upload or if it hangs)
+  --rebind        Force an unbind and rebind before attaching (UAC prompt)
   --busid BUSID   Target a specific usbipd bus ID instead of auto-detecting
   --no-bind       Do not request Windows elevation to share the device
   -h, --help      Show this help
@@ -33,6 +34,10 @@ Options:
 The first run for a given Coral USB ID may show a Windows UAC prompt to bind
 the device. Bindings persist across reboots. A cold Coral appears as
 1a6e:089a; after libedgetpu uploads firmware it re-enumerates as 18d1:9302.
+
+If the bus ID changes or usbipd reports "Device in error state", the script
+re-detects the Coral and retries. A persistent error state may prompt for a
+force rebind (UAC), or require unplugging and replugging the device.
 EOF
 }
 
@@ -73,40 +78,63 @@ usbipd_list() {
   "$USBIPD" list 2>/dev/null | tr -d '\r'
 }
 
-find_coral() {
+find_coral_auto() {
   local out best
   out=$(usbipd_list) || die "failed to run usbipd list"
-  if [[ -n "$BUSID_OVERRIDE" ]]; then
-    best=$(awk -v b="$BUSID_OVERRIDE" '
-      $1 == b && $2 ~ /^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$/ {
-        state = "Unknown"
-        if ($0 ~ /Not shared[[:space:]]*$/) state = "Not shared"
-        else if ($0 ~ /Attached[[:space:]]*$/) state = "Attached"
-        else if ($0 ~ /Shared[[:space:]]*$/) state = "Shared"
-        print $1, $2, state
+  best=$(awk '
+    $1 ~ /^[0-9]+-[0-9]+$/ && $2 ~ /^(18d1:9302|1a6e:089a)$/ {
+      state = "Unknown"
+      if ($0 ~ /Not shared[[:space:]]*$/) state = "Not shared"
+      else if ($0 ~ /Attached[[:space:]]*$/) state = "Attached"
+      else if ($0 ~ /Shared[[:space:]]*$/) state = "Shared"
+      line = $1 " " $2 " " state
+      if ($2 == "18d1:9302") {
+        print line
+        found = 1
         exit
-      }' <<<"$out")
-  else
-    best=$(awk '
-      $1 ~ /^[0-9]+-[0-9]+$/ && $2 ~ /^(18d1:9302|1a6e:089a)$/ {
-        state = "Unknown"
-        if ($0 ~ /Not shared[[:space:]]*$/) state = "Not shared"
-        else if ($0 ~ /Attached[[:space:]]*$/) state = "Attached"
-        else if ($0 ~ /Shared[[:space:]]*$/) state = "Shared"
-        line = $1 " " $2 " " state
-        if ($2 == "18d1:9302") {
-          print line
-          found = 1
-          exit
-        }
-        if (boot == "") boot = line
       }
-      END {
-        if (!found && boot != "") print boot
-      }' <<<"$out")
-  fi
+      if (boot == "") boot = line
+    }
+    END {
+      if (!found && boot != "") print boot
+    }' <<<"$out")
   [[ -n "$best" ]] || return 1
   printf '%s\n' "$best"
+}
+
+find_coral() {
+  local out best
+  if [[ -z "$BUSID_OVERRIDE" ]]; then
+    find_coral_auto
+    return
+  fi
+
+  out=$(usbipd_list) || die "failed to run usbipd list"
+  best=$(awk -v b="$BUSID_OVERRIDE" '
+    $1 == b && $2 ~ /^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$/ {
+      state = "Unknown"
+      if ($0 ~ /Not shared[[:space:]]*$/) state = "Not shared"
+      else if ($0 ~ /Attached[[:space:]]*$/) state = "Attached"
+      else if ($0 ~ /Shared[[:space:]]*$/) state = "Shared"
+      print $1, $2, state
+      exit
+    }' <<<"$out")
+  [[ -n "$best" ]] || return 1
+  printf '%s\n' "$best"
+}
+
+# Wait for any Coral to appear, even when --busid named a stale bus ID.
+wait_coral_auto() {
+  local timeout="$1" line deadline
+  deadline=$((SECONDS + timeout))
+  while (( SECONDS < deadline )); do
+    if line=$(find_coral_auto); then
+      printf '%s\n' "$line"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
 }
 
 wsl_coral_node() {
@@ -173,27 +201,115 @@ bind_device() {
   fi
 }
 
+ps_quote() {
+  printf "'%s'" "${1//\'/\'\'}"
+}
+
+force_rebind_device() {
+  local busid="$1" win ps_script encoded rc=0
+  if ((NO_BIND)); then
+    return 1
+  fi
+  win=$(wslpath -w "$USBIPD")
+  # The PowerShell variables below must reach the generated script unchanged.
+  # shellcheck disable=SC2016
+  ps_script=$(
+    printf '$ErrorActionPreference = "Continue"\n'
+    printf '$usbipd = %s\n' "$(ps_quote "$win")"
+    printf '& $usbipd unbind --busid %s 2>&1 | Out-Null\n' "$(ps_quote "$busid")"
+    printf '& $usbipd bind --force --busid %s 2>&1 | Out-Null\n' "$(ps_quote "$busid")"
+    printf 'exit $LASTEXITCODE\n'
+  )
+  encoded=$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+  say "Force-rebinding Coral at bus $busid (approve the Windows UAC prompt)..."
+  if ! powershell.exe -NoProfile -Command "\$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-EncodedCommand',$(ps_quote "$encoded")) -Verb RunAs -Wait -PassThru; exit \$p.ExitCode" >/dev/null 2>&1; then
+    rc=1
+  fi
+  return "$rc"
+}
+
 attach_device() {
-  local busid="$1" out
-  say "Attaching bus $busid to WSL..."
-  if ! out=$("$USBIPD" attach --wsl --busid "$busid" 2>&1); then
-    out=${out//$'\r'/}
-    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
-    die "usbipd attach failed"
-  fi
-  if ! wait_wsl_device; then
-    die "device is attached in Windows but did not appear in WSL"
-  fi
+  local busid="$1" out line b v s node attempt
+  local attempts="${CORAL_USBIP_ATTACH_RETRIES:-6}"
+  local rebind_tried=0
+
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    say "Attaching bus $busid to WSL (attempt $attempt/$attempts)..."
+    if out=$("$USBIPD" attach --wsl --busid "$busid" 2>&1); then
+      out=${out//$'\r'/}
+      [[ -n "$out" ]] && printf '%s\n' "$out"
+      if wait_wsl_device; then
+        return 0
+      fi
+      say "Coral is attached in Windows but has not appeared in WSL."
+    else
+      out=${out//$'\r'/}
+      [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    fi
+
+    line=$(find_coral_auto || true)
+    if [[ -n "$line" ]]; then
+      read -r b v s <<<"$line"
+      if [[ "$b" != "$busid" ]]; then
+        say "Coral now enumerates at bus $b (was $busid)."
+        busid=$b
+        BUSID_OVERRIDE=''
+      fi
+      if [[ "$s" == "Attached" ]]; then
+        if node=$(wsl_coral_node); then
+          say "WSL device: ${node%% *} (${node#* })"
+          return 0
+        fi
+        say "Coral is attached in Windows but not visible in WSL; detaching before retrying."
+        "$USBIPD" detach --busid "$b" >/dev/null 2>&1 || true
+        sleep 1
+      fi
+    fi
+
+    if ((!rebind_tried && !NO_BIND)) && [[ "$out" == *"error state"* ]]; then
+      rebind_tried=1
+      say "usbipd reports the Coral is in a Windows error state."
+      if force_rebind_device "$busid"; then
+        say "Force-rebind completed; waiting for the Coral to reappear..."
+        if line=$(wait_coral_auto 20); then
+          read -r b v s <<<"$line"
+          busid=$b
+          BUSID_OVERRIDE=''
+          continue
+        fi
+      fi
+    fi
+    sleep 1
+  done
+
+  cat >&2 <<EOF
+usbipd attach failed for bus $busid.
+
+If usbipd reports "Device in error state", Windows has no usable driver for the
+Coral (often CM_PROB_FAILED_INSTALL, code 28). Unplug and replug the Coral, or
+run these commands from an elevated Windows prompt:
+
+  usbipd unbind --busid $busid
+  usbipd bind --force --busid $busid
+
+Then retry: coral-usbip
+EOF
+  die "usbipd attach failed"
 }
 
 ensure_device() {
   local line b v s node
   line=$(find_coral || true)
+  if [[ -z "$line" && -n "$BUSID_OVERRIDE" ]]; then
+    say "Coral is not at bus $BUSID_OVERRIDE; searching for it again..."
+    BUSID_OVERRIDE=''
+    line=$(find_coral_auto || true)
+  fi
   [[ -n "$line" ]] || die "Coral not found; check the USB cable and run: usbipd list"
   read -r b v s <<<"$line"
   if [[ "$s" == "Not shared" ]]; then
     bind_device "$b" "$v"
-    line=$(find_coral || true)
+    line=$(find_coral_auto || true)
     [[ -n "$line" ]] || die "Coral disappeared after bind"
     read -r b v s <<<"$line"
   fi
@@ -220,6 +336,11 @@ ensure_device() {
 reset_device() {
   local line b v s node
   line=$(find_coral || true)
+  if [[ -z "$line" && -n "$BUSID_OVERRIDE" ]]; then
+    say "Coral is not at bus $BUSID_OVERRIDE; searching for it again..."
+    BUSID_OVERRIDE=''
+    line=$(find_coral_auto || true)
+  fi
   [[ -n "$line" ]] || die "Coral not found; nothing to reset"
   read -r b v s <<<"$line"
   if [[ "$s" == "Attached" ]]; then
@@ -227,17 +348,16 @@ reset_device() {
     "$USBIPD" detach --busid "$b" >/dev/null 2>&1 || true
   fi
   sleep 3
-  line=''
-  for _ in {1..20}; do
-    line=$(find_coral || true)
-    [[ -n "$line" ]] && break
-    sleep 0.5
-  done
+  line=$(wait_coral_auto 10 || true)
   [[ -n "$line" ]] || die "Coral did not reappear after detach"
   read -r b v s <<<"$line"
+  if [[ -n "$BUSID_OVERRIDE" && "$b" != "$BUSID_OVERRIDE" ]]; then
+    say "Coral re-enumerated at bus $b (was $BUSID_OVERRIDE)."
+    BUSID_OVERRIDE=''
+  fi
   if [[ "$s" == "Not shared" ]]; then
     bind_device "$b" "$v"
-    line=$(find_coral || true)
+    line=$(find_coral_auto || true)
     [[ -n "$line" ]] || die "Coral disappeared after bind"
     read -r b v s <<<"$line"
   fi
@@ -254,9 +374,54 @@ reset_device() {
   fi
 }
 
+rebind_device() {
+  local line b v s node
+  if ((NO_BIND)); then
+    die "--rebind needs Windows elevation; drop --no-bind"
+  fi
+  line=$(find_coral || true)
+  if [[ -z "$line" && -n "$BUSID_OVERRIDE" ]]; then
+    say "Coral is not at bus $BUSID_OVERRIDE; searching for it again..."
+    BUSID_OVERRIDE=''
+    line=$(find_coral_auto || true)
+  fi
+  [[ -n "$line" ]] || die "Coral not found; nothing to rebind"
+  read -r b v s <<<"$line"
+
+  if [[ "$s" == "Attached" ]]; then
+    "$USBIPD" detach --busid "$b" >/dev/null 2>&1 || true
+    sleep 1
+  fi
+  force_rebind_device "$b" || die "force rebind failed or the UAC prompt was cancelled"
+
+  line=$(wait_coral_auto 20) || die "Coral did not reappear after rebind"
+  read -r b v s <<<"$line"
+  BUSID_OVERRIDE=''
+
+  if [[ "$s" == "Not shared" ]]; then
+    bind_device "$b" "$v"
+    line=$(find_coral_auto || true)
+    [[ -n "$line" ]] || die "Coral disappeared after bind"
+    read -r b v s <<<"$line"
+  fi
+
+  if [[ "$s" == "Attached" ]]; then
+    if node=$(wsl_coral_node); then
+      say "Coral already attached at ${node%% *}"
+      return
+    fi
+  fi
+  attach_device "$b"
+}
+
 show_status() {
   local line='' b='' v='' s='' node
   line=$(find_coral || true)
+  if [[ -z "$line" && -n "$BUSID_OVERRIDE" ]]; then
+    say "Coral is not at bus $BUSID_OVERRIDE; searching for it again..."
+    BUSID_OVERRIDE=''
+    line=$(find_coral_auto || true)
+  fi
   if [[ -z "$line" ]]; then
     say "Windows: Coral not found"
   else
@@ -284,6 +449,10 @@ main() {
         mode=reset
         shift
         ;;
+      --rebind)
+        mode=rebind
+        shift
+        ;;
       --busid)
         [[ $# -ge 2 && -n "$2" ]] || die "--busid requires a value"
         BUSID_OVERRIDE=$2
@@ -308,6 +477,7 @@ main() {
   case "$mode" in
     status) show_status ;;
     reset) reset_device ;;
+    rebind) rebind_device ;;
     ensure) ensure_device ;;
   esac
 }
