@@ -27,7 +27,9 @@ Support three detector configurations through one setting, `[detector]`:
 | `cpu` | not allowed | `framework=tensorflow-lite` | Development, demos, strangers |
 
 - `device` is only valid with `backend = "edgetpu"`, and defaults to `usb`.
-- All cameras use one detector configuration, so one model instance is shared
+- All cameras use one detector configuration and share one Coral
+  device/context. Whether NNStreamer also shares one model interpreter depends
+  on the subplugin and is measured by Spike 0001
   ([ADR 0001](0001-one-pipeline-per-camera.md)).
 - The EdgeTPU backend needs an EdgeTPU-compiled model. The CPU backend needs the
   plain (non-EdgeTPU) version of the same model, because the compiled model

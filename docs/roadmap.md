@@ -88,3 +88,4 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | G2 | Demo GIF or short video in the README | Needs a working M2 | Record the sample clip with saved frames |
 | G3 | Custom Rust GStreamer plugins: fair N-to-1 `roundrobin` and route-based 1-to-N `streamrouter` | Solves a problem Phase 1 does not have | Build as a generic, standalone crate with its own tests. A good showcase once Phase 1 is done |
 | G4 | A TFLite-based Rust detector without NNStreamer | Last resort | Only if the shared detector cannot be made to work |
+| G5 | Upstream `shared-tensor-filter-key` support for the NNStreamer EdgeTPU subplugin | Needed only if independent pipelines cannot share the Coral | Patch the subplugin, add lifecycle/concurrency tests, and submit a PR; see [the contribution note](contributions/nnstreamer-shared-edgetpu.md) |

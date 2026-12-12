@@ -13,8 +13,9 @@ Frigate's features. Everything beyond saving detection frames is listed in the
 
 Phase 1 is in the design stage. The repository contains the specification, the
 decision records, and the plan for the first spike. Implementation starts after
-the RFC is approved. The first technical question, whether one detector can be
-shared by several pipelines, is answered by
+the RFC is approved. The first technical question is whether several pipelines
+can share the USB Coral, and whether NNStreamer actually shares a model
+interpreter between them. It is answered by
 [Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md).
 
 ## What Phase 1 does
@@ -26,10 +27,12 @@ RTSP camera or video file
           yes ─► draw boxes ─► JPEG ─► detections/<camera-id>/frame00000001.jpg
 ```
 
-- One pipeline per camera. A failing camera reconnects without touching the
-  others.
-- One detector shared by all cameras. USB Coral by default, PCI as an option,
-  and a CPU backend so anyone can run it without hardware.
+- Primary topology: one pipeline per camera, so a failing camera reconnects
+  without touching the others. This is used if Spike 0001 passes; otherwise the
+  fallback is one shared pipeline with stock `funnel` and `streamiddemux`.
+- One Coral device shared by all cameras. USB by default, PCI as an option, and
+  a CPU backend so anyone can run it without hardware. Whether NNStreamer also
+  shares one model interpreter is measured by the spike.
 - Native NNStreamer components for detection, box drawing, gating, and saving.
 
 ## Planned layout
@@ -61,6 +64,7 @@ docs/
 - [ADR 0004: Detector Backends and Hardware](docs/adr/0004-detector-backends-and-hardware.md)
 - [ADR 0005: Saved-Frame Output](docs/adr/0005-saved-frame-output.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
+- [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Roadmap: Possible Later](docs/roadmap.md)
 
 ## Target environment
@@ -89,6 +93,9 @@ Until the disk safeguards from the roadmap exist:
 ## Immediate next steps
 
 1. Run [Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md) on the
-   target. It decides between the per-camera and the single-pipeline topology.
-2. In parallel, start milestone M2 of the RFC: one camera, CPU backend, file
+   target. Check the EdgeTPU subplugin source or logs for actual model sharing,
+   then decide between the per-camera and the single-pipeline topology.
+2. If independent pipelines cannot share the Coral, review the
+   [upstream shared-EdgeTPU patch plan](docs/contributions/nnstreamer-shared-edgetpu.md).
+3. In parallel, start milestone M2 of the RFC: one camera, CPU backend, file
    source.

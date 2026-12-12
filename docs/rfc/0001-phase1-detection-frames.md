@@ -41,7 +41,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 - Read RTSP cameras and `file://` videos, configured in TOML.
 - Detect objects with NNStreamer's `tensor_filter`, using the USB Coral by
   default, PCI as an option, or a CPU backend.
-- Share one detector across all cameras.
+- Share one Coral device/context across all cameras; share one model
+  interpreter too if the backend supports it.
 - Save each frame that has a detection above the threshold as a JPEG with boxes
   drawn, in a per-camera directory.
 - Guarantee by construction that a detection is never attributed to the wrong
@@ -71,8 +72,9 @@ Everything below is deferred to the [roadmap](../roadmap.md):
 | D2 | Native NNStreamer components for detection, decoding, gating, and saving | [ADR 0002](../adr/0002-native-nnstreamer-components.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
-| D5 | One pipeline per camera with one shared detector | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Proposed, pending Spike 0001** |
-| D5b | Fallback: one pipeline with stock `funnel` and `streamiddemux` | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | Used only if D5 fails |
+| D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Proposed, pending Spike 0001** |
+| D5c | Patch NNStreamer EdgeTPU subplugin to implement `shared-tensor-filter-key` | [Contribution note](../contributions/nnstreamer-shared-edgetpu.md) | Preferred if D5's device sharing fails |
+| D5b | Fallback: one pipeline with stock `funnel` and `streamiddemux` | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | Used only if D5 and D5c fail |
 
 ## 4. Architecture
 
@@ -105,7 +107,7 @@ Everything below is deferred to the [roadmap](../roadmap.md):
  │  │      ┌───────────────────────────────────────┴──────────┐            │
  │  │      ▼                                                  ▼            │
  │  │  preprocess ─► tensor_filter ─► tee               video queue        │
- │  │   (model size)  (shared detector)  │                    │            │
+ │  │   (model size)  (shared Coral)     │                    │            │
  │  │                          ┌─────────┴─────────┐          │            │
  │  │                          ▼                   ▼          │            │
  │  │                   tensor_decoder        raw detections  │            │
@@ -121,7 +123,7 @@ Everything below is deferred to the [roadmap](../roadmap.md):
  │  │                          tensor_decoder ─► jpegenc ─► multifilesink  │
  │  └───────────────────────────────────────────────┘                      │
  │                                                                         │
- │  All tensor_filter elements share one model instance (same key).        │
+ │  All tensor_filter elements target the same model and share the Coral.  │
  └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -140,20 +142,25 @@ Properties:
 
 ### 4.3 Fallback topology (D5b): one pipeline
 
-Used only if Spike 0001 shows that the shared detector does not work on the
-USB Coral. It is the Python POC's topology with its bug fixed:
+Used only if Spike 0001 shows that several pipelines cannot share the USB
+Coral. It is the Python POC's topology with its bug fixed:
 
 - all cameras feed one `funnel`, then one preprocess and `tensor_filter` chain,
   then one `streamiddemux`;
-- each camera's branch stamps its stream-id with the camera ID, using a pad
-  probe;
+- each camera's branch needs a stable stream-id. Stamping it with the camera ID
+  through a pad probe is an unproven detail; if event rewriting is awkward, use
+  the camera's actual stream-id and map it to the tail;
 - each demuxed pad goes to that camera's own tail (decoder, compositor, mux,
   gate, JPEG, file), chosen by `pad.stream_id()`, never by a "current camera"
   variable.
 
-The config, output format, and tail are unchanged. The cost is that reconnecting
-a camera means releasing a `funnel` request pad on a live pipeline.
-[ADR 0001](../adr/0001-one-pipeline-per-camera.md) has the details.
+The config, output format, and tail are unchanged. The cost is dynamic pad
+handling: reconnecting a camera means releasing a `funnel` request pad on a
+live pipeline, and stock `streamiddemux` does not release individual src pads.
+The fallback must keep the camera's tail alive across reconnects and reuse the
+existing demux pad, or reset the shared pipeline. Tail reuse is preferred
+because resetting disturbs every camera. [ADR 0001](../adr/0001-one-pipeline-per-camera.md)
+has the details.
 
 ## 5. Camera Pipeline
 
@@ -216,7 +223,14 @@ gate.src_0
 The template follows the Python POC's native chain, which already ran on the
 target. Changes from the POC: values come from config instead of hard-coded
 strings, the model's output order and the threshold are configured once, the
-frame size is fixed by the pipeline, and the shared detector key is added.
+frame size is fixed by the pipeline, and the model-sharing key is added for
+backends that support it.
+
+Template values are inserted into a GStreamer parse string. URIs, model paths,
+label paths, and output roots must be quoted or escaped by a tested helper; raw
+interpolation breaks on spaces and parser-significant characters. Camera IDs
+are already restricted to a safe character set. Add a template test with a space
+in a path or URI.
 
 ### 5.2 How the stages work
 
@@ -264,27 +278,42 @@ frame size is fixed by the pipeline, and the shared detector key is added.
 | `threshold_percent` | `round(score_threshold * 100)` (for example `60`) |
 | `scores_index` | third number of `output_order` (`0:1:2:3` gives `2`; `3:2:1:0` gives `1`) |
 | `jpeg_quality`, `output_root` | output config |
-| `start_index` | one more than the highest existing file number in the camera's directory, or `0` |
+| `start_index` | one more than the highest existing file number in the camera's directory, or `1` if the directory is empty |
 | `file_pacing` | `identity sync=true ! ` when `uri` starts with `file://`, else empty |
 
 The threshold is set once in the config. It appears twice in the pipeline, in
 `tensor_decoder` (which boxes to draw) and in `tensor_if` (which frames to
-keep), and both values come from the same config entry. `score_threshold` must
-be a multiple of `0.01`, because `tensor_decoder` takes a whole percentage.
+keep), and both values come from the same config entry. `tensor_decoder` takes
+a whole percentage, so the implementation should derive an integer percent
+(for example with `round` and a small epsilon) instead of comparing a parsed
+float to an exact multiple of `0.01`.
 
-## 6. Shared Detector
+Phase 1 hardcodes `tensor_decoder option1=mobilenet-ssd-postprocess`. That is
+appropriate for the POC's model but couples the template to this model family.
+Other decoder modes need a new config field and are out of scope for Phase 1.
 
-All cameras use the same model, framework, and options, so one detector serves
-them. Each camera's `tensor_filter` has the same `shared-tensor-filter-key`, and
-NNStreamer is expected to use one model instance for all of them.
+## 6. Shared Coral Device
+
+All cameras use the same model, framework, and options. Each camera's
+`tensor_filter` includes the same `shared-tensor-filter-key` to request model
+sharing.
+
+Model sharing is not guaranteed. The property exists for every subplugin, but
+the subplugin must implement the shared-model helpers. In the current
+NNStreamer tree the TensorFlow Lite subplugin does, while the EdgeTPU subplugin
+builds its own interpreter. The primary topology needs the pipelines to share
+the EdgeTPU device/context; it does not require a shared interpreter. If the
+key is ignored, each pipeline may load its own model.
 
 - Pharus must be the only process using the Coral.
-- Inference calls are expected to be serialized by the shared instance, so
-  cameras take turns on the detector. At a few cameras and 1 to 5 fps each,
-  this is expected to be well within the Coral's capacity.
-- Whether the property exists, works with the `edgetpu` subplugin, and survives
-  a pipeline restart is what [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
-  checks. If it fails, use the fallback topology (section 4.3).
+- If a shared interpreter is used, cameras contend through its lock. If separate
+  interpreters share the device, contention moves to the device/driver. At a
+  few cameras and 1 to 5 fps each, either case should stay within capacity, but
+  [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md) measures it.
+- The spike records the observed sharing variant: shared interpreter, shared
+  device/context with separate interpreters, or no sharing. If a second
+  pipeline cannot use the device, or results are incorrect, use the fallback
+  topology (section 4.3).
 
 ## 7. Output
 
@@ -335,8 +364,9 @@ loop:
   retrying forever.
 - SIGINT or SIGTERM stops every pipeline cleanly. The last JPEG is flushed.
 
-Restarting one camera releases that pipeline's use of the shared detector. That
-this does not disturb other cameras is checked in the spike.
+Restarting one camera releases that pipeline's use of the shared Coral
+device/context. That this does not disturb other cameras is checked in the
+spike.
 
 ## 9. Configuration
 
@@ -349,7 +379,7 @@ labels = "/models/coco_labels.txt"
 input_width = 300
 input_height = 300
 output_order = "0:1:2:3"       # "locations:classes:scores:count" tensor indexes
-score_threshold = 0.6          # multiple of 0.01
+score_threshold = 0.6          # rendered as a whole percentage for box filtering
 
 [output]
 root = "detections"
@@ -367,7 +397,7 @@ height = 576
 
 [[cameras]]
 id = "demo"
-uri = "file:///samples/street.mp4"
+uri = "file:///absolute/path/to/pharus/samples/street.mp4"
 detect_fps = 2
 width = 1280
 height = 720
@@ -381,10 +411,13 @@ Validation:
   allowed with `edgetpu`;
 - the model and label files are readable and the output root is writable;
 - `output_order` is `0:1:2:3` or `3:2:1:0`;
-- `score_threshold` is in `(0, 1]` and a multiple of `0.01`;
+- `score_threshold` is in `(0, 1]` and maps to an integer percentage after
+  rounding; do not rely on exact floating-point multiples of `0.01`;
 - `detect_fps`, `width`, `height`, `input_width`, `input_height` are positive,
   and `jpeg_quality` is 1 to 100;
-- `loop` is only allowed for `file://` URIs.
+- `loop` is only allowed for `file://` URIs;
+- every URI and path inserted into the pipeline template is parse-safe or
+  passed through the tested quoting helper.
 
 Example files: [`config/pharus.coral-usb.example.toml`](../../config/pharus.coral-usb.example.toml)
 and [`config/pharus.demo-cpu.example.toml`](../../config/pharus.demo-cpu.example.toml).
@@ -419,8 +452,8 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
 - Config parsing and every validation rule.
 - Template rendering: for a sample config, the rendered pipeline string equals
   an expected string (checks `threshold_percent`, `scores_index`,
-  `file_pacing`, and paths).
-- Start index: empty directory gives `0`; directory with `frame00000041.jpg`
+  `file_pacing`, and paths), including a case with a space in a URI or path.
+- Start index: empty directory gives `1`; directory with `frame00000041.jpg`
   gives `42`; unrelated files are ignored.
 - Backoff schedule and reset.
 
@@ -447,24 +480,29 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
 Each milestone ends with something that runs.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
-- **M1: Spike 0001** on the USB Coral. D5 or D5b recorded in ADR 0001. Can run
-  in parallel with M2 and M3. Only M5 depends on it.
+- **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
+  Can run in parallel with M2 and M3. Only M5 depends on it.
 - **M2: One camera, CPU backend, file source.** Config, template, supervisor
   loop without reconnect. First demo: a clip goes in, annotated JPEGs come out.
   Verifies the native chain (section 14, risks 2 to 4).
 - **M3: One camera, USB Coral, RTSP.** Same slice with the `edgetpu` backend.
 - **M4: Supervision.** Reconnect with backoff, stall detection, file looping,
   clean shutdown.
-- **M5: Many cameras.** D5 (one pipeline per camera with the shared detector) or
-  D5b. The identity test passes with two cameras.
+- **M5: Many cameras.** D5 (one pipeline per camera with the shared Coral
+  device/context), D5c (with the upstream EdgeTPU shared-model patch), or D5b.
+  The identity test passes with two cameras.
 - **M6: Demo and polish.** README demo clip or GIF, setup guide, final example
   configs, ADRs moved to Accepted.
 
 ## 14. Risks and Open Questions
 
-1. **Does `shared-tensor-filter-key` work with the `edgetpu` subplugin on the
-   USB Coral?** Confirm with `gst-inspect-1.0 tensor_filter`, then run the
-   spike. If not, use D5b.
+1. **Can several pipelines share the USB Coral, and does
+   `shared-tensor-filter-key` actually share a model?** The property exists for
+   every subplugin, but the current EdgeTPU subplugin does not use the
+   shared-model helpers. Confirm with the target's subplugin source or logs, not
+   only `gst-inspect-1.0 tensor_filter`. Separate interpreters with a shared
+   device/context are acceptable if the spike measures them. If device sharing
+   fails, patch the EdgeTPU subplugin (D5c) or use D5b.
 2. **`tensor_if` checks only the first score.** This is correct only if the
    model outputs detections sorted by score, highest first. The spike checks it
    on the real model. Also verify the POC's `compared-value-option=0,2` form
@@ -495,6 +533,11 @@ Each milestone ends with something that runs.
     the steps once they work (M6).
 11. **Looping a file with real-time pacing.** A flushing seek on EOS must reset
     `identity sync=true` pacing correctly. Check in M4.
+12. **Fallback reconnect and stream-id stamping.** Stock `streamiddemux` does
+    not release one camera's src pad independently; it resets on READY. Stamping
+    a stable stream-id from a pad probe is also unproven. If D5 fails, these
+    become the critical path and need their own design and tests, not just the
+    POC with one bug fixed.
 
 ## 15. Alternatives Considered
 

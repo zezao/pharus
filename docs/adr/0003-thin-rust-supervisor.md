@@ -14,9 +14,9 @@ pipeline does all the media work. Something still has to:
 - link the decoder's video pad, which only exists after the stream is probed;
 - create output directories and choose the first file number;
 - restart a camera that fails, stalls, or reaches the end of a file;
-- host all pipelines in **one process**, because a shared detector instance
-  ([ADR 0001](0001-one-pipeline-per-camera.md)) cannot be shared between
-  processes.
+- host all pipelines in **one process**, because a shared Coral
+  device/context ([ADR 0001](0001-one-pipeline-per-camera.md)) cannot be
+  shared between processes.
 
 GStreamer streaming threads must not be blocked by disk I/O, locks, or other
 slow work. A frame-rate callback that blocks causes dropped frames and stalls.
@@ -29,9 +29,12 @@ nothing else.
 ### Rules
 
 - Rust never maps buffers, reads tensors, or encodes images.
-- The only callback is the `pad-added` closure that links a camera's video pad.
-  It links pads and returns. No callback touches the disk, takes long locks, or
-  blocks.
+- In the primary topology, the only callback is the `pad-added` closure that
+  links a camera's video pad. It links pads and returns. No callback touches the
+  disk, takes long locks, or blocks.
+- The fallback topology needs additional stream-id mapping and reconnect logic.
+  That exception must be designed and tested separately; it does not change the
+  “no blocking media callbacks” rule.
 - Each camera has one supervisor thread (standard library threads). It owns its
   pipeline, waits on its bus, and runs the restart loop. Phase 1 has no async
   runtime and no event channel.

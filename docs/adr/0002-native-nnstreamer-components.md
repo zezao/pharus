@@ -37,7 +37,7 @@ The chain is taken from the Python POC, with these changes:
   startup (see [ADR 0004](0004-detector-backends-and-hardware.md));
 - the saved frame size is fixed with `videoscale`, so the overlay size always
   matches the video;
-- the shared detector key is added
+- the model-sharing key is added for backends that support it
   ([ADR 0001](0001-one-pipeline-per-camera.md)).
 
 ### The threshold
@@ -49,8 +49,9 @@ derived from the same config entry:
   are drawn;
 - `tensor_if` takes a float and decides whether the frame is kept.
 
-The POC set these two separately. Pharus renders both from `score_threshold`,
-which must be a multiple of `0.01`.
+The POC set these two separately. Pharus renders both from `score_threshold`.
+The decoder percentage is derived by rounding, with a small epsilon, rather
+than by testing for an exact floating-point multiple of `0.01`.
 
 ### Known limits of the native gate
 
@@ -66,7 +67,9 @@ which must be a multiple of `0.01`.
 Positive:
 
 - Very little Rust code, and none on the media path.
-- No callbacks on streaming threads, no frame copies, no correlation logic.
+- No per-frame callbacks, no frame copies, no correlation logic. The only
+  streaming-thread callback is the short `pad-added` closure that links the
+  decoder's video pad.
 - Detections and frames are paired by timestamp inside NNStreamer and
   GStreamer, in a chain that already ran on the target.
 - A faster path to a working demo.

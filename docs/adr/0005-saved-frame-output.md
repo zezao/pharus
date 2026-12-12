@@ -37,9 +37,11 @@ with that:
 
 Before each pipeline start, Rust creates `<root>/<camera-id>/` if needed, finds
 the highest existing `frameNNNNNNNN.jpg`, and passes `index = highest + 1` (or
-`0`) to `multifilesink`. This also applies after a reconnect, so numbering
-continues across restarts. It is the only disk work in Rust, and it happens
-before streaming starts.
+`1` when the directory is empty) to `multifilesink`. `multifilesink` uses the
+index as-is for the first file, so starting at `1` produces
+`frame00000001.jpg`, not `frame00000000.jpg`. This also applies after a
+reconnect, so numbering continues across restarts. It is the only disk work in
+Rust, and it happens before streaming starts.
 
 ### No cap, no cooldown
 

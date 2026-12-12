@@ -20,7 +20,7 @@ stall_timeout_seconds = 15
 
 [[cameras]]
 id = "demo"
-uri = "file:///samples/street.mp4"
+uri = "file:///absolute/path/to/pharus/samples/street.mp4"
 detect_fps = 2
 width = 1280
 height = 720

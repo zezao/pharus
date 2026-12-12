@@ -22,23 +22,65 @@ project, and it solves fairness, which a few cameras at a few frames per second
 do not need.
 
 There is a simpler idea. If all pipelines live in one process, NNStreamer's
-`tensor_filter` can share a single model instance between pipelines through
-the `shared-tensor-filter-key` property. Then every camera can have its own
-pipeline, and no routing is needed at all.
+`tensor_filter` has a `shared-tensor-filter-key` property intended to share a
+model representation between filter elements. Then every camera can have its
+own pipeline, and no routing is needed at all.
+
+That sharing is not automatic. The property exists in
+`tensor_filter_common.c`, but a subplugin must call the shared-model helpers to
+use it. In the current NNStreamer tree, the TensorFlow Lite subplugin does
+(`tensor_filter_tensorflow_lite.cc`), while the EdgeTPU subplugin does not:
+`tensor_filter_edgetpu.cc` opens the device and builds its own interpreter
+without referencing the shared-model API.
+
+This leaves two separate questions:
+
+1. Can multiple EdgeTPU `tensor_filter` elements in one process safely share
+   the device/context?
+2. Does a model interpreter actually get shared, or does each pipeline load
+   its own copy?
+
+The primary topology only needs (1) for correctness. It needs (2) for the
+resource and model-loading claims.
 
 ## Decision
 
-Use one `gst::Pipeline` per camera. All cameras run in one process, and their
-`tensor_filter` elements share one detector through the same
+Use one `gst::Pipeline` per camera. All cameras run in one process. Each
+camera's pipeline contains its own `tensor_filter`, so a result cannot leave
+the pipeline that produced it. The intended resource-sharing mechanism is
 `shared-tensor-filter-key`.
 
 This decision is conditional. It becomes Accepted only if Spike 0001 shows
 that, on the USB Coral:
 
-- the property exists and works with the `edgetpu` subplugin;
-- results stay correct when several pipelines share the detector;
+- several pipelines can use the device at the same time;
+- results stay correct in each pipeline;
 - stopping and rebuilding one pipeline does not disturb the others;
 - latency under contention is acceptable.
+
+The spike must also record which sharing variant is real:
+
+- **shared interpreter:** the EdgeTPU subplugin uses the key and all filters
+  share one model representation;
+- **shared device/context, separate interpreters:** each pipeline loads its
+  own model, but they share the EdgeTPU context/device;
+- **no sharing:** the second pipeline cannot use the device.
+
+Accepting the primary topology with separate interpreters is allowed if
+latency, memory, and restart behavior are acceptable. The ADR must then stop
+claiming one shared model instance.
+
+The current EdgeTPU subplugin does not appear to implement the shared-model
+path, so the spike must check actual model-loading behavior rather than only
+checking that the property exists.
+
+If the device itself cannot be shared, the preferred next step is to patch the
+NNStreamer EdgeTPU subplugin so `shared-tensor-filter-key` owns one context and
+one interpreter with serialized invocation. This is a generic upstream
+contribution; the plan is in
+[the NNStreamer shared EdgeTPU contribution note](../contributions/nnstreamer-shared-edgetpu.md).
+The D5b single-pipeline fallback remains the fallback if the patch is not
+available for the target.
 
 ### Ownership rules
 
@@ -60,18 +102,25 @@ camera branch cam2 ─┘                                                       
         each demuxed pad ─► that camera's tail (decoder, compositor, mux, gate, JPEG, file)
 ```
 
-- Each camera branch stamps its stream-id with the camera ID, using a pad probe
-  on its last pad before the `funnel`. The stream-id is a fixed string, not
-  something discovered later.
-- The demux side picks the camera from `pad.stream_id()`. A map from camera ID
+- Each camera branch needs a stable stream-id. The current idea is to stamp it
+  with the camera ID before the `funnel`, but rewriting or injecting a sticky
+  `STREAM_START` from a pad probe needs a proof of concept. If that is awkward,
+  use the camera's actual stream-id and map it to the tail instead.
+- The demux side picks the camera from `pad.stream_id()`. A map from stream-id
   to tail is built before data flows, and an unknown stream-id is an error that
   is logged and dropped.
 - The tail is exactly the per-camera tail of the primary topology, so the
   config, output format, and template mostly carry over.
+- Stock `streamiddemux` does not release one src pad on its own; it removes
+  src pads when the pipeline goes to READY. The fallback must therefore either
+  keep a camera's tail alive across reconnects and reuse the existing demux pad,
+  or reset/rebuild the shared pipeline. Resetting the shared pipeline disturbs
+  every camera, so tail reuse is the preferred design and needs a test.
 - Reconnecting a camera means unlinking its branch, releasing its `funnel`
-  request pad, and building a new branch. This needs tests for add and remove
-  while PLAYING, including the case where the removed camera is the one the
-  `funnel` is currently forwarding.
+  request pad, and reusing or rebuilding its tail. This needs tests for add and
+  remove while PLAYING, including the case where the removed camera is the one
+  the `funnel` is currently forwarding, and the case where the source stream-id
+  changes.
 - Evidence that stream-ids survive the inference path: the POC's
   `streamiddemux` depends on it. The spike checks it again on the target.
 
@@ -91,11 +140,15 @@ Positive (primary topology):
 
 Negative:
 
-- Depends on `shared-tensor-filter-key` working with the Coral. This is
-  unverified.
-- Cameras contend for the detector through a lock inside the shared instance, so
-  scheduling is not strictly fair. At these rates this should not matter, and
-  the spike measures it.
+- The EdgeTPU subplugin in the current NNStreamer tree does not implement the
+  shared-model path. Unless the target has a different subplugin, each pipeline
+  loads its own model. Memory use and model-load time may grow with the camera
+  count.
+- Multiple pipelines must still be able to use the device/context
+  concurrently. This is unverified.
+- If the subplugin does share an interpreter, cameras contend through its lock,
+  so scheduling is not strictly fair. If it does not, contention moves to the
+  device/driver. The spike measures both latency and fairness.
 - All cameras share one process. A crash inside a library takes all of them
   down. The single-pipeline design has the same weakness.
 - The pipelines share the system clock but not a pipeline clock or base time.
@@ -110,8 +163,9 @@ side project.
 
 ### One pipeline with stock `funnel` and `streamiddemux`
 
-Kept as the fallback. Technically sound, and the Python POC proves the
-mechanism. It costs dynamic pad handling when cameras reconnect.
+Kept as the fallback. The Python POC proves the core mechanism, but the
+fallback adds dynamic pad handling, stream-id stabilization, and a
+`streamiddemux` reconnect design. It is not simply the POC with one bug fixed.
 
 ### A separate process per camera
 
@@ -127,7 +181,15 @@ and a clean architecture, not just fixing the bug.
 
 ## Follow-up
 
-- Run Spike 0001, then update this ADR to Accepted (primary) or Accepted
-  (fallback), with the measurements.
-- If the fallback is chosen, add tests for add and remove while PLAYING.
+- Check the target's EdgeTPU subplugin source or logs to determine whether a
+  model is actually shared.
+- Run Spike 0001, including a no-key variant, then update this ADR to Accepted
+  (primary) or Accepted (fallback), with the measurements and the sharing
+  variant.
+- If device sharing fails, implement and upstream the shared-model EdgeTPU
+  patch described in
+  [the contribution note](../contributions/nnstreamer-shared-edgetpu.md), then
+  re-run the sharing/restart tests.
+- If the fallback is chosen, add tests for add and remove while PLAYING and for
+  demux-pad reuse across reconnects.
 - Re-run the spike after NNStreamer, GStreamer, or `libedgetpu` upgrades.

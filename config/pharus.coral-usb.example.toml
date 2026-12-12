@@ -9,7 +9,7 @@ labels = "/models/coco_labels.txt"
 input_width = 300
 input_height = 300
 output_order = "0:1:2:3"       # "locations:classes:scores:count" tensor indexes; or "3:2:1:0"
-score_threshold = 0.6          # must be a multiple of 0.01
+score_threshold = 0.6          # rendered as a whole percentage for box filtering
 
 [output]
 root = "detections"            # frames go to <root>/<camera-id>/frameNNNNNNNN.jpg
