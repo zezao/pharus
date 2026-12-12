@@ -4,8 +4,8 @@
 [detector]
 backend = "edgetpu"            # "edgetpu" | "cpu"
 device = "usb"                 # edgetpu only: "usb" (default) | "pci"
-model = "/models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite"
-labels = "/models/coco_labels.txt"
+model = "models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite"
+labels = "models/coco_labels.txt"
 score_threshold = 0.6          # rendered as a whole percentage for box filtering
 shared_key = "pharus-detector" # every camera pipeline shares this model instance
 

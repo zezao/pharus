@@ -1,0 +1,51 @@
+# Pharus Coral demo: pharus-rtsp-server serves the local videos, and the
+# daemon detects on the USB Coral. Use the same file for both commands.
+# See docs/setup.md and docs/spikes/0001-shared-inference-on-usb-coral.md.
+
+[detector]
+backend = "edgetpu"
+device = "usb"
+model = "models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite"
+labels = "models/coco_labels.txt"
+score_threshold = 0.5
+shared_key = "pharus-coral-demo"  # both cameras share one model and interpreter
+
+# The CPU demo uses models/ssd_mobilenet_v1_coco_quant_postprocess.tflite.
+# The model metadata (input size, output order, output type, quantization) is
+# read from the TFLite file. Override it only if the model needs it:
+# decoder_mode = "mobilenet-ssd-postprocess"
+# output_order = "0:1:2:3"
+# gate = true
+
+[rtsp_server]
+host = "127.0.0.1"
+base_port = 8554
+loop = true
+
+[output]
+root = "detections"
+jpeg_quality = 85
+display = false                # true opens a video window for testing
+display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
+
+[supervision]
+stall_timeout_seconds = 15
+
+[pipeline]
+compositor_latency_ms = 100
+
+[[cameras]]
+id = "crowded"
+uri = "rtsp://127.0.0.1:8554/crowded"
+video = "videos/crowded_city.mp4"
+detect_fps = 2
+width = 640
+height = 360
+
+[[cameras]]
+id = "pedestrians"
+uri = "rtsp://127.0.0.1:8555/pedestrians"
+video = "videos/pedestrians.mp4"
+detect_fps = 2
+width = 640
+height = 360

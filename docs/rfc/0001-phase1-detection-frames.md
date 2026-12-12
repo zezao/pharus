@@ -1,7 +1,7 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Draft (revision 3)
-- Date: 2026-12-11
+- Status: Accepted (revision 4)
+- Date: 2026-12-11, accepted 2026-12-12
 - Scope: Phase 1
 - Related ADRs:
   - [ADR 0001](../adr/0001-one-pipeline-per-camera.md)
@@ -407,7 +407,7 @@ height = 576
 
 [[cameras]]
 id = "demo"
-uri = "file:///absolute/path/to/pharus/samples/street.mp4"
+uri = "file:///absolute/path/to/pharus/videos/crowded_city.mp4"
 detect_fps = 2
 width = 1280
 height = 720
@@ -449,11 +449,11 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
 
 - `config/pharus.demo-cpu.example.toml` runs the CPU backend on a `file://`
   video. No camera or Coral is needed.
-- `samples/` holds a short clip that is licensed for redistribution (for
-  example CC0), with its source recorded, and instructions to download the CPU
-  model. Both are added in M2.
-- The README documents the dependencies. A setup guide for Debian/Ubuntu is
-  written in M6, after the install steps have been done once for real.
+- [`samples/README.md`](../../samples/README.md) lists the local model, label,
+  and video names, their licenses, and the expected layout. The media itself
+  is not committed.
+- The [setup guide](../setup.md) covers Debian/Ubuntu, the Coral runtime, the
+  patched NNStreamer build, and the RTSP demo.
 
 ## 12. Testing and Acceptance Criteria
 
@@ -485,9 +485,16 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
 - Frames contain the right boxes, and the frame and its boxes match (no
   lagging or missing overlay).
 
+Validated on 2026-12-12: Spike 0001 passed; 1, 2, and 4 pipelines met the
+latency budget; two RTSP cameras ran for 3602 s without a restart or error and
+saved 14378 frames.
+
 ## 13. Milestones
 
-Each milestone ends with something that runs.
+Each milestone ends with something that runs. M0 through M5 are complete. M6
+is complete except a redistributable demo clip: the setup guide, sample
+instructions, final example configs, and README are in place. The demo media
+stays local because large assets are not committed.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -507,26 +514,25 @@ Each milestone ends with something that runs.
 ## 14. Risks and Open Questions
 
 1. **Can several pipelines share the USB Coral, and does
-   `shared-tensor-filter-key` actually share a model?** The property exists for
-   every subplugin, but the current EdgeTPU subplugin does not use the
-   shared-model helpers. Confirm with the target's subplugin source or logs, not
-   only `gst-inspect-1.0 tensor_filter`. Separate interpreters with a shared
-   device/context are acceptable if the spike measures them. If device sharing
-   fails, patch the EdgeTPU subplugin (D5c) or use D5b.
+   `shared-tensor-filter-key` actually share a model?** Resolved by Spike 0001.
+   The stock EdgeTPU subplugin ignores the key, but the patched subplugin
+   shares one model, context, and interpreter. Without the patch, separate
+   interpreters can still share the device/context; the D5b fallback remains
+   available. Confirming this needs the subplugin source or logs, not only
+   `gst-inspect-1.0 tensor_filter`.
 2. **`tensor_if` checks only the first score.** This is correct only if the
-   model outputs detections sorted by score, highest first. The spike checks it
-   on the real model. Also verify the POC's `compared-value-option=0,2` form
-   and `then-option=4`.
+   model outputs detections sorted by score, highest first. Spike 0001 checked
+   this on the real models, along with `compared-value-option` and
+   `then-option=4`.
 3. **Option strings for the model.** `option1` to `option5` of `tensor_decoder`
-   and `output_order` must match the model's actual outputs. The POC chose
-   between two orders at runtime with `pycoral`. Pharus takes the order from
-   config, so the spike prints the real tensors to confirm.
+   and `output_order` must match the model's actual outputs. Pharus reads the
+   order and quantization from the TFLite file; Spike 0001 confirmed the real
+   tensors for the SSD and YOLOv5 models.
 4. **Overlay timing in live pipelines.** `compositor` pairs the video with the
    overlay by timestamp, and `tensor_mux` pairs the detections with the
-   annotated frame. If the detector is slow, frames can be composited without
-   boxes or paired with the wrong detections. The POC ran this chain, so it
-   should work, but `compositor`'s `latency` and the queue sizes may need
-   tuning. Check in M2 and M3 by looking at the saved frames.
+   annotated frame. Spike 0001 and the saved-frame tests confirmed that the
+   overlay and frame match on the target. `compositor`'s `latency` and the
+   queue sizes remain tunable.
 5. **Disk growth.** No cap and no cooldown. Keep `detect_fps` low. The first
    roadmap items fix this.
 6. **Decode cost.** `videorate` runs after the decoder, so each camera is fully
@@ -539,10 +545,11 @@ Each milestone ends with something that runs.
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.
-10. **Install friction.** NNStreamer packaging varies by distribution. Document
-    the steps once they work (M6).
-11. **Looping a file with real-time pacing.** A flushing seek on EOS must reset
-    `identity sync=true` pacing correctly. Check in M4.
+10. **Install friction.** NNStreamer packaging varies by distribution. The
+    [setup guide](../setup.md) records the steps that worked on the target.
+11. **Looping a file with real-time pacing.** The supervisor uses a flushing
+    seek on EOS. Re-check the `identity sync=true` pacing after GStreamer
+    upgrades.
 12. **Fallback reconnect and stream-id stamping.** Stock `streamiddemux` does
     not release one camera's src pad independently; it resets on READY. Stamping
     a stable stream-id from a pad probe is also unproven. If D5 fails, these

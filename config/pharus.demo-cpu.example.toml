@@ -4,8 +4,8 @@
 [detector]
 backend = "cpu"
 # The CPU backend needs the plain (non-EdgeTPU) model, not the *_edgetpu.tflite file.
-model = "/models/ssd_mobilenet_v1_coco_quant_postprocess.tflite"
-labels = "/models/coco_labels.txt"
+model = "models/ssd_mobilenet_v1_coco_quant_postprocess.tflite"
+labels = "models/coco_labels.txt"
 score_threshold = 0.6
 shared_key = "pharus-detector"
 
@@ -36,7 +36,7 @@ compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate s
 
 [[cameras]]
 id = "demo"
-uri = "file:///absolute/path/to/pharus/samples/street.mp4"
+uri = "file:///absolute/path/to/pharus/videos/crowded_city.mp4"
 detect_fps = 2
 width = 1280
 height = 720

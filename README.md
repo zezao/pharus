@@ -9,14 +9,52 @@ It is inspired by Frigate's video pipeline, but it does not try to match
 Frigate's features. Everything beyond saving detection frames is listed in the
 [roadmap](docs/roadmap.md).
 
+The only Latin name in the project is **Pharus**. Everything else uses
+descriptive English names.
+
 ## Status
 
-Phase 1 is implemented. The Rust daemon builds one NNStreamer pipeline per
-camera in one process, shares one EdgeTPU model through the patched
-`shared-tensor-filter-key` subplugin, and saves annotated detection frames.
-[Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md) observed the
-shared-interpreter variant on the USB Coral. The CPU backend and the
-single-pipeline fallback remain available.
+Phase 1 is implemented and hardware-validated on the USB Coral. The Rust daemon
+builds one NNStreamer pipeline per camera in one process, shares one EdgeTPU
+model through the patched `shared-tensor-filter-key` subplugin, and saves
+annotated detection frames. The CPU backend and the single-pipeline fallback
+remain available.
+
+The final validation on 2026-12-12 recorded:
+
+| Check | Result |
+|---|---|
+| 1, 2, and 4 pipelines at 5 fps on one Coral | Pass. 100% of frames inferred; 4-pipeline median 18.4 ms, p95 35.7 ms, RSS 207.8 MiB |
+| Two RTSP cameras for one hour | Pass. 7195 and 7183 frames at 2 fps; RSS 171.5 MiB; no restarts or errors. See [Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md#sustained-two-camera-run-2026-12-12) |
+
+[Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md) has the method
+and full tables. [ADR 0001](docs/adr/0001-one-pipeline-per-camera.md) records
+the topology decision.
+
+## Quick start
+
+The [setup guide](docs/setup.md) covers Debian/Ubuntu, Rust, GStreamer,
+NNStreamer, the Coral runtime, and WSL2. The demo models, labels, and videos
+are local assets; [`samples/README.md`](samples/README.md) lists the expected
+names and licensing.
+
+CPU backend on a file, no camera or Coral:
+
+```bash
+cp config/pharus.demo-cpu.example.toml config/pharus.toml
+$EDITOR config/pharus.toml
+cargo run --release -- config/pharus.toml
+```
+
+Coral backend on the RTSP loopback demo, two terminals:
+
+```bash
+scripts/build-rtsp-test-launch
+# terminal 1
+cargo run --release --bin pharus-rtsp-server -- config/pharus.coral-rtsp-demo.example.toml
+# terminal 2
+cargo run --release -- config/pharus.coral-rtsp-demo.example.toml
+```
 
 ## What Phase 1 does
 
@@ -34,6 +72,8 @@ RTSP camera or video file
   a CPU backend so anyone can run it without hardware. The patched EdgeTPU
   subplugin also shares one model interpreter per `shared-tensor-filter-key`.
 - Native NNStreamer components for detection, box drawing, gating, and saving.
+- The display branch runs at the source frame rate. Detection and saved JPEGs
+  stay at `detect_fps` through separate `videorate` elements.
 
 ## Layout
 
@@ -46,20 +86,26 @@ src/
   model.rs        # TFLite inspection and detector resolution
   pipeline.rs     # renders the pipeline template, finds the start index
   camera.rs       # one supervisor thread per camera
+  bin/
+    pharus_rtsp_server.rs  # looping RTSP demo server for local videos
 tests/            # CPU, Coral, RTSP, compositor, and lifecycle tests
 tools/rtsp-test-launch/ # vendored gst-rtsp-server test-launch source
+spikes/shared-detector/ # contention harness used by Spike 0001
 scripts/          # coral-usbip and the RTSP test-server build helper
 config/
   pharus.coral-usb.example.toml
+  pharus.coral-rtsp-demo.example.toml
   pharus.demo-cpu.example.toml
   pharus.rtsp-demo.example.toml
   pharus.yolov5.example.toml
-samples/          # short sample clip and instructions (added in M2)
+samples/          # local-asset instructions and expected layout
 docs/
+  setup.md        # Ubuntu/Debian, Coral, NNStreamer, RTSP demo
   roadmap.md
   rfc/
   adr/
   spikes/
+  contributions/
 ```
 
 ## RTSP demo server
@@ -74,14 +120,14 @@ Build the small `gst-rtsp-server` helper once, then start the streams:
 
 ```bash
 scripts/build-rtsp-test-launch
-cargo run --bin pharus-rtsp-server -- /tmp/pharus-demo.toml
+cargo run --release --bin pharus-rtsp-server -- config/pharus.rtsp-demo.example.toml
 ```
 
 Keep that command running and use the same TOML with the daemon in another
 terminal:
 
 ```bash
-cargo run --release -- --display /tmp/pharus-demo.toml
+cargo run --release -- --display config/pharus.rtsp-demo.example.toml
 ```
 
 The tool probes every stream before reporting it. If one source cannot be
@@ -91,6 +137,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 
 ## Documentation
 
+- [Setup Guide: Ubuntu and Debian](docs/setup.md)
 - [RFC 0001: Pharus Phase 1, Detection Frames](docs/rfc/0001-phase1-detection-frames.md)
 - [ADR 0001: One Pipeline per Camera with a Shared Detector](docs/adr/0001-one-pipeline-per-camera.md)
 - [ADR 0002: Native NNStreamer Components](docs/adr/0002-native-nnstreamer-components.md)
@@ -99,19 +146,35 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0005: Saved-Frame Output](docs/adr/0005-saved-frame-output.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
+- [Demo assets and licenses](samples/README.md)
 - [Roadmap: Possible Later](docs/roadmap.md)
 
 ## Target environment
 
-- GStreamer 1.20 or newer, with the plugins needed to decode your cameras
-- NNStreamer, with the `tensor_filter` subplugins you use
-  - `edgetpu` for the Coral
-  - `tensorflow-lite` for the CPU backend
-- `libedgetpu` and a udev rule, for the USB Coral
-- A Rust toolchain
-- GStreamer development packages and `pkg-config`
+- GStreamer 1.20 or newer. The target was validated with GStreamer 1.28.2.
+- NNStreamer with the `tensor_filter` subplugins you use:
+  - `edgetpu` for the Coral, built from the shared-model branch until the patch
+    is upstream;
+  - `tensorflow-lite` for the CPU backend.
+- `libedgetpu` and a udev rule for the USB Coral. The target used
+  `16.0tf2.19.1-1` (standard).
+- A Rust toolchain. The target used Rust 1.100.1 through asdf.
+- GStreamer development packages and `pkg-config`.
+- On WSL2, `usbipd-win` and [`scripts/coral-usbip`](scripts/coral-usbip).
 
-Package names and versions are filled in by the setup guide in milestone M6.
+Package names and versions are in the [setup guide](docs/setup.md).
+
+## Known limitations
+
+- Multiple `ximagesink` windows overlap. `ximagesink` is the working WSLg sink;
+  `xvimagesink` fails Xv initialisation, and `autovideosink` may pick
+  `glimagesink` with awkward window handling. Run one display camera at a time
+  until the tiled display lands.
+- Phase 1 has no disk cap, cooldown, or retention. See the warning below.
+- Each camera is decoded at its native frame rate even when detecting at 2 fps.
+  Use the camera's sub-stream. Hardware decoding is on the roadmap.
+- The saved frame is stretched to the configured `width` and `height`. Set
+  those to the camera's aspect ratio.
 
 ## Warning: disk use
 
@@ -126,7 +189,8 @@ Until the disk safeguards from the roadmap exist:
 
 ## Immediate next steps
 
-1. Measure the four-pipeline latency curve and run two RTSP cameras for one
-   hour on the target.
-2. Submit the EdgeTPU shared-model patch upstream, then update the setup guide.
-3. Add the demo clip and finish milestone M6 of the RFC.
+1. Submit the EdgeTPU shared-model patch upstream, then re-run the setup guide
+   against the packaged NNStreamer.
+2. Optional display work: a single tiled window across cameras, or a
+   `gtksink` fleet with sane window placement.
+3. Start on the roadmap's disk safeguards and the public benchmark table.

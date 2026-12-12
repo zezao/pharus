@@ -1,0 +1,229 @@
+# Setup Guide: Ubuntu and Debian
+
+This guide builds Pharus, GStreamer, NNStreamer, and the Coral runtime on a
+Debian-family system. It was validated on Ubuntu 26.04 with:
+
+```text
+GStreamer 1.28.2
+NNStreamer 2.7.2 (built from the shared-EdgeTPU branch)
+libedgetpu 16.0tf2.19.1-1.ubuntu24.04 (standard)
+Rust 1.100.1 (asdf)
+```
+
+Ubuntu 24.04 should also work; install the matching GStreamer and development
+packages. No camera is needed for the CPU demo, and no Coral is needed for the
+CPU or file-source paths.
+
+## 1. Build tools and Rust
+
+```bash
+sudo apt update
+sudo apt install -y \
+  build-essential pkg-config git curl ca-certificates \
+  meson ninja-build clang-format-21
+```
+
+The project uses asdf for Rust. rustup is fine too; only `cargo` and `rustc`
+need to be on `PATH`.
+
+```bash
+asdf plugin add rust https://github.com/asdf-community/asdf-rust.git
+asdf install rust 1.100.1
+asdf global rust 1.100.1
+cargo --version
+```
+
+If you previously removed `~/.cargo/bin`, make sure `~/.asdf/shims` is on
+`PATH`.
+
+## 2. GStreamer and NNStreamer packages
+
+```bash
+sudo apt install -y \
+  libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-libav
+```
+
+`gstreamer1.0-libav` provides the H.264 software decoder used by the example
+videos. `gstreamer1.0-plugins-good` provides `qtdemux` and the RTSP client.
+
+Ubuntu 26.04 does not ship NNStreamer packages, so build it from source. For
+the shared Coral model path, use the patched branch described in
+[the EdgeTPU contribution note](contributions/nnstreamer-shared-edgetpu.md).
+The remaining NNStreamer build dependencies are:
+
+```bash
+sudo apt install -y \
+  libgtest-dev libflatbuffers-dev libtensorflow-lite-dev
+```
+
+If `pkg-config --modversion tensorflow-lite` fails, create the small
+`tensorflow-lite.pc` file exactly as `tools/docker/EdgeTpuBuild/Dockerfile`
+does. Some Ubuntu packages omit it even though the library is installed.
+
+Build and install NNStreamer:
+
+```bash
+git clone https://github.com/nnstreamer/nnstreamer.git
+cd nnstreamer
+git am /path/to/0001-Filter-EdgeTPU-Implement-shared-tensor-filter-key.patch
+meson setup build -Denable-edgetpu=true -Dprefix=/usr
+ninja -C build
+meson test -C build unittest_edgetpu unittest_filter_shared_model unittest_filter_common
+sudo ninja -C build install
+sudo ldconfig
+```
+
+The new shared-model tests use `device_type=dummy`; only
+`usbSameKeySharesModel` and `usbRestart` require a Coral and skip without one.
+The older negative USB tests adapt to whether a device is present. If you do
+not need the shared Coral model, a stock NNStreamer build with the
+`tensorflow-lite` subplugin is enough for the CPU demo.
+
+Check the installed plugin:
+
+```bash
+gst-inspect-1.0 tensor_filter | grep -E 'Version|shared-tensor-filter-key'
+```
+
+## 3. Coral USB runtime
+
+The USB Coral needs only `libedgetpu`, not the gasket/apex kernel driver. The
+packages below come from the community `feranick/libedgetpu` releases. The
+Ubuntu 24.04 packages install and run on 26.04.
+
+```bash
+LIBEDGETPU_TAG=16.0TF2.19.1-1
+LIBEDGETPU_VER=16.0tf2.19.1-1
+curl -fSLO "https://github.com/feranick/libedgetpu/releases/download/${LIBEDGETPU_TAG}/libedgetpu1-std_${LIBEDGETPU_VER}.ubuntu24.04_amd64.deb"
+curl -fSLO "https://github.com/feranick/libedgetpu/releases/download/${LIBEDGETPU_TAG}/libedgetpu-dev_${LIBEDGETPU_VER}.ubuntu24.04_amd64.deb"
+sudo apt install ./*libedgetpu*.deb
+```
+
+The package installs a udev rule that gives the `plugdev` group access to the
+Coral. Add yourself once, then log out and back in (or replug the device):
+
+```bash
+sudo usermod -aG plugdev "$USER"
+```
+
+A cold Coral appears as `1a6e:089a`; after `libedgetpu` uploads firmware it
+re-enumerates as `18d1:9302`. Both IDs are in the udev rule.
+
+### WSL2
+
+Attach the device from Windows with `usbipd-win`:
+
+```bash
+scripts/coral-usbip --status
+scripts/coral-usbip
+scripts/coral-usbip --reset     # after a firmware upload or a stuck session
+```
+
+The script explains how to bind the device on Windows. Keep the daemon as the
+only process using the Coral.
+
+## 4. Build Pharus
+
+From the repository root:
+
+```bash
+cargo build --release
+```
+
+## 5. Get the demo assets
+
+`models/` and `videos/` are intentionally not committed. Put the models, the
+labels file, and one or more short MP4 clips in those directories. See
+[`samples/README.md`](../samples/README.md) for the names and licenses.
+
+For the CPU demo you need the plain TFLite model, not the `*_edgetpu.tflite`
+file. For the Coral demo use an EdgeTPU-compiled model.
+
+## 6. CPU demo on a file
+
+```bash
+cp config/pharus.demo-cpu.example.toml config/pharus.toml
+$EDITOR config/pharus.toml          # set the video, model, and labels paths
+cargo run --release -- config/pharus.toml
+```
+
+The daemon prints the detector preflight, the start index of each camera, and
+the output directory. With the example config and a valid clip:
+
+```bash
+find detections/demo -name 'frame*.jpg' | head
+```
+
+The CPU backend is slower than the Coral. Start with `detect_fps = 1` or `2`.
+
+## 7. RTSP demo without cameras
+
+`pharus-rtsp-server` serves the videos from a Pharus TOML as local RTSP
+streams. Build the small `gst-rtsp-server` helper once:
+
+```bash
+scripts/build-rtsp-test-launch
+```
+
+Use the same TOML for the server and the daemon, in two terminals:
+
+```bash
+cp config/pharus.rtsp-demo.example.toml /tmp/pharus-demo.toml
+$EDITOR /tmp/pharus-demo.toml       # set the videos, model, and labels
+
+# terminal 1
+cargo run --release --bin pharus-rtsp-server -- /tmp/pharus-demo.toml
+
+# terminal 2
+cargo run --release -- --display /tmp/pharus-demo.toml
+```
+
+The server probes every stream and exits non-zero if a source fails. The
+daemon draws the boxes and saves frames under `detections/<camera-id>/`. On
+WSLg use `ximagesink`; `xvimagesink` fails Xv initialisation, and
+`autovideosink` may select a sink with awkward window handling. Multiple
+`ximagesink` windows overlap; that is a known Phase 1 limitation.
+
+For the same demo on the Coral, start from
+`config/pharus.coral-rtsp-demo.example.toml`.
+
+## 8. Verification
+
+Run these sequentially. Do not run the Pharus Coral tests and the NNStreamer
+Coral tests at the same time; concurrent USB access can abort the device
+session.
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets
+cargo test
+meson test -C /path/to/nnstreamer/build \
+  unittest_edgetpu unittest_filter_shared_model unittest_filter_common
+```
+
+The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
+or the Coral is missing. The NNStreamer USB tests skip cleanly when no Coral is
+present. The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP
+helper build, and `cargo test` on Ubuntu; the asset-backed tests skip there
+because models and videos are not committed.
+
+## 9. Troubleshooting
+
+- **The Coral is not found.** Run `scripts/coral-usbip --status` (WSL) or check
+  `lsusb`. Confirm the user is in `plugdev` and the udev rule is installed.
+  After a firmware upload, the USB ID changes; `scripts/coral-usbip --reset`
+  re-attaches it.
+- **`tensor_filter` is missing.** NNStreamer is not installed or not visible to
+  GStreamer. Check `gst-inspect-1.0 tensor_filter` and the build's
+  `GST_PLUGIN_PATH`.
+- **The model cannot be opened.** The CPU backend cannot run an
+  `*_edgetpu.tflite` model. Use the plain model for `backend = "cpu"`.
+- **The CPU backend is not found.** Build NNStreamer with
+  `libtensorflow-lite-dev` and make sure the `tensorflow-lite` subplugin is in
+  the installed plugin set.
+- **Display problems.** Use `ximagesink` on WSLg. Multiple windows overlap;
+  run one camera with display at a time until the display improvement lands.
+- **Disk fills up.** Phase 1 has no cap and no cooldown. Keep `detect_fps` low;
+  see the warning in the [README](../README.md#warning-disk-use).

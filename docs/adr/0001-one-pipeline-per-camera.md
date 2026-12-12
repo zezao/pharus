@@ -100,9 +100,15 @@ Spike 0001 ran on 2026-12-12 with the patched EdgeTPU subplugin
 - The two-output cases in the tests are the SSD postprocess model
   (`output_order = 0:1:2:3`, float32 outputs) and YOLOv5 (`yolov5` decoder,
   uint8 output dequantized with `typecast:float32,add:-3,mul:0.00988373`).
-
-The four-pipeline latency curve and a sustained one-hour run remain follow-up
-measurements; they do not block the Phase 1 topology.
+- Four pipelines at 5 fps each inferred 100% of their expected frames over a
+  120 s run. The combined median was 18.4 ms, the p95 was 35.7 ms, and RSS was
+  207.8 MiB. The 4-pipeline p95 is well under the 100 ms budget in the spike.
+- Two RTSP cameras then ran through the Pharus daemon for 3602 s on the USB
+  Coral at 2 fps each. cam0 saved 7195 frames and cam1 saved 7183 (about
+  1.99 fps each). Process RSS stayed at 171.3 to 171.5 MiB and CPU at 19.6% to
+  21.2%. There were no restarts or errors; both pipelines stopped cleanly on
+  SIGINT. The log is summarized in
+  [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md#sustained-two-camera-run-2026-12-12).
 
 ### Ownership rules
 
@@ -162,15 +168,15 @@ Positive (primary topology):
 
 Negative:
 
-- The EdgeTPU subplugin in the current NNStreamer tree does not implement the
-  shared-model path. Unless the target has a different subplugin, each pipeline
-  loads its own model. Memory use and model-load time may grow with the camera
-  count.
-- Multiple pipelines must still be able to use the device/context
-  concurrently. This is unverified.
-- If the subplugin does share an interpreter, cameras contend through its lock,
-  so scheduling is not strictly fair. If it does not, contention moves to the
-  device/driver. The spike measures both latency and fairness.
+- The shared interpreter depends on the patched EdgeTPU subplugin until the
+  NNStreamer change is merged and packaged. Without the patch each pipeline
+  loads its own model, so memory use and model-load time grow with the camera
+  count. The device/context path still works.
+- Multiple pipelines use the device/context concurrently; Spike 0001 verified
+  this with one, two, and four pipelines.
+- Cameras contend through the shared interpreter's lock, so scheduling is not
+  strictly fair. Spike 0001 measured 100% frame delivery at four pipelines and
+  5 fps each, which is enough for Phase 1.
 - All cameras share one process. A crash inside a library takes all of them
   down. The single-pipeline design has the same weakness.
 - The pipelines share the system clock but not a pipeline clock or base time.
@@ -207,8 +213,8 @@ and a clean architecture, not just fixing the bug.
   and Spike 0001 confirmed a shared interpreter on the USB Coral.
 - Done: Pharus has one-pipeline-per-camera tests with two CPU and two Coral
   pipelines, RTSP loopback tests on real videos, and a reconnect test.
-- Measure the four-pipeline latency curve and run two RTSP cameras for one hour
-  without a crash as the final hardware validation.
+- Done: measured the four-pipeline latency curve and ran two RTSP cameras for
+  one hour without a crash as the final hardware validation.
 - Submit the EdgeTPU shared-model patch upstream; keep the local commit and
   build instructions in the
   [contribution note](../contributions/nnstreamer-shared-edgetpu.md) until it

@@ -108,6 +108,7 @@ draws them. Raw frames in addition to annotated ones are on the roadmap (A6).
 
 ## Follow-up
 
-- Verify the chain in M2 on the CPU backend and in M3 on the Coral. Check
-  saved frames for missing or lagging boxes.
-- Add a test that renders the pipeline string for a sample config.
+- Done: the chain ran on the CPU backend and the Coral, and the saved frames
+  were checked for missing or lagging boxes in M2, M3, and Spike 0001.
+- Done: template-rendering tests cover sample configs, quoting, the threshold,
+  the score index, the file pacing, and the compositor latency.

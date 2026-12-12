@@ -1,6 +1,6 @@
 # Spike 0001: Shared Inference on the USB Coral
 
-- Status: Done (primary topology passes)
+- Status: Done (primary topology passes; contention and one-hour runs recorded)
 - Date: 2026-12-11, run 2026-12-12
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
 - Related ADRs: [ADR 0001](../adr/0001-one-pipeline-per-camera.md),
@@ -42,7 +42,7 @@ distinguish a shared interpreter from separate interpreters sharing a device.
 
 ## Procedure
 
-Use a throwaway Rust binary under `spikes/shared-detector/` that builds the
+Use the small Rust binary under `spikes/shared-detector/` that builds the
 pipelines with `gstreamer-rs`. Shell scripts with `gst-launch-1.0` are enough
 for steps 0, 1, and 6. Steps 2 onward need several pipelines in one process, so
 they require the Rust binary.
@@ -232,12 +232,73 @@ EdgeTPU subplugin uses shared-model helpers: yes (patched)
 | 1 Baseline | Pass | One Coral pipeline reaches EOS on generated and real video sources. |
 | 2 No-key control | Pass | Separate keys use separate interpreters on one Coral; both pipelines work. |
 | 3 Correctness and actual sharing | Pass | Shared keys use one model, context, and interpreter; two pipelines on different videos reach EOS with independent results. |
-| 4 Contention (1 / 2 / 4 pipelines) | Partial | Two shared filters have unchanged throughput vs separate keys and use about 17 MB less RSS. Four-pipeline latency curve remains a follow-up. |
+| 4 Contention (1 / 2 / 4 pipelines) | Pass | 4 pipelines at 5 fps each: 100% inferred, median 18.4 ms, p95 35.7 ms, RSS 207.8 MiB. Details below. |
 | 4 Contention (fast neighbor) | Not measured | Phase 1 target is 1 to 5 fps per camera. |
 | 5 Restart safety | Pass | NNStreamer `usbRestart` and `usbSameKeySharesModel` pass; Pharus RTSP reconnect test continues numbering while the other camera keeps writing. |
 | 6 Tensors, order, score sorting, native chain | Pass | SSD float outputs use `0:1:2:3`; YOLOv5 uses the `yolov5` decoder with uint8 dequantization. Saved JPEGs contain independent camera frames. |
 | 7 Fallback (if needed) | Not needed | Primary topology passed with the patched subplugin. |
 | 8 Patched subplugin (if needed) | Pass | Only one model load and one `OpenDevice()` occur per key; invocations are serialized. |
+
+### Contention run (2026-12-12)
+
+Method: the `spikes/shared-detector` harness builds the first N cameras of a
+Pharus TOML in one process and attaches `BUFFER` pad probes to the sink and src
+pads of each `tensor_filter`. The measured latency is the time from a tensor
+arriving at the shared filter to its output leaving the filter, so it includes
+the wait for the shared invoke lock. The sources are four local H.264 videos
+served by `pharus-rtsp-server` on ports 8560 to 8563, looped by the server.
+Each run used 15 s of warmup, 120 s of measurement, 5 fps per pipeline, saved
+frames at 640x360, and the SSD MobileNet v2 EdgeTPU model. All pipelines used
+the same `shared-tensor-filter-key` and one process.
+
+```bash
+# in spikes/shared-detector
+cargo build --release
+./target/release/shared-detector --config /path/to/cameras.toml \
+  --cameras N --warmup 15 --duration 120
+```
+
+Expected invocations are 600 per pipeline for 120 s at 5 fps.
+
+| Pipelines | Invocations | Median | p95 | Max | RSS | CPU |
+|---|---|---|---|---|---|---|
+| 1 | 600 | 16.815 ms | 22.150 ms | 44.730 ms | 114.9 MiB | 13.7% |
+| 2 | 1200 | 16.762 ms | 24.488 ms | 45.242 ms | 151.2 MiB | 26.0% |
+| 4 | 2400 | 18.421 ms | 35.703 ms | 65.351 ms | 207.8 MiB | 45.4% |
+
+Per-pipeline p95 with four pipelines: cam0 31.555 ms, cam1 37.215 ms, cam2
+32.818 ms, cam3 39.436 ms. Every pipeline inferred 100% of its expected frames
+(600/600), so the shared lock did not starve any camera. The 4-pipeline p95 is
+well under the 100 ms budget.
+
+RSS grows with the number of pipelines because each pipeline owns its decoder,
+queues, compositor, and JPEG branch. The model itself is loaded once; the
+shared model evidence is in step 3 and step 8. The CPU figures are the harness
+process from `/proc`, not the whole system, and include decode, inference,
+compositing, and JPEG encoding for all cameras.
+
+### Sustained two-camera run (2026-12-12)
+
+Two RTSP cameras from `pharus-rtsp-server` ran through the real `pharus`
+daemon for one hour on the USB Coral. Each camera used a different video,
+`detect_fps = 2`, 640x360 frames, and the SSD MobileNet v2 EdgeTPU model with
+the score gate enabled. The run lasted 3602 s and sampled the daemon every
+60 s. The videos looped in the RTSP server, so neither pipeline reached EOS.
+
+| Metric | Result |
+|---|---|
+| Saved frames, cam0 | 7195 (1.998 fps) |
+| Saved frames, cam1 | 7183 (1.994 fps) |
+| File range | cam0 `frame00000001` to `frame00007195`; cam1 `frame00000001` to `frame00007183` |
+| First frames | distinct, valid 640x360 JPEGs |
+| Process RSS | 175380 to 175664 kB (171.3 to 171.5 MiB), stable |
+| Process CPU | 19.6% to 21.2% |
+| Restarts or errors | none; both pipelines stopped cleanly on SIGINT |
+| Output | 14378 JPEGs, 2.1 GB |
+
+The daemon logged one start per camera, the known startup GStreamer warnings,
+and the clean shutdown. RSS rose by 284 kB over the hour, which is within the
+noise of the sampled counters.
 
 Sharing variant observed: shared interpreter, device, and context.
 

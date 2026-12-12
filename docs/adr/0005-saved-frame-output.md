@@ -91,5 +91,6 @@ older files would remain. Listed in the roadmap (A1) together with retention
 
 ## Follow-up
 
-- Check in M2 that `multifilesink index=` behaves as expected after a restart.
+- Done: `multifilesink index=` continues the numbering after a restart, and the
+  start-index tests cover empty, missing, and populated directories.
 - Revisit the layout when the first disk safeguard is added.

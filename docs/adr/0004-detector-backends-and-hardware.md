@@ -50,8 +50,8 @@ Support three detector configurations through one setting, `[detector]`:
   version and are not needed.
 - The USB accelerator is commonly reported to re-enumerate under a different
   USB ID after its first initialization. This can break udev rules and
-  container device passthrough written for the initial ID. Document the
-  working rule in the setup guide.
+  container device passthrough written for the initial ID. The
+  [setup guide](../setup.md) documents the working rule.
 - `libedgetpu` comes in a standard and a maximum-frequency variant. The
   maximum one runs hotter. Use the standard one by default.
 - USB 3 has plenty of bandwidth for this workload: a 300x300 RGB frame is about
@@ -97,6 +97,7 @@ test automatically.
 
 ## Follow-up
 
-- Record the exact working versions (OS, GStreamer, NNStreamer, `libedgetpu`) in
-  the spike results and the setup guide.
+- Done: the target versions and the USB firmware re-enumeration are recorded in
+  [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md) and the
+  [setup guide](../setup.md).
 - Add other backends through `tensor_filter` (roadmap F1).

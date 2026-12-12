@@ -37,7 +37,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | B2 | Statistics and counters per camera (frames in, dropped, detections, latency) | Logging is enough for Phase 1 | `videorate` exposes `in`, `out`, `drop`; queue levels are readable properties |
 | B3 | Typed event model with a bounded non-blocking channel to a consumer | No consumer exists yet | Keep media callbacks non-blocking and `try_send` into a Tokio channel |
 | B4 | Metrics endpoint (Prometheus style) | Needs B2 | A tiny HTTP listener in Rust |
-| B5 | Benchmark table in the README: CPU %, match latency, dropped frames, for 1, 2, and 4 cameras on the Coral and on the CPU | Not needed to finish Phase 1 | Measure with B2 and system tools; high value for a portfolio |
+| B5 | Benchmark table in the README: CPU %, match latency, dropped frames, for 1, 2, and 4 cameras on the Coral and on the CPU | Not needed to finish Phase 1 | Spike 0001 already has Coral contention numbers and the `spikes/shared-detector` harness; add the CPU runs and a README table |
 
 ## C. Detection features
 
@@ -84,8 +84,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 | # | Item | Why later | Notes |
 |---|---|---|---|
-| G1 | CI running the Rust tests and the CPU integration tests | The tests come first | Needs the sample clip and the CPU model in a cache |
+| G1 | CI running the Rust tests and the CPU integration tests | The tests come first | Basic CI now runs fmt, clippy, and the Rust tests; the asset-backed tests skip until the sample clip and CPU model are in a cache |
 | G2 | Demo GIF or short video in the README | Needs a working M2 | Record the sample clip with saved frames |
 | G3 | Custom Rust GStreamer plugins: fair N-to-1 `roundrobin` and route-based 1-to-N `streamrouter` | Solves a problem Phase 1 does not have | Build as a generic, standalone crate with its own tests. A good showcase once Phase 1 is done |
 | G4 | A TFLite-based Rust detector without NNStreamer | Last resort | Only if the shared detector cannot be made to work |
-| G5 | Upstream `shared-tensor-filter-key` support for the NNStreamer EdgeTPU subplugin | Needed only if independent pipelines cannot share the Coral | Patch the subplugin, add lifecycle/concurrency tests, and submit a PR; see [the contribution note](contributions/nnstreamer-shared-edgetpu.md) |
+| G5 | Upstream `shared-tensor-filter-key` support for the NNStreamer EdgeTPU subplugin | Needed only if independent pipelines cannot share the Coral | Implemented and reviewed on the local branch; submit it upstream when asked. See [the contribution note](contributions/nnstreamer-shared-edgetpu.md) |

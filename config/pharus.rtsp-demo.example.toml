@@ -4,8 +4,8 @@
 
 [detector]
 backend = "cpu"
-model = "/models/ssd_mobilenet_v1_coco_quant_postprocess.tflite"
-labels = "/models/coco_labels.txt"
+model = "models/ssd_mobilenet_v1_coco_quant_postprocess.tflite"
+labels = "models/coco_labels.txt"
 score_threshold = 0.3
 shared_key = "pharus-rtsp-demo"
 gate = false
@@ -27,7 +27,7 @@ compositor_latency_ms = 100
 [[cameras]]
 id = "crowded"
 uri = "rtsp://127.0.0.1:8554/crowded"
-video = "/absolute/path/to/pharus/videos/crowded_city.mp4"
+video = "videos/crowded_city.mp4"
 detect_fps = 2
 width = 640
 height = 360

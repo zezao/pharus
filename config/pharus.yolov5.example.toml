@@ -4,8 +4,8 @@
 [detector]
 backend = "edgetpu"
 device = "usb"
-model = "/models/yolov5s-int8-96_edgetpu.tflite"
-labels = "/models/coco_labels.txt"
+model = "models/yolov5s-int8-96_edgetpu.tflite"
+labels = "models/coco_labels.txt"
 score_threshold = 0.25
 shared_key = "pharus-detector"
 # input_width = 96   # read from the model
