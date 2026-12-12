@@ -1,0 +1,10 @@
+[package]
+name = "shared-detector"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+gstreamer = "0.25"
+pharus = { path = "../.." }
