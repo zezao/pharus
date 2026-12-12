@@ -109,6 +109,7 @@ fn run_two_pipelines(
         root: output_root.to_path_buf(),
         jpeg_quality: 85,
         start_index: 1,
+        display_sink: None,
     };
     fs::create_dir_all(&first_directory).unwrap();
     fs::create_dir_all(&second_directory).unwrap();
@@ -241,6 +242,7 @@ fn changing_the_model_changes_the_rendered_pipeline() {
         root: directory.path().join("detections"),
         jpeg_quality: 85,
         start_index: 1,
+        display_sink: None,
     };
     let camera = camera("model", &directory.path().join("clip.webm"), 320, 240);
     let yolo_pipeline =
@@ -307,6 +309,7 @@ fn gated_cpu_pipeline_reaches_eos() {
         root: directory.path().join("detections"),
         jpeg_quality: 85,
         start_index: 1,
+        display_sink: Some("fakesink".to_string()),
     };
     fs::create_dir_all(output.root.join("gated")).unwrap();
     let description = render_pipeline(

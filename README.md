@@ -47,9 +47,12 @@ src/
   pipeline.rs     # renders the pipeline template, finds the start index
   camera.rs       # one supervisor thread per camera
 tests/            # CPU, Coral, RTSP, compositor, and lifecycle tests
+tools/rtsp-test-launch/ # vendored gst-rtsp-server test-launch source
+scripts/          # coral-usbip and the RTSP test-server build helper
 config/
   pharus.coral-usb.example.toml
   pharus.demo-cpu.example.toml
+  pharus.rtsp-demo.example.toml
   pharus.yolov5.example.toml
 samples/          # short sample clip and instructions (added in M2)
 docs/
@@ -58,6 +61,33 @@ docs/
   adr/
   spikes/
 ```
+
+## RTSP demo server
+
+`pharus-rtsp-server` serves the cameras of a Pharus TOML as local RTSP streams,
+so the live path can be exercised without a camera. A camera with an
+`rtsp://` URI is served at that URI; its `video` field names the local file. A
+`file://` camera is served on `[rtsp_server].base_port` with its ID as the
+mount. Videos loop by default.
+
+Build the small `gst-rtsp-server` helper once, then start the streams:
+
+```bash
+scripts/build-rtsp-test-launch
+cargo run --bin pharus-rtsp-server -- /tmp/pharus-demo.toml
+```
+
+Keep that command running and use the same TOML with the daemon in another
+terminal:
+
+```bash
+cargo run --release -- --display /tmp/pharus-demo.toml
+```
+
+The tool probes every stream before reporting it. If one source cannot be
+served, it exits non-zero and stops the streams it already started. The build
+helper uses a system `gstreamer-rtsp-server` when available, otherwise it
+extracts the Ubuntu packages into `target/rtsp-tools`.
 
 ## Documentation
 

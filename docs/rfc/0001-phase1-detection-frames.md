@@ -171,13 +171,13 @@ config or are derived (section 5.3).
 
 ```text
 uridecodebin3 name=source uri={uri}
-    ! {file_pacing}videorate name=rate drop-only=true
-    ! video/x-raw,framerate={detect_fps}/1
-    ! videoconvert ! videoscale
+    ! {file_pacing}videoconvert ! videoscale
     ! video/x-raw,width={width},height={height}
     ! tee name=raw
 
 raw. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+     ! videorate name=rate drop-only=true
+     ! video/x-raw,framerate={detect_fps}/1
      ! videoscale
      ! video/x-raw,width={input_width},height={input_height},format=RGB
      ! tensor_converter
@@ -203,13 +203,21 @@ det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time
 
 compositor name=comp sink_0::zorder=1 sink_1::zorder=2
     ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
-    ! videoconvert ! tensor_converter
+    ! videoconvert ! tee name=view
+
+# Optional display branch, only when output.display is true:
+# view. ! queue ! videoconvert ! {display_sink} sync=false
+
+view. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+    ! videorate name=save_rate drop-only=true
+    ! video/x-raw,framerate={detect_fps}/1
+    ! tensor_converter
     ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
     ! mux.sink_1
 
 tensor_mux name=mux
     ! tensor_if name=gate compared_value=A_VALUE
-                compared-value-option=0,{scores_index}
+                compared-value-option=0:0:0:0,{scores_index}
                 supplied-value={threshold} operator=GE
                 then=TENSORPICK then-option=4 else=SKIP
 
@@ -236,9 +244,11 @@ in a path or URI.
 
 - **`uridecodebin3`** creates its video pad asynchronously. A closure bound to
   this camera's pipeline links it to `rate`. Audio pads are ignored.
-- **`videorate drop-only=true`** reduces the stream to `detect_fps`. It also
-  exposes `in`, `out`, and `drop` counters that the supervisor reads for stall
-  detection (section 8).
+- **`videorate drop-only=true`** reduces the detection branch to `detect_fps`
+  while the video and display branch stays at the source rate. A second
+  `videorate` on the save branch keeps JPEG output at `detect_fps`. The
+  detection `videorate` exposes `in`, `out`, and `drop` counters that the
+  supervisor reads for stall detection (section 8).
 - **File pacing.** For `file://` sources, `{file_pacing}` is `identity sync=true
   !`, which paces playback in real time. Without it a file would be decoded as
   fast as possible and the leaky queues would drop most frames. It is empty for

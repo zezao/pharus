@@ -26,6 +26,8 @@ shared_key = "pharus-detector" # every camera pipeline shares this model instanc
 [output]
 root = "detections"            # frames go to <root>/<camera-id>/frameNNNNNNNN.jpg
 jpeg_quality = 85
+display = false                # true opens a video window for testing
+display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
 
 [supervision]
 stall_timeout_seconds = 15

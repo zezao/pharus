@@ -19,6 +19,8 @@ shared_key = "pharus-detector"
 [output]
 root = "detections"
 jpeg_quality = 85
+display = false                # true opens a video window for testing
+display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
 
 [supervision]
 stall_timeout_seconds = 15

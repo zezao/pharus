@@ -17,9 +17,16 @@ shared_key = "pharus-detector"
 # output_order = "0:1:2:3"
 # output_type = "float32"
 
+# Optional for pharus-rtsp-server; the daemon ignores this table.
+# [rtsp_server]
+# host = "127.0.0.1"
+# base_port = 8554
+
 [output]
 root = "detections"
 jpeg_quality = 85
+display = false                # true opens a video window for testing
+display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
 
 [supervision]
 stall_timeout_seconds = 15

@@ -109,13 +109,15 @@ fn find_test_launch() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    for candidate in [
-        home.join(".local/lib/pharus-rtsp/test-launch"),
-        home.join(".local/bin/test-launch"),
-        PathBuf::from("/usr/bin/test-launch"),
-        PathBuf::from("/usr/local/bin/test-launch"),
-    ] {
+    let mut candidates = vec![manifest_dir().join("target/rtsp-tools/test-launch")];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".local/lib/pharus-rtsp/test-launch"));
+        candidates.push(home.join(".local/bin/test-launch"));
+    }
+    candidates.push(PathBuf::from("/usr/bin/test-launch"));
+    candidates.push(PathBuf::from("/usr/local/bin/test-launch"));
+    for candidate in candidates {
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -241,6 +243,7 @@ fn two_rtsp_pipelines_use_the_real_videos() {
         root: output_root,
         jpeg_quality: 85,
         start_index: 1,
+        display_sink: None,
     };
     let first_runner = PipelineRunner::build(
         &render_pipeline(
@@ -318,6 +321,7 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         root: output_root.clone(),
         jpeg_quality: 85,
         start_index: 1,
+        display_sink: None,
     };
     let second_output = first_output.clone();
     let first_runner = PipelineRunner::build(
@@ -367,6 +371,7 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         root: output_root,
         jpeg_quality: 85,
         start_index: first_before,
+        display_sink: None,
     };
     let restarted_runner = PipelineRunner::build(
         &render_pipeline(

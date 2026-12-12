@@ -103,6 +103,7 @@ fn real_video_does_not_explode_the_saved_frame_count() {
         root: output_root.clone(),
         jpeg_quality: 85,
         start_index: 1,
+        display_sink: None,
     };
     let detector = Arc::new(cpu_detector(model, labels));
     let description =

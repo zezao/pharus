@@ -67,6 +67,14 @@ fn default_shared_key() -> String {
 pub struct OutputConfig {
     pub root: PathBuf,
     pub jpeg_quality: u32,
+    #[serde(default)]
+    pub display: bool,
+    #[serde(default = "default_display_sink")]
+    pub display_sink: String,
+}
+
+fn default_display_sink() -> String {
+    "autovideosink".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +155,14 @@ impl Config {
         }
         if self.output.root.as_os_str().is_empty() {
             bail!("output.root must not be empty");
+        }
+        if self.output.display {
+            if self.output.display_sink.trim().is_empty() {
+                bail!("output.display_sink must not be empty");
+            }
+            if !is_safe_element_name(&self.output.display_sink) {
+                bail!("output.display_sink must be a GStreamer element factory name");
+            }
         }
 
         let mut ids = std::collections::HashSet::new();
@@ -241,6 +257,10 @@ pub fn parse_output_order(value: &str) -> Result<[u32; 4]> {
 }
 
 pub fn is_safe_camera_id(value: &str) -> bool {
+    is_safe_element_name(value)
+}
+
+fn is_safe_element_name(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()

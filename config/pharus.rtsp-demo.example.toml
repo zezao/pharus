@@ -1,0 +1,41 @@
+# Pharus RTSP demo: pharus-rtsp-server serves each camera at the RTSP URI below.
+# The same file is then passed to the Pharus daemon.
+# See docs/rfc/0001-phase1-detection-frames.md and the README.
+
+[detector]
+backend = "cpu"
+model = "/models/ssd_mobilenet_v1_coco_quant_postprocess.tflite"
+labels = "/models/coco_labels.txt"
+score_threshold = 0.3
+shared_key = "pharus-rtsp-demo"
+gate = false
+
+[rtsp_server]
+host = "127.0.0.1"
+base_port = 8554
+loop = true                    # rewind each video when it reaches EOS
+
+[output]
+root = "detections"
+jpeg_quality = 85
+display = true
+display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
+
+[pipeline]
+compositor_latency_ms = 100
+
+[[cameras]]
+id = "crowded"
+uri = "rtsp://127.0.0.1:8554/crowded"
+video = "/absolute/path/to/pharus/videos/crowded_city.mp4"
+detect_fps = 2
+width = 640
+height = 360
+
+[[cameras]]
+id = "pedestrians"
+uri = "rtsp://127.0.0.1:8555/pedestrians"
+# With no video= path, pharus-rtsp-server looks for videos/pedestrians.mp4.
+detect_fps = 2
+width = 640
+height = 360

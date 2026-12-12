@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -9,7 +8,7 @@ use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::{CameraConfig, PipelineConfig};
+use crate::config::{CameraConfig, OutputConfig, PipelineConfig};
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
     next_free_index, render_pipeline, OutputSpec, PipelineEvent, PipelineRunner,
@@ -27,8 +26,7 @@ pub struct CameraTask {
 pub fn spawn_camera(
     camera: CameraConfig,
     detector: Arc<ResolvedDetector>,
-    output_root: PathBuf,
-    jpeg_quality: u32,
+    output: OutputConfig,
     pipeline_config: PipelineConfig,
     stall_timeout: Duration,
     shutdown: Arc<AtomicBool>,
@@ -41,8 +39,7 @@ pub fn spawn_camera(
             if let Err(error) = run_camera(
                 &camera,
                 &detector,
-                &output_root,
-                jpeg_quality,
+                &output,
                 &pipeline_config,
                 stall_timeout,
                 &shutdown,
@@ -57,8 +54,7 @@ pub fn spawn_camera(
 fn run_camera(
     camera: &CameraConfig,
     detector: &ResolvedDetector,
-    output_root: &Path,
-    jpeg_quality: u32,
+    output: &OutputConfig,
     pipeline_config: &PipelineConfig,
     stall_timeout: Duration,
     shutdown: &AtomicBool,
@@ -70,16 +66,17 @@ fn run_camera(
             return Ok(());
         }
 
-        let camera_dir = output_root.join(&camera.id);
+        let camera_dir = output.root.join(&camera.id);
         fs::create_dir_all(&camera_dir)
             .with_context(|| format!("cannot create {}", camera_dir.display()))?;
         let start_index = next_free_index(&camera_dir)?;
-        let output = OutputSpec {
-            root: output_root.to_path_buf(),
-            jpeg_quality,
+        let output_spec = OutputSpec {
+            root: output.root.clone(),
+            jpeg_quality: output.jpeg_quality,
             start_index,
+            display_sink: output.display.then(|| output.display_sink.clone()),
         };
-        let description = render_pipeline(detector, camera, &output, pipeline_config)?;
+        let description = render_pipeline(detector, camera, &output_spec, pipeline_config)?;
 
         eprintln!(
             "pharus[{}]: starting pipeline at frame {start_index}",

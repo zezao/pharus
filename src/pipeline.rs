@@ -23,6 +23,7 @@ pub struct OutputSpec {
     pub root: PathBuf,
     pub jpeg_quality: u32,
     pub start_index: u64,
+    pub display_sink: Option<String>,
 }
 
 pub fn quote_gst(value: &str) -> String {
@@ -82,21 +83,22 @@ pub fn render_pipeline(
 
     let source = format!(
         "uridecodebin3 name=source uri={uri} caps={caps} \
-         ! {pacing}{Q_DROP_20} ! videorate name=rate drop-only=true \
-         ! video/x-raw,framerate={detect_fps}/1 \
+         ! {pacing}{Q_DROP_20} \
          ! videoconvert n-threads=1 ! videoscale n-threads=1 \
          ! video/x-raw,width={width},height={height},format=RGB ! tee name=raw",
-        detect_fps = camera.detect_fps,
         width = camera.width,
         height = camera.height,
     );
 
     let detect_branch = format!(
-        "raw. ! {Q_DROP_20} ! videoscale n-threads=1 \
+        "raw. ! {Q_DROP_20} ! videorate name=rate drop-only=true \
+         ! video/x-raw,framerate={detect_fps}/1 \
+         ! videoscale n-threads=1 \
          ! video/x-raw,width={input_width},height={input_height},format=RGB \
          ! tensor_converter \
          ! tensor_filter name=detector framework={framework} model={model}{custom}{shared_key}{transform} \
          ! tee name=det",
+        detect_fps = camera.detect_fps,
         input_width = detector.input_width,
         input_height = detector.input_height,
         framework = detector.framework,
@@ -121,6 +123,16 @@ pub fn render_pipeline(
         "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency={compositor_latency} \
          ! {Q_DROP_20} ! videoconvert n-threads=1"
     );
+    let (compositor_defs, save_head) = match output.display_sink.as_deref() {
+        Some(sink) => (
+            format!(
+                "{compositor_prefix} ! {Q_DROP_20} ! tee name=view\n\
+                 view. ! {Q_DROP_10} ! videoconvert n-threads=1 ! {sink} sync=false\n"
+            ),
+            "view.".to_string(),
+        ),
+        None => (String::new(), compositor_prefix),
+    };
 
     if detector.gate {
         let score_tensor = detector
@@ -136,8 +148,10 @@ pub fn render_pipeline(
             threshold = detector.score_threshold,
         );
         let compositor = format!(
-            "{compositor_prefix} ! {Q_DROP_20} ! tensor_converter \
-             ! {Q_DROP_20} ! mux.sink_1"
+            "{save_head} ! {Q_DROP_20} ! videorate name=save_rate drop-only=true \
+             ! video/x-raw,framerate={detect_fps}/1 ! tensor_converter \
+             ! {Q_DROP_20} ! mux.sink_1",
+            detect_fps = camera.detect_fps,
         );
         let detector_to_mux = format!("det. ! {Q_DROP_20} ! mux.sink_0");
         let save = format!(
@@ -149,19 +163,22 @@ pub fn render_pipeline(
         );
         Ok(format!(
             "{source}\n{detect_branch}\n{mux_chain}\n{detector_to_mux}\n\
-             {compositor}\n{video_branch}\n{overlay_branch}\n{save}"
+             {compositor_defs}{compositor}\n{video_branch}\n{overlay_branch}\n{save}"
         ))
     } else {
         let save = format!(
-            "{compositor_prefix} ! {Q_DROP_20} ! tensor_converter ! {Q_DROP_20} \
+            "{save_head} ! {Q_DROP_20} ! videorate name=save_rate drop-only=true \
+             ! video/x-raw,framerate={detect_fps}/1 \
+             ! tensor_converter ! {Q_DROP_20} \
              ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
              ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
              ! multifilesink location={location} index={start_index}",
+            detect_fps = camera.detect_fps,
             jpeg_quality = output.jpeg_quality,
             start_index = output.start_index,
         );
         Ok(format!(
-            "{source}\n{detect_branch}\n{save}\n{video_branch}\n{overlay_branch}"
+            "{source}\n{detect_branch}\n{compositor_defs}{save}\n{video_branch}\n{overlay_branch}"
         ))
     }
 }
@@ -380,6 +397,7 @@ mod tests {
             root: PathBuf::from("/tmp/detections with space"),
             jpeg_quality: 85,
             start_index: 7,
+            display_sink: None,
         }
     }
 
@@ -426,6 +444,23 @@ mod tests {
         assert!(pipeline.contains("model=\"/tmp/a model.tflite\""));
         assert!(pipeline.contains("option2=\"/tmp/coco labels.txt\""));
         assert!(pipeline.contains("location=\"/tmp/detections with space/cam0/frame%08d.jpg\""));
+    }
+
+    #[test]
+    fn display_branch_uses_the_configured_sink() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.display_sink = Some("autovideosink".to_string());
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains("tee name=view"));
+        assert!(pipeline.contains("view. !"));
+        assert!(pipeline.contains("autovideosink sync=false"));
+
+        output.display_sink = None;
+        let plain =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(!plain.contains("tee name=view"));
     }
 
     #[test]
@@ -510,6 +545,7 @@ mod latency_tests {
             root: PathBuf::from("/tmp/out"),
             jpeg_quality: 85,
             start_index: 1,
+            display_sink: None,
         };
         let config = PipelineConfig {
             compositor_latency_ms: 250,

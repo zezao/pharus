@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source_file="$root/tools/rtsp-test-launch/test-launch.c"
+output_dir="${PHARUS_RTSP_TOOL_DIR:-$root/target/rtsp-tools}"
+output="$output_dir/test-launch"
+
+die() {
+  printf 'build-rtsp-test-launch: %s\n' "$*" >&2
+  exit 1
+}
+
+mkdir -p "$output_dir"
+
+if pkg-config --exists gstreamer-rtsp-server-1.0 2>/dev/null; then
+  cc -o "$output" "$source_file" \
+    $(pkg-config --cflags --libs gstreamer-rtsp-server-1.0)
+  printf '%s\n' "$output"
+  exit 0
+fi
+
+command -v cc >/dev/null 2>&1 || die "a C compiler is required"
+command -v apt-get >/dev/null 2>&1 || die "apt-get is needed to fetch gst-rtsp-server"
+command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is needed to extract the packages"
+
+multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)
+if [[ -z "$multiarch" ]]; then
+  case "$(uname -m)" in
+    x86_64) multiarch=x86_64-linux-gnu ;;
+    aarch64) multiarch=aarch64-linux-gnu ;;
+    arm*) multiarch=arm-linux-gnueabihf ;;
+    *) die "cannot determine the Debian multiarch tuple" ;;
+  esac
+fi
+
+deb_dir="$output_dir/debs"
+extract_dir="$output_dir/root"
+rm -rf "$deb_dir" "$extract_dir"
+mkdir -p "$deb_dir" "$extract_dir"
+
+(
+  cd "$deb_dir"
+  apt-get download libgstrtspserver-1.0-0 libgstrtspserver-1.0-dev
+)
+
+for package in "$deb_dir"/*.deb; do
+  dpkg-deb -x "$package" "$extract_dir"
+done
+rm -rf "$deb_dir"
+
+cc -o "$output" "$source_file" \
+  -I"$extract_dir/usr/include/gstreamer-1.0" \
+  $(pkg-config --cflags --libs \
+    gstreamer-1.0 gstreamer-rtsp-1.0 gstreamer-rtp-1.0 gstreamer-sdp-1.0 \
+    gstreamer-net-1.0 gstreamer-app-1.0 gstreamer-video-1.0) \
+  -L"$extract_dir/usr/lib/$multiarch" -lgstrtspserver-1.0 \
+  -Wl,-rpath,"$extract_dir/usr/lib/$multiarch"
+
+printf '%s\n' "$output"

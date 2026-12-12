@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Per-camera NNStreamer pipelines sharing one Coral EdgeTPU model"
 license = "MIT OR Apache-2.0"
+default-run = "pharus"
+
+[[bin]]
+name = "pharus-rtsp-server"
+path = "src/bin/pharus_rtsp_server.rs"
 
 [dependencies]
 anyhow = "1"
