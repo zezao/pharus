@@ -1,0 +1,27 @@
+# Pharus demo: CPU backend on a video file. No camera and no Coral needed.
+# See docs/rfc/0001-phase1-detection-frames.md, section 11.
+
+[detector]
+backend = "cpu"
+# The CPU backend needs the plain (non-EdgeTPU) model, not the *_edgetpu.tflite file.
+model = "/models/ssd_mobilenet_v2_coco_quant_postprocess.tflite"
+labels = "/models/coco_labels.txt"
+input_width = 300
+input_height = 300
+output_order = "0:1:2:3"
+score_threshold = 0.6
+
+[output]
+root = "detections"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+
+[[cameras]]
+id = "demo"
+uri = "file:///samples/street.mp4"
+detect_fps = 2
+width = 1280
+height = 720
+loop = true                    # file:// sources only

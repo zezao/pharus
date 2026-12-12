@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly USBIPD_DEFAULT='/mnt/c/Program Files/usbipd-win/usbipd.exe'
+readonly -a CORAL_IDS=('18d1:9302' '1a6e:089a')
+
+USBIPD=''
+BUSID_OVERRIDE=''
+NO_BIND=0
+
+die() {
+  printf 'coral-usbip: %s\n' "$*" >&2
+  exit 1
+}
+
+say() {
+  printf '%s\n' "$*"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: coral-usbip [OPTIONS]
+
+Share the Coral USB Accelerator with WSL and attach it via usbipd-win.
+
+Options:
+  --status        Show Coral state in Windows and WSL, then exit
+  --reset         Detach and re-attach (use after firmware upload or if it hangs)
+  --busid BUSID   Target a specific usbipd bus ID instead of auto-detecting
+  --no-bind       Do not request Windows elevation to share the device
+  -h, --help      Show this help
+
+The first run for a given Coral USB ID may show a Windows UAC prompt to bind
+the device. Bindings persist across reboots. A cold Coral appears as
+1a6e:089a; after libedgetpu uploads firmware it re-enumerates as 18d1:9302.
+EOF
+}
+
+is_coral() {
+  local id
+  for id in "${CORAL_IDS[@]}"; do
+    [[ "$1" == "$id" ]] && return 0
+  done
+  return 1
+}
+
+find_usbipd() {
+  if [[ -n "${CORAL_USBIPD:-}" ]]; then
+    [[ -x "$CORAL_USBIPD" ]] || die "CORAL_USBIPD is not executable: $CORAL_USBIPD"
+    printf '%s\n' "$CORAL_USBIPD"
+    return 0
+  fi
+  if command -v usbipd.exe >/dev/null 2>&1; then
+    command -v usbipd.exe
+    return 0
+  fi
+  if [[ -x "$USBIPD_DEFAULT" ]]; then
+    printf '%s\n' "$USBIPD_DEFAULT"
+    return 0
+  fi
+  if command -v powershell.exe >/dev/null 2>&1; then
+    local win
+    win=$(powershell.exe -NoProfile -Command '(Get-Command usbipd -ErrorAction SilentlyContinue).Source' 2>/dev/null | tr -d '\r' || true)
+    if [[ -n "$win" ]]; then
+      wslpath -u "$win"
+      return 0
+    fi
+  fi
+  die "usbipd-win not found. Install it on Windows with: winget install --interactive --exact dorssel.usbipd-win"
+}
+
+usbipd_list() {
+  "$USBIPD" list 2>/dev/null | tr -d '\r'
+}
+
+find_coral() {
+  local out best
+  out=$(usbipd_list) || die "failed to run usbipd list"
+  if [[ -n "$BUSID_OVERRIDE" ]]; then
+    best=$(awk -v b="$BUSID_OVERRIDE" '
+      $1 == b && $2 ~ /^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$/ {
+        state = "Unknown"
+        if ($0 ~ /Not shared[[:space:]]*$/) state = "Not shared"
+        else if ($0 ~ /Attached[[:space:]]*$/) state = "Attached"
+        else if ($0 ~ /Shared[[:space:]]*$/) state = "Shared"
+        print $1, $2, state
+        exit
+      }' <<<"$out")
+  else
+    best=$(awk '
+      $1 ~ /^[0-9]+-[0-9]+$/ && $2 ~ /^(18d1:9302|1a6e:089a)$/ {
+        state = "Unknown"
+        if ($0 ~ /Not shared[[:space:]]*$/) state = "Not shared"
+        else if ($0 ~ /Attached[[:space:]]*$/) state = "Attached"
+        else if ($0 ~ /Shared[[:space:]]*$/) state = "Shared"
+        line = $1 " " $2 " " state
+        if ($2 == "18d1:9302") {
+          print line
+          found = 1
+          exit
+        }
+        if (boot == "") boot = line
+      }
+      END {
+        if (!found && boot != "") print boot
+      }' <<<"$out")
+  fi
+  [[ -n "$best" ]] || return 1
+  printf '%s\n' "$best"
+}
+
+wsl_coral_node() {
+  local d vid pid bus dev
+  for d in /sys/bus/usb/devices/*; do
+    [[ -r "$d/idVendor" && -r "$d/idProduct" ]] || continue
+    vid=$(<"$d/idVendor")
+    pid=$(<"$d/idProduct")
+    is_coral "$vid:$pid" || continue
+    bus=$(<"$d/busnum")
+    dev=$(<"$d/devnum")
+    printf '/dev/bus/usb/%03d/%03d %s:%s\n' "$bus" "$dev" "$vid" "$pid"
+    return 0
+  done
+  return 1
+}
+
+wait_wsl_device() {
+  local node
+  for _ in {1..20}; do
+    if node=$(wsl_coral_node); then
+      say "WSL device: ${node%% *} (${node#* })"
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+wait_shared() {
+  local line b v s
+  for _ in {1..20}; do
+    line=$(find_coral || true)
+    if [[ -n "$line" ]]; then
+      read -r b v s <<<"$line"
+      if [[ "$s" == "Shared" || "$s" == "Attached" ]]; then
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+bind_device() {
+  local busid="$1" vidpid="$2" kind value win
+  if ((NO_BIND)); then
+    die "Coral is not shared; rerun without --no-bind to allow a Windows UAC prompt"
+  fi
+  if [[ -n "$BUSID_OVERRIDE" ]]; then
+    kind=busid
+    value=$busid
+  else
+    kind=hardware-id
+    value=$vidpid
+  fi
+  win=$(wslpath -w "$USBIPD")
+  say "Sharing Coral $vidpid with usbipd (approve the Windows UAC prompt)..."
+  if ! powershell.exe -NoProfile -Command "\$p = Start-Process -FilePath '$win' -ArgumentList @('bind','--$kind','$value') -Verb RunAs -Wait -PassThru; exit \$p.ExitCode" >/dev/null 2>&1; then
+    die "usbipd bind failed or the UAC prompt was cancelled"
+  fi
+  if ! wait_shared; then
+    die "Coral is still not shared after bind"
+  fi
+}
+
+attach_device() {
+  local busid="$1" out
+  say "Attaching bus $busid to WSL..."
+  if ! out=$("$USBIPD" attach --wsl --busid "$busid" 2>&1); then
+    out=${out//$'\r'/}
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    die "usbipd attach failed"
+  fi
+  if ! wait_wsl_device; then
+    die "device is attached in Windows but did not appear in WSL"
+  fi
+}
+
+ensure_device() {
+  local line b v s node
+  line=$(find_coral || true)
+  [[ -n "$line" ]] || die "Coral not found; check the USB cable and run: usbipd list"
+  read -r b v s <<<"$line"
+  if [[ "$s" == "Not shared" ]]; then
+    bind_device "$b" "$v"
+    line=$(find_coral || true)
+    [[ -n "$line" ]] || die "Coral disappeared after bind"
+    read -r b v s <<<"$line"
+  fi
+  if [[ "$s" == "Shared" ]]; then
+    attach_device "$b"
+  elif [[ "$s" == "Attached" ]]; then
+    if node=$(wsl_coral_node); then
+      say "Coral already attached ($b $v) at ${node%% *}"
+    else
+      say "Coral is attached in Windows but not visible here; re-attaching..."
+      "$USBIPD" detach --busid "$b" >/dev/null 2>&1 || true
+      sleep 1
+      attach_device "$b"
+    fi
+  else
+    die "unexpected usbipd state for $b: $s"
+  fi
+  if [[ "$v" == "1a6e:089a" ]]; then
+    say "Coral is in bootloader mode; libedgetpu will upload firmware on first use."
+    say "If the first open fails, run: coral-usbip --reset"
+  fi
+}
+
+reset_device() {
+  local line b v s node
+  line=$(find_coral || true)
+  [[ -n "$line" ]] || die "Coral not found; nothing to reset"
+  read -r b v s <<<"$line"
+  if [[ "$s" == "Attached" ]]; then
+    say "Detaching bus $b..."
+    "$USBIPD" detach --busid "$b" >/dev/null 2>&1 || true
+  fi
+  sleep 3
+  line=''
+  for _ in {1..20}; do
+    line=$(find_coral || true)
+    [[ -n "$line" ]] && break
+    sleep 0.5
+  done
+  [[ -n "$line" ]] || die "Coral did not reappear after detach"
+  read -r b v s <<<"$line"
+  if [[ "$s" == "Not shared" ]]; then
+    bind_device "$b" "$v"
+    line=$(find_coral || true)
+    [[ -n "$line" ]] || die "Coral disappeared after bind"
+    read -r b v s <<<"$line"
+  fi
+  if [[ "$s" == "Attached" ]]; then
+    if node=$(wsl_coral_node); then
+      say "Coral already attached at ${node%% *}"
+    else
+      "$USBIPD" detach --busid "$b" >/dev/null 2>&1 || true
+      sleep 1
+      attach_device "$b"
+    fi
+  else
+    attach_device "$b"
+  fi
+}
+
+show_status() {
+  local line='' b='' v='' s='' node
+  line=$(find_coral || true)
+  if [[ -z "$line" ]]; then
+    say "Windows: Coral not found"
+  else
+    read -r b v s <<<"$line"
+    say "Windows: bus $b  $v  $s"
+  fi
+  if node=$(wsl_coral_node); then
+    say "WSL:     ${node%% *}  (${node#* })"
+  else
+    say "WSL:     not visible"
+  fi
+  [[ -n "$line" && "$s" == "Attached" ]] || return 1
+  wsl_coral_node >/dev/null
+}
+
+main() {
+  local mode=ensure
+  while (($#)); do
+    case "$1" in
+      --status)
+        mode=status
+        shift
+        ;;
+      --reset)
+        mode=reset
+        shift
+        ;;
+      --busid)
+        [[ $# -ge 2 && -n "$2" ]] || die "--busid requires a value"
+        BUSID_OVERRIDE=$2
+        shift 2
+        ;;
+      --no-bind)
+        NO_BIND=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown option: $1 (try --help)"
+        ;;
+    esac
+  done
+  [[ -n "${WSL_DISTRO_NAME:-}" ]] || die "this script must run inside WSL"
+  command -v powershell.exe >/dev/null 2>&1 || die "Windows interop (powershell.exe) is not available"
+  USBIPD=$(find_usbipd)
+  case "$mode" in
+    status) show_status ;;
+    reset) reset_device ;;
+    ensure) ensure_device ;;
+  esac
+}
+
+main "$@"

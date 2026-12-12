@@ -1,0 +1,90 @@
+# Roadmap: Possible Later
+
+Everything here is **not** in Phase 1. Phase 1 saves frames that contain a
+detection, as described in [RFC 0001](rfc/0001-phase1-detection-frames.md).
+
+Each item says why it waits and, where known, how to build it with native
+GStreamer or NNStreamer components first, so the Rust code stays small. The
+"native hint" entries are ideas to verify, not tested designs.
+
+## Suggested order
+
+1. Disk safeguards (A1, A2). They are cheap and the daemon is not safe to leave
+   running without them.
+2. Benchmarks and a demo (G1, G2). Cheap, and they make the project
+   presentable.
+3. Better output (A3 to A6) and observability (B1, B2).
+4. Recording (D1) and everything on top of detection (C, E).
+5. Platform work (F) and the engineering experiments (G3, G4) as interest
+   dictates.
+
+## A. Output and disk safety
+
+| # | Item | Why later | Native hint |
+|---|---|---|---|
+| A1 | Disk cap per camera | Not needed to prove the slice | `multifilesink max-files=N` deletes the oldest files written by that element. It does not know about files from earlier runs, so old files need A2 |
+| A2 | Retention (age or total size, across restarts) | Needs a scan of the output tree | A small periodic Rust task that deletes the oldest files; no native element does this |
+| A3 | Cooldown between saved frames | Not needed for the first demo | Probably a `videorate drop-only=true max-rate=1` before `jpegenc`, to verify |
+| A4 | Label filters (for example `person`, `car` only) | Needs a way to look at class IDs | `tensor_if` can compare class values, but only for a fixed position; general filters probably need Rust (B3 or C1) |
+| A5 | Timestamped file names | `multifilesink` only counts | Options: a Rust writer fed by an `appsink`, or `multifilesink post-messages=true` and renaming, or date-partitioned directories created by Rust |
+| A6 | Raw frames in addition to annotated ones | Phase 1 draws boxes into the JPEG | Another `tee` branch to a second `multifilesink`, without the overlay |
+
+## B. Observability
+
+| # | Item | Why later | Native hint |
+|---|---|---|---|
+| B1 | Structured metadata (JSON next to each JPEG) with labels, scores, boxes, time | Phase 1 only needs frames | Needs tensors in Rust, so an `appsink` on the detector output (see C1) |
+| B2 | Statistics and counters per camera (frames in, dropped, detections, latency) | Logging is enough for Phase 1 | `videorate` exposes `in`, `out`, `drop`; queue levels are readable properties |
+| B3 | Typed event model with a bounded non-blocking channel to a consumer | No consumer exists yet | Keep media callbacks non-blocking and `try_send` into a Tokio channel |
+| B4 | Metrics endpoint (Prometheus style) | Needs B2 | A tiny HTTP listener in Rust |
+| B5 | Benchmark table in the README: CPU %, match latency, dropped frames, for 1, 2, and 4 cameras on the Coral and on the CPU | Not needed to finish Phase 1 | Measure with B2 and system tools; high value for a portfolio |
+
+## C. Detection features
+
+| # | Item | Why later | Native hint |
+|---|---|---|---|
+| C1 | Detection decoding in Rust (structured detections) | Phase 1 uses native decoding | `appsink` on the `tensor_filter` output, parse four float tensors. Unit-testable. Prerequisite for most of B and C |
+| C2 | Motion gating (run the detector only when something moves) | Large feature on its own | Frame differencing on a downscaled copy; the detect branch is the place to add it |
+| C3 | Object tracking and object lifecycle | Needs C1 | Rust, or a native tracker if one fits |
+| C4 | Zones, masks, object filters | Needs C1 | Rust, applied to the decoded boxes |
+| C5 | Review items and events (an "event" with a start, an end, and best frame) | Needs C3 | Application layer |
+| C6 | Face recognition, license plate recognition, semantic search | Far beyond Phase 1 | Separate models and enrichment steps |
+
+## D. Recording
+
+| # | Item | Why later | Native hint |
+|---|---|---|---|
+| D1 | Continuous recording in segments | Not part of the original goal | Passthrough, not re-encoding: `rtspsrc ! depay ! parse ! splitmuxsink`, branched before the decoder. Changes the shape of the camera pipeline, so plan it as a new RFC |
+| D2 | Event clips | Needs D1 and C5 | Cut from segments by time |
+| D3 | Recording retention | Needs D1 | Same task as A2, extended |
+
+## E. Application layer
+
+| # | Item | Why later | Native hint |
+|---|---|---|---|
+| E1 | SQLite index of detections and files | Needs B1 | Rust, from the event stream (B3) |
+| E2 | MQTT | Needs B3 | A consumer of the event stream |
+| E3 | HTTP API | Needs E1 | Rust, for example with Axum |
+| E4 | Web UI | Needs E3 | Separate front end |
+| E5 | Home Assistant integration | Needs E2 | MQTT discovery |
+
+## F. Platform
+
+| # | Item | Why later | Native hint |
+|---|---|---|---|
+| F1 | Other detectors and accelerators (Hailo, OpenVINO, GPU) | Coral first | Another `tensor_filter` framework behind the same detector config |
+| F2 | Multiple detectors and load balancing | Needs a scheduling design | Per-camera detector choice first |
+| F3 | Hardware video decoding | Decode is the largest CPU cost, but it varies by machine | Platform decoder elements chosen by config |
+| F4 | Automatic stream size and model introspection | Phase 1 takes sizes from config | Read caps after negotiation; parse TFLite metadata |
+| F5 | Runtime add and remove of cameras, config reload | Phase 1 reads the config at startup | Easy with one pipeline per camera: start or stop a supervisor thread |
+| F6 | Restreaming (RTSP, WebRTC, HLS) | Not an NVR core | go2rtc or MediaMTX alongside |
+| F7 | Container image for the CPU backend | Nice for strangers | A Dockerfile with GStreamer and NNStreamer |
+
+## G. Engineering and portfolio
+
+| # | Item | Why later | Notes |
+|---|---|---|---|
+| G1 | CI running the Rust tests and the CPU integration tests | The tests come first | Needs the sample clip and the CPU model in a cache |
+| G2 | Demo GIF or short video in the README | Needs a working M2 | Record the sample clip with saved frames |
+| G3 | Custom Rust GStreamer plugins: fair N-to-1 `roundrobin` and route-based 1-to-N `streamrouter` | Solves a problem Phase 1 does not have | Build as a generic, standalone crate with its own tests. A good showcase once Phase 1 is done |
+| G4 | A TFLite-based Rust detector without NNStreamer | Last resort | Only if the shared detector cannot be made to work |

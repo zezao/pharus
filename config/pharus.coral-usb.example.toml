@@ -1,0 +1,35 @@
+# Pharus example: USB Coral with RTSP cameras.
+# Copy to config/pharus.toml and edit. See docs/rfc/0001-phase1-detection-frames.md, section 9.
+
+[detector]
+backend = "edgetpu"            # "edgetpu" | "cpu"
+device = "usb"                 # edgetpu only: "usb" (default) | "pci"
+model = "/models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite"
+labels = "/models/coco_labels.txt"
+input_width = 300
+input_height = 300
+output_order = "0:1:2:3"       # "locations:classes:scores:count" tensor indexes; or "3:2:1:0"
+score_threshold = 0.6          # must be a multiple of 0.01
+
+[output]
+root = "detections"            # frames go to <root>/<camera-id>/frameNNNNNNNN.jpg
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+
+# There is no disk cap and no cooldown in Phase 1. Keep detect_fps low.
+
+[[cameras]]
+id = "cam0"
+uri = "rtsp://192.168.3.230:8556/stream1"   # prefer the camera's sub-stream
+detect_fps = 2
+width = 1024                   # saved frame size; use the camera's aspect ratio
+height = 576
+
+[[cameras]]
+id = "cam1"
+uri = "rtsp://192.168.3.230:8554/stream1"
+detect_fps = 2
+width = 1024
+height = 576

@@ -1,0 +1,524 @@
+# RFC 0001: Pharus Phase 1, Detection Frames
+
+- Status: Draft (revision 3)
+- Date: 2026-12-11
+- Scope: Phase 1
+- Related ADRs:
+  - [ADR 0001](../adr/0001-one-pipeline-per-camera.md)
+  - [ADR 0002](../adr/0002-native-nnstreamer-components.md)
+  - [ADR 0003](../adr/0003-thin-rust-supervisor.md)
+  - [ADR 0004](../adr/0004-detector-backends-and-hardware.md)
+  - [ADR 0005](../adr/0005-saved-frame-output.md)
+- Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
+- Deferred work: [Roadmap](../roadmap.md)
+
+## 1. Summary
+
+Pharus is a small Rust daemon that runs NNStreamer pipelines. Phase 1 does one
+thing:
+
+> Watch one or more RTSP cameras or video files, detect objects on a shared
+> Coral EdgeTPU (USB by default), and save every frame that contains a
+> detection to disk as a JPEG with the boxes drawn on it.
+
+Three rules shape the design:
+
+1. **Native first.** GStreamer and NNStreamer elements do the decoding,
+   detection, box drawing, gating, and saving. Rust only reads the config,
+   builds the pipelines, and keeps them alive. Rust never touches a frame or a
+   tensor.
+2. **Finish a thin slice.** One camera end to end, then many. A demoable result
+   beats an ambitious design.
+3. **Runnable by a stranger.** Someone with no camera and no Coral can run
+   Pharus on a video file with a CPU backend and see saved frames.
+
+Anything not in this document is in the [roadmap](../roadmap.md).
+
+## 2. Goals and Non-Goals
+
+### 2.1 Goals
+
+- Read RTSP cameras and `file://` videos, configured in TOML.
+- Detect objects with NNStreamer's `tensor_filter`, using the USB Coral by
+  default, PCI as an option, or a CPU backend.
+- Share one detector across all cameras.
+- Save each frame that has a detection above the threshold as a JPEG with boxes
+  drawn, in a per-camera directory.
+- Guarantee by construction that a detection is never attributed to the wrong
+  camera.
+- Isolate camera failures: a stalled or disconnected camera reconnects without
+  disturbing the others.
+- Keep the Rust code small.
+
+### 2.2 Non-Goals
+
+Everything below is deferred to the [roadmap](../roadmap.md):
+
+- JSON metadata, timestamped file names, structured events, metrics.
+- Cooldown between saves, label filters, disk cap, retention.
+- Motion gating, tracking, zones, masks, review items.
+- Video recording and clips.
+- MQTT, HTTP API, web UI, Home Assistant.
+- Multiple detectors, other accelerators, hardware decoding.
+- Custom GStreamer plugins and Rust-side tensor decoding.
+- Runtime add/remove of cameras and config reload.
+
+## 3. Decisions at a Glance
+
+| # | Decision | Record | Status |
+|---|---|---|---|
+| D1 | Output is an annotated JPEG per detection frame, counter-named, one directory per camera | [ADR 0005](../adr/0005-saved-frame-output.md) | Accepted |
+| D2 | Native NNStreamer components for detection, decoding, gating, and saving | [ADR 0002](../adr/0002-native-nnstreamer-components.md) | Accepted |
+| D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
+| D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
+| D5 | One pipeline per camera with one shared detector | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Proposed, pending Spike 0001** |
+| D5b | Fallback: one pipeline with stock `funnel` and `streamiddemux` | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | Used only if D5 fails |
+
+## 4. Architecture
+
+### 4.1 Who does what
+
+| Concern | Done by |
+|---|---|
+| Config parsing and validation | Rust |
+| Building each camera's pipeline from a template | Rust |
+| Linking the decoder's video pad | Rust (one `pad-added` closure per camera) |
+| Creating the output directory, choosing the first file number | Rust |
+| Reconnect, backoff, stall detection, shutdown | Rust |
+| Decode, rate limit, scale, convert | GStreamer |
+| Inference | NNStreamer `tensor_filter` |
+| Decoding detections and drawing boxes | NNStreamer `tensor_decoder` and GStreamer `compositor` |
+| Deciding whether to keep a frame | NNStreamer `tensor_if` |
+| JPEG encoding and writing | GStreamer `jpegenc` and `multifilesink` |
+
+### 4.2 Primary topology (D5): one pipeline per camera
+
+```
+ Rust process "pharus"
+ ┌─────────────────────────────────────────────────────────────────────────┐
+ │ config ─► one supervisor thread per camera                              │
+ │                                                                         │
+ │  Pipeline "cam0"                                     Pipeline "cam1" …  │
+ │  ┌───────────────────────────────────────────────┐                      │
+ │  │ uridecodebin3 ─► videorate ─► videoscale ─► tee                      │
+ │  │                                              │                       │
+ │  │      ┌───────────────────────────────────────┴──────────┐            │
+ │  │      ▼                                                  ▼            │
+ │  │  preprocess ─► tensor_filter ─► tee               video queue        │
+ │  │   (model size)  (shared detector)  │                    │            │
+ │  │                          ┌─────────┴─────────┐          │            │
+ │  │                          ▼                   ▼          │            │
+ │  │                   tensor_decoder        raw detections  │            │
+ │  │                   (draws boxes)               │         │            │
+ │  │                          │                    │         │            │
+ │  │                          └───► compositor ◄───┼─────────┘            │
+ │  │                                    │          │                      │
+ │  │                          tensor_converter     │                      │
+ │  │                                    └─► tensor_mux ◄┘                 │
+ │  │                                           │                          │
+ │  │                          tensor_if (top score ≥ threshold)           │
+ │  │                                           │ yes                      │
+ │  │                          tensor_decoder ─► jpegenc ─► multifilesink  │
+ │  └───────────────────────────────────────────────┘                      │
+ │                                                                         │
+ │  All tensor_filter elements share one model instance (same key).        │
+ └─────────────────────────────────────────────────────────────────────────┘
+```
+
+Properties:
+
+- **Routing does not exist.** A detection comes back in the pipeline that sent
+  the frame, so it cannot reach another camera. This removes the Python POC's
+  identity bug as a class.
+- **Failure isolation is real.** Reconnecting a camera stops that camera's
+  pipeline and builds a new one. No pads are added to or released from a shared
+  live pipeline.
+- **Ownership is trivial.** Each camera thread owns its pipeline. There is no
+  shared mutable "current camera".
+- The pipeline string is the same for every camera, with different values
+  substituted. Element names can repeat across pipelines.
+
+### 4.3 Fallback topology (D5b): one pipeline
+
+Used only if Spike 0001 shows that the shared detector does not work on the
+USB Coral. It is the Python POC's topology with its bug fixed:
+
+- all cameras feed one `funnel`, then one preprocess and `tensor_filter` chain,
+  then one `streamiddemux`;
+- each camera's branch stamps its stream-id with the camera ID, using a pad
+  probe;
+- each demuxed pad goes to that camera's own tail (decoder, compositor, mux,
+  gate, JPEG, file), chosen by `pad.stream_id()`, never by a "current camera"
+  variable.
+
+The config, output format, and tail are unchanged. The cost is that reconnecting
+a camera means releasing a `funnel` request pad on a live pipeline.
+[ADR 0001](../adr/0001-one-pipeline-per-camera.md) has the details.
+
+## 5. Camera Pipeline
+
+### 5.1 Template
+
+Rust renders this template once per camera. Values in `{braces}` come from the
+config or are derived (section 5.3).
+
+```text
+uridecodebin3 name=source uri={uri}
+    ! {file_pacing}videorate name=rate drop-only=true
+    ! video/x-raw,framerate={detect_fps}/1
+    ! videoconvert ! videoscale
+    ! video/x-raw,width={width},height={height}
+    ! tee name=raw
+
+raw. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+     ! videoscale
+     ! video/x-raw,width={input_width},height={input_height},format=RGB
+     ! tensor_converter
+     ! tensor_filter framework={framework} model={model} custom={custom}
+                     shared-tensor-filter-key=pharus-detector
+     ! tee name=det
+
+raw. ! queue leaky=downstream max-size-buffers=30 max-size-bytes=0 max-size-time=0
+     ! comp.sink_0
+
+det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+     ! tensor_decoder mode=bounding_boxes
+                      option1=mobilenet-ssd-postprocess
+                      option2={labels}
+                      option3={output_order},{threshold_percent}
+                      option4={width}:{height}
+                      option5={input_width}:{input_height}
+     ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+     ! comp.sink_1
+
+det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+     ! mux.sink_0
+
+compositor name=comp sink_0::zorder=1 sink_1::zorder=2
+    ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+    ! videoconvert ! tensor_converter
+    ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+    ! mux.sink_1
+
+tensor_mux name=mux
+    ! tensor_if name=gate compared_value=A_VALUE
+                compared-value-option=0,{scores_index}
+                supplied-value={threshold} operator=GE
+                then=TENSORPICK then-option=4 else=SKIP
+
+gate.src_0
+    ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
+    ! tensor_decoder mode=direct_video ! videoconvert
+    ! jpegenc quality={jpeg_quality}
+    ! multifilesink location={output_root}/{camera_id}/frame%08d.jpg index={start_index}
+```
+
+The template follows the Python POC's native chain, which already ran on the
+target. Changes from the POC: values come from config instead of hard-coded
+strings, the model's output order and the threshold are configured once, the
+frame size is fixed by the pipeline, and the shared detector key is added.
+
+### 5.2 How the stages work
+
+- **`uridecodebin3`** creates its video pad asynchronously. A closure bound to
+  this camera's pipeline links it to `rate`. Audio pads are ignored.
+- **`videorate drop-only=true`** reduces the stream to `detect_fps`. It also
+  exposes `in`, `out`, and `drop` counters that the supervisor reads for stall
+  detection (section 8).
+- **File pacing.** For `file://` sources, `{file_pacing}` is `identity sync=true
+  !`, which paces playback in real time. Without it a file would be decoded as
+  fast as possible and the leaky queues would drop most frames. It is empty for
+  live sources.
+- **`videoscale` to `width` x `height`** fixes the size of the saved frame, so
+  the box overlay (`option4`) always matches the video it is drawn on. The frame
+  is stretched if the camera's aspect ratio differs, so set `width` and `height`
+  to the camera's aspect ratio.
+- **Detect branch.** A second `videoscale` makes the model input. The
+  `tensor_filter` runs the detector. Its four output tensors are boxes,
+  classes, scores, and count, in the order given by `output_order`.
+- **Overlay branch.** `tensor_decoder mode=bounding_boxes` turns the detections
+  into a transparent video overlay of the same size as the saved frame.
+  `compositor` draws it on the video. The video and overlay are paired by
+  timestamp inside `compositor`.
+- **Gate.** `tensor_mux` combines the four raw detection tensors (indexes 0 to
+  3) with the annotated frame as a fifth tensor (index 4). `tensor_if` looks at
+  the first value of the scores tensor and passes tensor 4 only when it is at
+  or above the threshold. Otherwise the frame is skipped.
+- **Save.** `tensor_decoder mode=direct_video` turns the tensor back into video.
+  `jpegenc` and `multifilesink` write `frame00000001.jpg`, `frame00000002.jpg`,
+  and so on.
+- **Leaky queues** between stages drop the oldest frames when something is
+  slow, so a slow detector never stalls decoding. Queue sizes are the POC's
+  values scaled down. Memory is bounded: 30 frames of 1280x720 video is about
+  40 MB per camera.
+
+### 5.3 Config values to template values
+
+| Template value | Source |
+|---|---|
+| `uri`, `detect_fps`, `width`, `height` | camera config |
+| `camera_id` | camera config `id` |
+| `framework`, `custom` | detector `backend` and `device` (see [ADR 0004](../adr/0004-detector-backends-and-hardware.md)) |
+| `model`, `labels`, `input_width`, `input_height`, `output_order` | detector config |
+| `threshold` | detector `score_threshold` (for example `0.6`) |
+| `threshold_percent` | `round(score_threshold * 100)` (for example `60`) |
+| `scores_index` | third number of `output_order` (`0:1:2:3` gives `2`; `3:2:1:0` gives `1`) |
+| `jpeg_quality`, `output_root` | output config |
+| `start_index` | one more than the highest existing file number in the camera's directory, or `0` |
+| `file_pacing` | `identity sync=true ! ` when `uri` starts with `file://`, else empty |
+
+The threshold is set once in the config. It appears twice in the pipeline, in
+`tensor_decoder` (which boxes to draw) and in `tensor_if` (which frames to
+keep), and both values come from the same config entry. `score_threshold` must
+be a multiple of `0.01`, because `tensor_decoder` takes a whole percentage.
+
+## 6. Shared Detector
+
+All cameras use the same model, framework, and options, so one detector serves
+them. Each camera's `tensor_filter` has the same `shared-tensor-filter-key`, and
+NNStreamer is expected to use one model instance for all of them.
+
+- Pharus must be the only process using the Coral.
+- Inference calls are expected to be serialized by the shared instance, so
+  cameras take turns on the detector. At a few cameras and 1 to 5 fps each,
+  this is expected to be well within the Coral's capacity.
+- Whether the property exists, works with the `edgetpu` subplugin, and survives
+  a pipeline restart is what [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
+  checks. If it fails, use the fallback topology (section 4.3).
+
+## 7. Output
+
+```
+<root>/<camera-id>/frame00000001.jpg
+<root>/<camera-id>/frame00000002.jpg
+...
+```
+
+- JPEGs have the boxes drawn on them, at `width` x `height`.
+- File names are counters. The capture time is the file's modification time,
+  accurate to the pipeline latency.
+- Rust creates `<root>/<camera-id>/` before starting a pipeline, and sets
+  `start_index` so that a restart never overwrites existing files.
+- There is no metadata file, cooldown, cap, or retention in Phase 1. See the
+  disk warning in the [README](../../README.md#warning-disk-use) and the
+  [roadmap](../roadmap.md).
+
+Rationale and alternatives: [ADR 0005](../adr/0005-saved-frame-output.md).
+
+## 8. Camera Lifecycle and Supervision
+
+Each camera has one supervisor thread (standard library threads, no async
+runtime). It runs this loop:
+
+```
+loop:
+    start_index = next free file number in <root>/<camera-id>/
+    render the template, build the pipeline, set it to PLAYING
+    wait until one of:
+        - the bus reports an ERROR                  → restart
+        - EOS, and loop = false                     → stop this camera
+        - EOS, and loop = true                      → flushing seek to 0, continue
+        - videorate "in" counter unchanged for
+          stall_timeout_seconds                     → restart
+        - shutdown requested                        → stop
+    set the pipeline to NULL
+    wait for the backoff delay (1 s, doubling, up to 30 s;
+        reset to 1 s after 60 s of continuous streaming)
+```
+
+- Every state change (starting, streaming, restarting with the reason, stopped)
+  is logged with the camera ID. No event system exists in Phase 1.
+- The only callback is the `pad-added` closure that links the video pad. It
+  only links pads. No callback touches the disk or blocks.
+- If the detector cannot be opened at startup (for example the Coral is not
+  found), Pharus exits with a non-zero status and a clear message instead of
+  retrying forever.
+- SIGINT or SIGTERM stops every pipeline cleanly. The last JPEG is flushed.
+
+Restarting one camera releases that pipeline's use of the shared detector. That
+this does not disturb other cameras is checked in the spike.
+
+## 9. Configuration
+
+```toml
+[detector]
+backend = "edgetpu"            # "edgetpu" | "cpu"
+device = "usb"                 # edgetpu only: "usb" (default) | "pci"
+model = "/models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite"
+labels = "/models/coco_labels.txt"
+input_width = 300
+input_height = 300
+output_order = "0:1:2:3"       # "locations:classes:scores:count" tensor indexes
+score_threshold = 0.6          # multiple of 0.01
+
+[output]
+root = "detections"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+
+[[cameras]]
+id = "cam0"
+uri = "rtsp://192.168.3.230:8556/stream1"   # prefer the camera's sub-stream
+detect_fps = 2
+width = 1024
+height = 576
+
+[[cameras]]
+id = "demo"
+uri = "file:///samples/street.mp4"
+detect_fps = 2
+width = 1280
+height = 720
+loop = true
+```
+
+Validation:
+
+- camera IDs are unique and match `[A-Za-z0-9_-]+` (the ID is a directory name);
+- `backend` is `edgetpu` or `cpu`; `device` is `usb` or `pci`, and is only
+  allowed with `edgetpu`;
+- the model and label files are readable and the output root is writable;
+- `output_order` is `0:1:2:3` or `3:2:1:0`;
+- `score_threshold` is in `(0, 1]` and a multiple of `0.01`;
+- `detect_fps`, `width`, `height`, `input_width`, `input_height` are positive,
+  and `jpeg_quality` is 1 to 100;
+- `loop` is only allowed for `file://` URIs.
+
+Example files: [`config/pharus.coral-usb.example.toml`](../../config/pharus.coral-usb.example.toml)
+and [`config/pharus.demo-cpu.example.toml`](../../config/pharus.demo-cpu.example.toml).
+
+## 10. Hardware and Backends
+
+Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
+
+- **USB Coral** is the default and the Phase 1 target. It needs `libedgetpu` and
+  a udev rule. It does not need the gasket/apex kernel driver, which only the
+  PCIe/M.2 version uses.
+- **PCI** is a one-value config change (`device = "pci"`), not a Phase 1 test
+  target.
+- **CPU** uses `tensor_filter framework=tensorflow-lite` with the non-EdgeTPU
+  model file, because an EdgeTPU-compiled model cannot run on a CPU.
+- Pharus does not use `pycoral`.
+
+## 11. Runnable by a Stranger
+
+- `config/pharus.demo-cpu.example.toml` runs the CPU backend on a `file://`
+  video. No camera or Coral is needed.
+- `samples/` holds a short clip that is licensed for redistribution (for
+  example CC0), with its source recorded, and instructions to download the CPU
+  model. Both are added in M2.
+- The README documents the dependencies. A setup guide for Debian/Ubuntu is
+  written in M6, after the install steps have been done once for real.
+
+## 12. Testing and Acceptance Criteria
+
+### 12.1 Rust tests (no GStreamer needed)
+
+- Config parsing and every validation rule.
+- Template rendering: for a sample config, the rendered pipeline string equals
+  an expected string (checks `threshold_percent`, `scores_index`,
+  `file_pacing`, and paths).
+- Start index: empty directory gives `0`; directory with `frame00000041.jpg`
+  gives `42`; unrelated files are ignored.
+- Backoff schedule and reset.
+
+### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
+
+- One camera on a clip with a known object produces at least one JPEG in its
+  directory.
+- **Identity test:** two cameras on two different clips (for example people in
+  one and cars in the other) write only to their own directories, and each
+  directory's frames show the right clip's content.
+- One camera whose source disappears reconnects, and the other keeps writing.
+- A restart continues the file numbering without overwriting.
+- A `loop = true` file source keeps producing frames after EOS.
+
+### 12.3 Hardware validation (manual, USB Coral)
+
+- Spike 0001 passes, or the fallback is chosen.
+- Two or more RTSP cameras run for at least one hour without a crash.
+- Frames contain the right boxes, and the frame and its boxes match (no
+  lagging or missing overlay).
+
+## 13. Milestones
+
+Each milestone ends with something that runs.
+
+- **M0: Spec.** This RFC and the ADRs reviewed and approved.
+- **M1: Spike 0001** on the USB Coral. D5 or D5b recorded in ADR 0001. Can run
+  in parallel with M2 and M3. Only M5 depends on it.
+- **M2: One camera, CPU backend, file source.** Config, template, supervisor
+  loop without reconnect. First demo: a clip goes in, annotated JPEGs come out.
+  Verifies the native chain (section 14, risks 2 to 4).
+- **M3: One camera, USB Coral, RTSP.** Same slice with the `edgetpu` backend.
+- **M4: Supervision.** Reconnect with backoff, stall detection, file looping,
+  clean shutdown.
+- **M5: Many cameras.** D5 (one pipeline per camera with the shared detector) or
+  D5b. The identity test passes with two cameras.
+- **M6: Demo and polish.** README demo clip or GIF, setup guide, final example
+  configs, ADRs moved to Accepted.
+
+## 14. Risks and Open Questions
+
+1. **Does `shared-tensor-filter-key` work with the `edgetpu` subplugin on the
+   USB Coral?** Confirm with `gst-inspect-1.0 tensor_filter`, then run the
+   spike. If not, use D5b.
+2. **`tensor_if` checks only the first score.** This is correct only if the
+   model outputs detections sorted by score, highest first. The spike checks it
+   on the real model. Also verify the POC's `compared-value-option=0,2` form
+   and `then-option=4`.
+3. **Option strings for the model.** `option1` to `option5` of `tensor_decoder`
+   and `output_order` must match the model's actual outputs. The POC chose
+   between two orders at runtime with `pycoral`. Pharus takes the order from
+   config, so the spike prints the real tensors to confirm.
+4. **Overlay timing in live pipelines.** `compositor` pairs the video with the
+   overlay by timestamp, and `tensor_mux` pairs the detections with the
+   annotated frame. If the detector is slow, frames can be composited without
+   boxes or paired with the wrong detections. The POC ran this chain, so it
+   should work, but `compositor`'s `latency` and the queue sizes may need
+   tuning. Check in M2 and M3 by looking at the saved frames.
+5. **Disk growth.** No cap and no cooldown. Keep `detect_fps` low. The first
+   roadmap items fix this.
+6. **Decode cost.** `videorate` runs after the decoder, so each camera is fully
+   decoded at its native frame rate even when detecting at 2 fps. Use the
+   camera's sub-stream. Hardware decoding is on the roadmap.
+7. **Stretched frames.** The saved frame is scaled to the configured `width` and
+   `height`. A wrong aspect ratio stretches the picture.
+8. **No timestamps in file names.** The file modification time is the only time
+   information. Fine for Phase 1.
+9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
+   Python-version limits. Pharus avoids `pycoral`. The detector sits behind
+   `tensor_filter` configuration, so another backend can replace it later.
+10. **Install friction.** NNStreamer packaging varies by distribution. Document
+    the steps once they work (M6).
+11. **Looping a file with real-time pacing.** A flushing seek on EOS must reset
+    `identity sync=true` pacing correctly. Check in M4.
+
+## 15. Alternatives Considered
+
+- **A Rust-side decoder and metadata files.** Parse the detector's tensors in
+  Rust through appsinks and write JPEG plus JSON. It gives structured data,
+  timestamped names, and unit-testable decoding. Deferred to the roadmap
+  because Phase 1 only needs the frames, and the native chain already does it.
+- **Custom Rust GStreamer plugins (`roundrobin`, `streamrouter`).** An earlier
+  draft shared one pipeline through custom mux and demux elements. Rejected for
+  Phase 1: they add the riskiest code in the project to solve a fairness
+  problem that does not appear at a few cameras and a few frames per second.
+  Worth revisiting later as a generic, standalone crate.
+- **`gst-launch-1.0` and systemd, no Rust.** Simple, but separate processes
+  cannot share one detector instance, and there is no reconnect or stall
+  handling. Rust is only the thin layer that fixes those.
+- **Fix the Python POC.** The smallest fix for the bug, but this project's goals
+  include Rust, a clean architecture, and a portfolio-quality result.
+- **One pipeline for all cameras.** Kept as the fallback (D5b).
+- **Rust-native inference without NNStreamer** (TFLite bindings with the
+  EdgeTPU delegate). A last resort if both topologies fail. Not planned.
+
+## 16. References
+
+- Frigate NVR documentation: https://docs.frigate.video/
+- GStreamer documentation: https://gstreamer.freedesktop.org/documentation/
+- NNStreamer: https://github.com/nnstreamer/nnstreamer
+- gstreamer-rs: https://gitlab.freedesktop.org/gstreamer/gstreamer-rs
