@@ -88,6 +88,24 @@ fn default_stall_timeout() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct PipelineConfig {
+    #[serde(default = "default_compositor_latency_ms")]
+    pub compositor_latency_ms: u64,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            compositor_latency_ms: default_compositor_latency_ms(),
+        }
+    }
+}
+
+fn default_compositor_latency_ms() -> u64 {
+    100
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CameraConfig {
     pub id: String,
     pub uri: String,
@@ -104,6 +122,8 @@ pub struct Config {
     pub output: OutputConfig,
     #[serde(default)]
     pub supervision: SupervisionConfig,
+    #[serde(default)]
+    pub pipeline: PipelineConfig,
     pub cameras: Vec<CameraConfig>,
 }
 

@@ -23,6 +23,9 @@ jpeg_quality = 85
 [supervision]
 stall_timeout_seconds = 15
 
+[pipeline]
+compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves
+
 [[cameras]]
 id = "cam0"
 uri = "rtsp://192.168.3.230:8556/stream1"

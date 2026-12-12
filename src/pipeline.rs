@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::CameraConfig;
+use crate::config::{CameraConfig, PipelineConfig};
 use crate::model::ResolvedDetector;
 
 const Q_DROP_10: &str =
@@ -43,6 +43,7 @@ pub fn render_pipeline(
     detector: &ResolvedDetector,
     camera: &CameraConfig,
     output: &OutputSpec,
+    pipeline_config: &PipelineConfig,
 ) -> Result<String> {
     let uri = quote_gst(&camera.uri);
     let caps = quote_gst("video/x-raw");
@@ -113,8 +114,11 @@ pub fn render_pipeline(
     );
 
     let video_branch = format!("raw. ! {Q_DROP_30} ! comp.sink_0");
+    let compositor_latency = pipeline_config
+        .compositor_latency_ms
+        .saturating_mul(1_000_000);
     let compositor_prefix = format!(
-        "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency=0 \
+        "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency={compositor_latency} \
          ! {Q_DROP_20} ! videoconvert n-threads=1"
     );
 
@@ -160,6 +164,32 @@ pub fn render_pipeline(
             "{source}\n{detect_branch}\n{save}\n{video_branch}\n{overlay_branch}"
         ))
     }
+}
+
+pub fn preflight_detector(detector: &ResolvedDetector) -> Result<()> {
+    let custom = detector
+        .custom
+        .as_ref()
+        .map(|value| format!(" custom={}", quote_gst(value)))
+        .unwrap_or_default();
+    let description = format!(
+        "videotestsrc num-buffers=1 pattern=black \
+         ! video/x-raw,format=RGB,width={width},height={height} \
+         ! tensor_converter ! tensor_filter framework={framework} model={model}{custom} \
+           shared-tensor-filter-key={key} ! fakesink sync=false",
+        width = detector.input_width,
+        height = detector.input_height,
+        framework = detector.framework,
+        model = quote_gst(&detector.model.to_string_lossy()),
+        key = quote_gst(&detector.shared_key),
+    );
+    let runner = PipelineRunner::build(&description)
+        .context("cannot build the detector preflight pipeline")?;
+    let result = runner
+        .play()
+        .and_then(|()| runner.wait_for_eos(Duration::from_secs(30)));
+    runner.stop();
+    result.context("the configured detector cannot be opened")
 }
 
 pub fn next_free_index(camera_dir: &Path) -> Result<u64> {
@@ -364,7 +394,8 @@ mod tests {
                 zero_point: 3,
             }),
         );
-        let pipeline = render_pipeline(&detector, &camera(), &output()).unwrap();
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         assert!(pipeline.contains(
             "tensor_transform mode=arithmetic option=\"typecast:float32,add:-3,mul:0.009883733\""
         ));
@@ -377,7 +408,8 @@ mod tests {
     #[test]
     fn float_pipeline_has_no_transform_and_uses_the_model_gate() {
         let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
-        let pipeline = render_pipeline(&detector, &camera(), &output()).unwrap();
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         assert!(!pipeline.contains("tensor_transform"));
         assert!(pipeline.contains("option1=\"mobilenet-ssd-postprocess\""));
         assert!(pipeline.contains("option3=\"0:1:2:3,60\""));
@@ -388,7 +420,8 @@ mod tests {
     #[test]
     fn file_paths_and_uris_are_quoted_in_the_pipeline() {
         let detector = detector("yolov5", None, false, None);
-        let pipeline = render_pipeline(&detector, &camera(), &output()).unwrap();
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         assert!(pipeline.contains("uri=\"file:///tmp/a clip.mp4\""));
         assert!(pipeline.contains("model=\"/tmp/a model.tflite\""));
         assert!(pipeline.contains("option2=\"/tmp/coco labels.txt\""));
@@ -398,10 +431,17 @@ mod tests {
     #[test]
     fn every_camera_uses_the_same_shared_key() {
         let detector = detector("yolov5", None, false, None);
-        let first = render_pipeline(&detector, &camera(), &output()).unwrap();
+        let first =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         let mut second_camera = camera();
         second_camera.id = "cam1".to_string();
-        let second = render_pipeline(&detector, &second_camera, &output()).unwrap();
+        let second = render_pipeline(
+            &detector,
+            &second_camera,
+            &output(),
+            &PipelineConfig::default(),
+        )
+        .unwrap();
         assert_eq!(
             first
                 .matches("shared-tensor-filter-key=\"pharus-detector\"")
@@ -424,5 +464,57 @@ mod tests {
         fs::write(directory.path().join("unrelated.jpg"), b"x").unwrap();
         fs::write(directory.path().join("frame0000009.jpg"), b"x").unwrap();
         assert_eq!(next_free_index(directory.path()).unwrap(), 42);
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+    use crate::model::{Dequantization, TensorType};
+
+    fn detector() -> ResolvedDetector {
+        ResolvedDetector {
+            framework: "edgetpu".to_string(),
+            custom: Some("device_type:usb".to_string()),
+            model: PathBuf::from("/tmp/model.tflite"),
+            labels: PathBuf::from("/tmp/labels.txt"),
+            shared_key: "pharus-detector".to_string(),
+            input_width: 96,
+            input_height: 96,
+            decoder_mode: "yolov5".to_string(),
+            output_order: None,
+            output_tensors: 1,
+            output_type: TensorType::Uint8,
+            dequantization: Some(Dequantization {
+                scale: 1.0,
+                zero_point: 0,
+            }),
+            gate: false,
+            gate_score_tensor: None,
+            score_threshold: 0.25,
+            decoder_option3: "0:0.25:0.45".to_string(),
+        }
+    }
+
+    #[test]
+    fn compositor_latency_is_rendered_in_nanoseconds() {
+        let camera = CameraConfig {
+            id: "cam0".to_string(),
+            uri: "file:///tmp/clip.mp4".to_string(),
+            detect_fps: 2,
+            width: 320,
+            height: 240,
+            loop_: false,
+        };
+        let output = OutputSpec {
+            root: PathBuf::from("/tmp/out"),
+            jpeg_quality: 85,
+            start_index: 1,
+        };
+        let config = PipelineConfig {
+            compositor_latency_ms: 250,
+        };
+        let pipeline = render_pipeline(&detector(), &camera, &output, &config).unwrap();
+        assert!(pipeline.contains("latency=250000000"));
     }
 }

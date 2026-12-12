@@ -7,7 +7,7 @@ use std::time::Duration;
 use gstreamer as gst;
 use pharus::{
     quote_gst, render_pipeline, resolve_detector, Backend, CameraConfig, DetectorConfig, Device,
-    OutputSpec, PipelineRunner, ResolvedDetector,
+    OutputSpec, PipelineConfig, PipelineRunner, ResolvedDetector,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -112,8 +112,10 @@ fn run_two_pipelines(
     };
     fs::create_dir_all(&first_directory).unwrap();
     fs::create_dir_all(&second_directory).unwrap();
-    let first_description = render_pipeline(&detector, &first, &output).unwrap();
-    let second_description = render_pipeline(&detector, &second, &output).unwrap();
+    let first_description =
+        render_pipeline(&detector, &first, &output, &PipelineConfig::default()).unwrap();
+    let second_description =
+        render_pipeline(&detector, &second, &output, &PipelineConfig::default()).unwrap();
     let first_runner = PipelineRunner::build(&first_description)
         .unwrap_or_else(|error| panic!("{error:#}\n{first_description}"));
     let second_runner = PipelineRunner::build(&second_description)
@@ -241,8 +243,10 @@ fn changing_the_model_changes_the_rendered_pipeline() {
         start_index: 1,
     };
     let camera = camera("model", &directory.path().join("clip.webm"), 320, 240);
-    let yolo_pipeline = render_pipeline(&yolo_detector, &camera, &output).unwrap();
-    let ssd_pipeline = render_pipeline(&ssd_detector, &camera, &output).unwrap();
+    let yolo_pipeline =
+        render_pipeline(&yolo_detector, &camera, &output, &PipelineConfig::default()).unwrap();
+    let ssd_pipeline =
+        render_pipeline(&ssd_detector, &camera, &output, &PipelineConfig::default()).unwrap();
     assert!(yolo_pipeline.contains("tensor_transform mode=arithmetic"));
     assert!(yolo_pipeline.contains("option1=\"yolov5\""));
     assert!(yolo_pipeline.contains("option5=96:96"));
@@ -305,8 +309,13 @@ fn gated_cpu_pipeline_reaches_eos() {
         start_index: 1,
     };
     fs::create_dir_all(output.root.join("gated")).unwrap();
-    let description =
-        render_pipeline(&detector, &camera("gated", &video, 320, 240), &output).unwrap();
+    let description = render_pipeline(
+        &detector,
+        &camera("gated", &video, 320, 240),
+        &output,
+        &PipelineConfig::default(),
+    )
+    .unwrap();
     let runner = PipelineRunner::build(&description)
         .unwrap_or_else(|error| panic!("{error:#}\n{description}"));
     runner.play().unwrap();

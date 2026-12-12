@@ -24,6 +24,9 @@ jpeg_quality = 85
 [supervision]
 stall_timeout_seconds = 15
 
+[pipeline]
+compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves
+
 [[cameras]]
 id = "demo"
 uri = "file:///absolute/path/to/pharus/samples/street.mp4"

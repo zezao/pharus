@@ -11,12 +11,12 @@ Frigate's features. Everything beyond saving detection frames is listed in the
 
 ## Status
 
-Phase 1 is in the design stage. The repository contains the specification, the
-decision records, and the plan for the first spike. Implementation starts after
-the RFC is approved. The first technical question is whether several pipelines
-can share the USB Coral, and whether NNStreamer actually shares a model
-interpreter between them. It is answered by
-[Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md).
+Phase 1 is implemented. The Rust daemon builds one NNStreamer pipeline per
+camera in one process, shares one EdgeTPU model through the patched
+`shared-tensor-filter-key` subplugin, and saves annotated detection frames.
+[Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md) observed the
+shared-interpreter variant on the USB Coral. The CPU backend and the
+single-pipeline fallback remain available.
 
 ## What Phase 1 does
 
@@ -28,25 +28,29 @@ RTSP camera or video file
 ```
 
 - Primary topology: one pipeline per camera, so a failing camera reconnects
-  without touching the others. This is used if Spike 0001 passes; otherwise the
-  fallback is one shared pipeline with stock `funnel` and `streamiddemux`.
+  without touching the others. Spike 0001 passed; the single-pipeline fallback
+  remains documented.
 - One Coral device shared by all cameras. USB by default, PCI as an option, and
-  a CPU backend so anyone can run it without hardware. Whether NNStreamer also
-  shares one model interpreter is measured by the spike.
+  a CPU backend so anyone can run it without hardware. The patched EdgeTPU
+  subplugin also shares one model interpreter per `shared-tensor-filter-key`.
 - Native NNStreamer components for detection, box drawing, gating, and saving.
 
-## Planned layout
+## Layout
 
 ```
 Cargo.toml
 src/
-  main.rs         # startup, signal handling
+  lib.rs          # public API for the daemon and tests
+  main.rs         # startup, detector preflight, signal handling
   config.rs       # TOML config and validation
+  model.rs        # TFLite inspection and detector resolution
   pipeline.rs     # renders the pipeline template, finds the start index
   camera.rs       # one supervisor thread per camera
+tests/            # CPU, Coral, RTSP, compositor, and lifecycle tests
 config/
   pharus.coral-usb.example.toml
   pharus.demo-cpu.example.toml
+  pharus.yolov5.example.toml
 samples/          # short sample clip and instructions (added in M2)
 docs/
   roadmap.md
@@ -92,10 +96,7 @@ Until the disk safeguards from the roadmap exist:
 
 ## Immediate next steps
 
-1. Run [Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md) on the
-   target. Check the EdgeTPU subplugin source or logs for actual model sharing,
-   then decide between the per-camera and the single-pipeline topology.
-2. If independent pipelines cannot share the Coral, review the
-   [upstream shared-EdgeTPU patch plan](docs/contributions/nnstreamer-shared-edgetpu.md).
-3. In parallel, start milestone M2 of the RFC: one camera, CPU backend, file
-   source.
+1. Measure the four-pipeline latency curve and run two RTSP cameras for one
+   hour on the target.
+2. Submit the EdgeTPU shared-model patch upstream, then update the setup guide.
+3. Add the demo clip and finish milestone M6 of the RFC.

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::CameraConfig;
+use crate::config::{CameraConfig, PipelineConfig};
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
     next_free_index, render_pipeline, OutputSpec, PipelineEvent, PipelineRunner,
@@ -29,6 +29,7 @@ pub fn spawn_camera(
     detector: Arc<ResolvedDetector>,
     output_root: PathBuf,
     jpeg_quality: u32,
+    pipeline_config: PipelineConfig,
     stall_timeout: Duration,
     shutdown: Arc<AtomicBool>,
 ) -> CameraTask {
@@ -42,6 +43,7 @@ pub fn spawn_camera(
                 &detector,
                 &output_root,
                 jpeg_quality,
+                &pipeline_config,
                 stall_timeout,
                 &shutdown,
             ) {
@@ -57,6 +59,7 @@ fn run_camera(
     detector: &ResolvedDetector,
     output_root: &Path,
     jpeg_quality: u32,
+    pipeline_config: &PipelineConfig,
     stall_timeout: Duration,
     shutdown: &AtomicBool,
 ) -> Result<()> {
@@ -76,7 +79,7 @@ fn run_camera(
             jpeg_quality,
             start_index,
         };
-        let description = render_pipeline(detector, camera, &output)?;
+        let description = render_pipeline(detector, camera, &output, pipeline_config)?;
 
         eprintln!(
             "pharus[{}]: starting pipeline at frame {start_index}",

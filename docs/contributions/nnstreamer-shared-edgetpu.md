@@ -1,6 +1,6 @@
 # Upstream Contribution: `shared-tensor-filter-key` for the EdgeTPU Subplugin
 
-- Status: Planned
+- Status: Implemented on the local feature branch; upstream submission pending
 - Target project: NNStreamer
 - Related: [RFC 0001](../rfc/0001-phase1-detection-frames.md),
   [ADR 0001](../adr/0001-one-pipeline-per-camera.md),
@@ -156,14 +156,15 @@ path where possible.
 
 ## Pharus integration
 
-Until the patch is merged:
+The patch is carried on NNStreamer branch
+`feature/edgetpu-shared-tensor-filter-key`, commit `bc02a65d` based on
+`526d59de`. Build NNStreamer from source and install the resulting subplugin
+and decoder libraries on the target.
 
-- carry it as a patch against a pinned NNStreamer commit;
-- build NNStreamer from source on the target;
-- record the commit and patch in the setup guide;
-- keep the D5b single-pipeline fallback working.
-
-Once the change is upstream and packaged, remove the local patch and update
+The Pharus tests cover two pipelines sharing a key on the CPU and Coral, real
+RTSP loopback sources, and reconnect numbering. Keep the D5b single-pipeline
+fallback working until the change is merged and packaged. Once it is upstream,
+remove the local patch and update
 [ADR 0001](../adr/0001-one-pipeline-per-camera.md).
 
 ## Decision tree

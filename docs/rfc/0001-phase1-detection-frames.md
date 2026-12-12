@@ -72,8 +72,8 @@ Everything below is deferred to the [roadmap](../roadmap.md):
 | D2 | Native NNStreamer components for detection, decoding, gating, and saving | [ADR 0002](../adr/0002-native-nnstreamer-components.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
-| D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Proposed, pending Spike 0001** |
-| D5c | Patch NNStreamer EdgeTPU subplugin to implement `shared-tensor-filter-key` | [Contribution note](../contributions/nnstreamer-shared-edgetpu.md) | Preferred if D5's device sharing fails |
+| D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
+| D5c | Patch NNStreamer EdgeTPU subplugin to implement `shared-tensor-filter-key` | [Contribution note](../contributions/nnstreamer-shared-edgetpu.md) | **Implemented locally; upstream pending** |
 | D5b | Fallback: one pipeline with stock `funnel` and `streamiddemux` | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | Used only if D5 and D5c fail |
 
 ## 4. Architecture
@@ -306,14 +306,14 @@ the EdgeTPU device/context; it does not require a shared interpreter. If the
 key is ignored, each pipeline may load its own model.
 
 - Pharus must be the only process using the Coral.
-- If a shared interpreter is used, cameras contend through its lock. If separate
-  interpreters share the device, contention moves to the device/driver. At a
-  few cameras and 1 to 5 fps each, either case should stay within capacity, but
-  [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md) measures it.
-- The spike records the observed sharing variant: shared interpreter, shared
-  device/context with separate interpreters, or no sharing. If a second
-  pipeline cannot use the device, or results are incorrect, use the fallback
-  topology (section 4.3).
+- The patched EdgeTPU subplugin shares one model, context, and interpreter per
+  key, and serializes invocations through the interpreter's lock. At a few
+  cameras and 1 to 5 fps each, the measured contention is acceptable.
+- [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md) observed the
+  shared-interpreter variant with two pipelines and recorded unchanged
+  throughput versus separate keys with about 17 MB less RSS.
+- The fallback topology (section 4.3) remains available if device sharing fails
+  on another target.
 
 ## 7. Output
 

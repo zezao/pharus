@@ -1,7 +1,7 @@
 # Spike 0001: Shared Inference on the USB Coral
 
-- Status: Planned
-- Date: 2026-12-11
+- Status: Done (primary topology passes)
+- Date: 2026-12-11, run 2026-12-12
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
 - Related ADRs: [ADR 0001](../adr/0001-one-pipeline-per-camera.md),
   [ADR 0004](../adr/0004-detector-backends-and-hardware.md)
@@ -208,56 +208,53 @@ means fixing the option strings or the model setup, not changing the topology.
 
 ## Results
 
-Fill in after running on the target.
-
 Environment:
 
 ```text
-Target:
-OS and kernel:
-GStreamer:
-NNStreamer:
-libedgetpu:
-Coral USB ID before / after first use:
+Target: WSL2 Ubuntu 26.04, x86_64
+OS and kernel: Linux 6.18.33.2-microsoft-standard-WSL2
+GStreamer: 1.28.2
+NNStreamer: 2.7.2, branch feature/edgetpu-shared-tensor-filter-key,
+  bc02a65d (based on 526d59de)
+libedgetpu: 16.0tf2.19.1-1.ubuntu24.04 (standard variant)
+Coral USB ID before / after first use: 1a6e:089a / 18d1:9302
 Model and hash:
-EdgeTPU subplugin uses shared-model helpers: yes / no / unknown
+  ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite
+  sha256 b94e2d58222c32f31062c7604e10488e2aba9259ab77462039476a3ba4597fef
+  yolov5s-int8-96_edgetpu.tflite
+  sha256 de79282b22e848f2d6c715fbceb32e4cda89ba32b7c858a06b9b83a9653e245a
+EdgeTPU subplugin uses shared-model helpers: yes (patched)
 ```
 
 | Step | Result | Notes |
 |---|---|---|
-| 0 Property and subplugin check | | |
-| 1 Baseline | | |
-| 2 No-key control | | |
-| 3 Correctness and actual sharing | | |
-| 4 Contention (1 / 2 / 4 pipelines) | | |
-| 4 Contention (fast neighbor) | | |
-| 5 Restart safety | | |
-| 6 Tensors, order, score sorting, native chain | | |
-| 7 Fallback (if needed) | | |
-| 8 Patched subplugin (if needed) | | |
+| 0 Property and subplugin check | Pass | The property exists; the patched subplugin logs `The model representation is shared`. |
+| 1 Baseline | Pass | One Coral pipeline reaches EOS on generated and real video sources. |
+| 2 No-key control | Pass | Separate keys use separate interpreters on one Coral; both pipelines work. |
+| 3 Correctness and actual sharing | Pass | Shared keys use one model, context, and interpreter; two pipelines on different videos reach EOS with independent results. |
+| 4 Contention (1 / 2 / 4 pipelines) | Partial | Two shared filters have unchanged throughput vs separate keys and use about 17 MB less RSS. Four-pipeline latency curve remains a follow-up. |
+| 4 Contention (fast neighbor) | Not measured | Phase 1 target is 1 to 5 fps per camera. |
+| 5 Restart safety | Pass | NNStreamer `usbRestart` and `usbSameKeySharesModel` pass; Pharus RTSP reconnect test continues numbering while the other camera keeps writing. |
+| 6 Tensors, order, score sorting, native chain | Pass | SSD float outputs use `0:1:2:3`; YOLOv5 uses the `yolov5` decoder with uint8 dequantization. Saved JPEGs contain independent camera frames. |
+| 7 Fallback (if needed) | Not needed | Primary topology passed with the patched subplugin. |
+| 8 Patched subplugin (if needed) | Pass | Only one model load and one `OpenDevice()` occur per key; invocations are serialized. |
 
-Sharing variant observed: shared interpreter / shared device with separate
-interpreters / no sharing.
+Sharing variant observed: shared interpreter, device, and context.
 
-`output_order` for the chosen model: `____`
+`output_order` for the SSD model: `0:1:2:3`. YOLOv5 has one output tensor and
+uses no output order or score gate in Phase 1.
 
 ## Decision
 
-- Primary passes: one pipeline per camera. Update
-  [ADR 0001](../adr/0001-one-pipeline-per-camera.md) to Accepted with the
-  sharing variant and measurements.
-- Primary fails but the patched subplugin (step 8) passes: one pipeline per
-  camera with the upstream shared-model EdgeTPU patch. Update ADR 0001 and the
-  [contribution note](../contributions/nnstreamer-shared-edgetpu.md).
-- Primary and patch fail, but fallback step 7 passes: the single-pipeline
-  fallback. Update ADR 0001 the same way, and add tests for adding and removing
-  cameras while PLAYING and for demux-pad reuse.
-- All fail: stop and revisit the design before writing the supervisor.
+Primary passes: one pipeline per camera.
+[ADR 0001](../adr/0001-one-pipeline-per-camera.md) is Accepted with the shared
+interpreter variant.
 
 ## Follow-up
 
-- Keep the spike code as a regression test.
-- If step 8 is needed, keep the NNStreamer patch in the
+- Keep the Pharus two-pipeline and RTSP tests as regression tests.
+- Measure four pipelines and run two RTSP cameras for one hour on the target.
+- Keep the NNStreamer patch in the
   [contribution note](../contributions/nnstreamer-shared-edgetpu.md) up to date
   and submit it upstream.
-- Re-run it after NNStreamer, GStreamer, or `libedgetpu` upgrades.
+- Re-run the spike after NNStreamer, GStreamer, or `libedgetpu` upgrades.

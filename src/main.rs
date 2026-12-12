@@ -19,6 +19,8 @@ fn main() -> Result<()> {
 
     gst::init().context("cannot initialize GStreamer")?;
     let detector = Arc::new(pharus::resolve_detector(&config.detector)?);
+    pharus::pipeline::preflight_detector(&detector)
+        .context("the configured detector is not usable")?;
     fs::create_dir_all(&config.output.root)
         .with_context(|| format!("cannot create {}", config.output.root.display()))?;
 
@@ -36,6 +38,7 @@ fn main() -> Result<()> {
             Arc::clone(&detector),
             config.output.root.clone(),
             config.output.jpeg_quality,
+            config.pipeline.clone(),
             Duration::from_secs(config.supervision.stall_timeout_seconds),
             Arc::clone(&shutdown),
         ));

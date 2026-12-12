@@ -30,6 +30,9 @@ jpeg_quality = 85
 [supervision]
 stall_timeout_seconds = 15
 
+[pipeline]
+compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves
+
 # There is no disk cap and no cooldown in Phase 1. Keep detect_fps low.
 
 [[cameras]]

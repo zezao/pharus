@@ -1,7 +1,7 @@
 # ADR 0001: One Pipeline per Camera with a Shared Detector
 
-- Status: **Proposed**, pending [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
-- Date: 2026-12-11
+- Status: **Accepted** for Phase 1, after [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
+- Date: 2026-12-11, accepted 2026-12-12
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
 
 ## Context
@@ -81,6 +81,28 @@ contribution; the plan is in
 [the NNStreamer shared EdgeTPU contribution note](../contributions/nnstreamer-shared-edgetpu.md).
 The D5b single-pipeline fallback remains the fallback if the patch is not
 available for the target.
+
+### Results
+
+Spike 0001 ran on 2026-12-12 with the patched EdgeTPU subplugin
+(commit `bc02a65d`, based on NNStreamer `526d59de`) on the USB Coral.
+
+- Two independent pipelines with the same key share one loaded model, one
+  device context, and one interpreter. The subplugin logs
+  `The model representation is shared` for the second instance.
+- Throughput was unchanged compared with two separate keys on one Coral, and
+  the shared configuration used about 17 MB less RSS.
+- Shared invocations are serialized by the subplugin's invoke lock. At the
+  Phase 1 rate of 1 to 5 fps per camera, the added wait is acceptable.
+- Two Pharus pipelines on different videos reached EOS with independent
+  results. Restarting one pipeline did not disturb the other, and the
+  NNStreamer restart and concurrent-invoke tests pass.
+- The two-output cases in the tests are the SSD postprocess model
+  (`output_order = 0:1:2:3`, float32 outputs) and YOLOv5 (`yolov5` decoder,
+  uint8 output dequantized with `typecast:float32,add:-3,mul:0.00988373`).
+
+The four-pipeline latency curve and a sustained one-hour run remain follow-up
+measurements; they do not block the Phase 1 topology.
 
 ### Ownership rules
 
@@ -181,15 +203,14 @@ and a clean architecture, not just fixing the bug.
 
 ## Follow-up
 
-- Check the target's EdgeTPU subplugin source or logs to determine whether a
-  model is actually shared.
-- Run Spike 0001, including a no-key variant, then update this ADR to Accepted
-  (primary) or Accepted (fallback), with the measurements and the sharing
-  variant.
-- If device sharing fails, implement and upstream the shared-model EdgeTPU
-  patch described in
-  [the contribution note](../contributions/nnstreamer-shared-edgetpu.md), then
-  re-run the sharing/restart tests.
-- If the fallback is chosen, add tests for add and remove while PLAYING and for
-  demux-pad reuse across reconnects.
+- Done: the patched EdgeTPU subplugin implements the shared-model lifecycle,
+  and Spike 0001 confirmed a shared interpreter on the USB Coral.
+- Done: Pharus has one-pipeline-per-camera tests with two CPU and two Coral
+  pipelines, RTSP loopback tests on real videos, and a reconnect test.
+- Measure the four-pipeline latency curve and run two RTSP cameras for one hour
+  without a crash as the final hardware validation.
+- Submit the EdgeTPU shared-model patch upstream; keep the local commit and
+  build instructions in the
+  [contribution note](../contributions/nnstreamer-shared-edgetpu.md) until it
+  is merged.
 - Re-run the spike after NNStreamer, GStreamer, or `libedgetpu` upgrades.
