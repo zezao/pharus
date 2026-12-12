@@ -6,10 +6,22 @@ backend = "edgetpu"            # "edgetpu" | "cpu"
 device = "usb"                 # edgetpu only: "usb" (default) | "pci"
 model = "/models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite"
 labels = "/models/coco_labels.txt"
-input_width = 300
-input_height = 300
-output_order = "0:1:2:3"       # "locations:classes:scores:count" tensor indexes; or "3:2:1:0"
 score_threshold = 0.6          # rendered as a whole percentage for box filtering
+shared_key = "pharus-detector" # every camera pipeline shares this model instance
+
+# The input size, decoder mode, output order, output type, and quantization
+# scale/zero_point are read from the TFLite file at startup. Override them only
+# when a model needs it:
+# input_width = 300
+# input_height = 300
+# decoder_mode = "mobilenet-ssd-postprocess"
+# output_order = "0:1:2:3"
+# output_type = "float32"
+# output_scale = 0.00988373
+# output_zero_point = 3
+# decoder_option3 = "0:1:2:3,60"
+# gate_score_tensor = 2
+# gate = true
 
 [output]
 root = "detections"            # frames go to <root>/<camera-id>/frameNNNNNNNN.jpg

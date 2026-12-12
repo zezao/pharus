@@ -1,0 +1,38 @@
+# Pharus example: YOLOv5 on the USB Coral.
+# The model metadata below comes from the TFLite file, not from pipeline code.
+
+[detector]
+backend = "edgetpu"
+device = "usb"
+model = "/models/yolov5s-int8-96_edgetpu.tflite"
+labels = "/models/coco_labels.txt"
+score_threshold = 0.25
+shared_key = "pharus-detector"
+# input_width = 96   # read from the model
+# input_height = 96  # read from the model
+# decoder_mode = "yolov5"
+# output_type = "uint8"
+# output_scale = 0.009883733
+# output_zero_point = 3
+# gate = false       # YOLOv5 keeps every frame unless a score gate is configured
+
+[output]
+root = "detections"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+
+[[cameras]]
+id = "cam0"
+uri = "rtsp://192.168.3.230:8556/stream1"
+detect_fps = 2
+width = 1024
+height = 576
+
+[[cameras]]
+id = "cam1"
+uri = "rtsp://192.168.3.230:8554/stream1"
+detect_fps = 2
+width = 1024
+height = 576

@@ -1,0 +1,428 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+
+use crate::config::CameraConfig;
+use crate::model::ResolvedDetector;
+
+const Q_DROP_10: &str =
+    "queue leaky=downstream max-size-buffers=10 max-size-bytes=0 max-size-time=0";
+const Q_DROP_20: &str =
+    "queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0";
+const Q_DROP_30: &str =
+    "queue leaky=downstream max-size-buffers=30 max-size-bytes=0 max-size-time=0";
+const Q_DROP_50: &str =
+    "queue leaky=downstream max-size-buffers=50 max-size-bytes=0 max-size-time=0";
+
+#[derive(Debug, Clone)]
+pub struct OutputSpec {
+    pub root: PathBuf,
+    pub jpeg_quality: u32,
+    pub start_index: u64,
+}
+
+pub fn quote_gst(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            _ => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+pub fn render_pipeline(
+    detector: &ResolvedDetector,
+    camera: &CameraConfig,
+    output: &OutputSpec,
+) -> Result<String> {
+    let uri = quote_gst(&camera.uri);
+    let caps = quote_gst("video/x-raw");
+    let model = quote_gst(&detector.model.to_string_lossy());
+    let labels = quote_gst(&detector.labels.to_string_lossy());
+    let decoder_mode = quote_gst(&detector.decoder_mode);
+    let decoder_option3 = quote_gst(&detector.decoder_option3);
+    let location = quote_gst(
+        &output
+            .root
+            .join(&camera.id)
+            .join("frame%08d.jpg")
+            .to_string_lossy(),
+    );
+    let pacing = if camera.uri.starts_with("file://") {
+        "identity sync=true ! "
+    } else {
+        ""
+    };
+    let custom = detector
+        .custom
+        .as_ref()
+        .map(|value| format!(" custom={}", quote_gst(value)))
+        .unwrap_or_default();
+    let shared_key = format!(
+        " shared-tensor-filter-key={}",
+        quote_gst(&detector.shared_key)
+    );
+    let transform = match &detector.dequantization {
+        Some(dequantization) => format!(
+            " ! {Q_DROP_10} ! tensor_transform mode=arithmetic option={}",
+            quote_gst(&dequantization.arithmetic_option())
+        ),
+        None => String::new(),
+    };
+
+    let source = format!(
+        "uridecodebin3 name=source uri={uri} caps={caps} \
+         ! {pacing}{Q_DROP_20} ! videorate name=rate drop-only=true \
+         ! video/x-raw,framerate={detect_fps}/1 \
+         ! videoconvert n-threads=1 ! videoscale n-threads=1 \
+         ! video/x-raw,width={width},height={height},format=RGB ! tee name=raw",
+        detect_fps = camera.detect_fps,
+        width = camera.width,
+        height = camera.height,
+    );
+
+    let detect_branch = format!(
+        "raw. ! {Q_DROP_20} ! videoscale n-threads=1 \
+         ! video/x-raw,width={input_width},height={input_height},format=RGB \
+         ! tensor_converter \
+         ! tensor_filter name=detector framework={framework} model={model}{custom}{shared_key}{transform} \
+         ! tee name=det",
+        input_width = detector.input_width,
+        input_height = detector.input_height,
+        framework = detector.framework,
+    );
+
+    let overlay_branch = format!(
+        "det. ! {Q_DROP_20} ! tensor_decoder name=decoder mode=bounding_boxes \
+         option1={decoder_mode} option2={labels} option3={decoder_option3} \
+         option4={width}:{height} option5={input_width}:{input_height} \
+         ! {Q_DROP_20} ! comp.sink_1",
+        width = camera.width,
+        height = camera.height,
+        input_width = detector.input_width,
+        input_height = detector.input_height,
+    );
+
+    let video_branch = format!("raw. ! {Q_DROP_30} ! comp.sink_0");
+    let compositor_prefix = format!(
+        "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency=0 \
+         ! {Q_DROP_20} ! videoconvert n-threads=1"
+    );
+
+    if detector.gate {
+        let score_tensor = detector
+            .gate_score_tensor
+            .context("the detector gate has no score tensor")?;
+        let frame_tensor = detector.output_tensors;
+        let mux_chain = format!(
+            "tensor_mux name=mux \
+             ! tensor_if name=gate compared-value=A_VALUE \
+               compared-value-option=0:0:0:0,{score_tensor} \
+               supplied-value={threshold} operator=GE \
+               then=TENSORPICK then-option={frame_tensor} else=SKIP",
+            threshold = detector.score_threshold,
+        );
+        let compositor = format!(
+            "{compositor_prefix} ! {Q_DROP_20} ! tensor_converter \
+             ! {Q_DROP_20} ! mux.sink_1"
+        );
+        let detector_to_mux = format!("det. ! {Q_DROP_20} ! mux.sink_0");
+        let save = format!(
+            "gate.src_0 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
+             ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
+             ! {Q_DROP_50} ! multifilesink location={location} index={start_index}",
+            jpeg_quality = output.jpeg_quality,
+            start_index = output.start_index,
+        );
+        Ok(format!(
+            "{source}\n{detect_branch}\n{mux_chain}\n{detector_to_mux}\n\
+             {compositor}\n{video_branch}\n{overlay_branch}\n{save}"
+        ))
+    } else {
+        let save = format!(
+            "{compositor_prefix} ! {Q_DROP_20} ! tensor_converter ! {Q_DROP_20} \
+             ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
+             ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
+             ! multifilesink location={location} index={start_index}",
+            jpeg_quality = output.jpeg_quality,
+            start_index = output.start_index,
+        );
+        Ok(format!(
+            "{source}\n{detect_branch}\n{save}\n{video_branch}\n{overlay_branch}"
+        ))
+    }
+}
+
+pub fn next_free_index(camera_dir: &Path) -> Result<u64> {
+    let mut highest = 0u64;
+    let entries = match fs::read_dir(camera_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", camera_dir.display()))
+        }
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(number) = parse_frame_number(name) {
+            highest = highest.max(number);
+        }
+    }
+    Ok(highest + 1)
+}
+
+fn parse_frame_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("frame")?.strip_suffix(".jpg")?;
+    if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineEvent {
+    Eos,
+    Error(String),
+}
+
+pub struct PipelineRunner {
+    pipeline: gst::Pipeline,
+    bus: gst::Bus,
+}
+
+impl PipelineRunner {
+    pub fn build(description: &str) -> Result<Self> {
+        let element =
+            gst::parse::launch(description).context("cannot build the GStreamer pipeline")?;
+        let pipeline = element
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow::anyhow!("the parsed description is not a GStreamer pipeline"))?;
+        let bus = pipeline
+            .bus()
+            .context("the GStreamer pipeline has no bus")?;
+        Ok(Self { pipeline, bus })
+    }
+
+    pub fn pipeline(&self) -> &gst::Pipeline {
+        &self.pipeline
+    }
+
+    pub fn play(&self) -> Result<()> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .context("cannot set the pipeline to PLAYING")?;
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+
+    pub fn seek_to_start(&self) -> Result<()> {
+        self.pipeline
+            .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO)
+            .context("cannot seek the pipeline back to the start")?;
+        Ok(())
+    }
+
+    pub fn poll_event(&self, timeout: Duration) -> Result<Option<PipelineEvent>> {
+        let timeout = gst::ClockTime::from_mseconds(timeout.as_millis() as u64);
+        let Some(message) = self
+            .bus
+            .timed_pop_filtered(timeout, &[gst::MessageType::Eos, gst::MessageType::Error])
+        else {
+            return Ok(None);
+        };
+
+        match message.view() {
+            gst::MessageView::Eos(_) => Ok(Some(PipelineEvent::Eos)),
+            gst::MessageView::Error(message) => {
+                let error = message.error();
+                let detail = message
+                    .debug()
+                    .map(|debug| format!(" ({debug})"))
+                    .unwrap_or_default();
+                Ok(Some(PipelineEvent::Error(format!("{error}{detail}"))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn wait_for_eos(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(event) = self.poll_event(Duration::from_millis(100))? {
+                match event {
+                    PipelineEvent::Eos => return Ok(()),
+                    PipelineEvent::Error(error) => bail!("pipeline error: {error}"),
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for end of stream");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_spaces_and_specials() {
+        assert_eq!(
+            quote_gst("/tmp/a b/model.tflite"),
+            "\"/tmp/a b/model.tflite\""
+        );
+        assert_eq!(quote_gst("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn start_index_of_empty_or_missing_directory_is_one() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(next_free_index(directory.path()).unwrap(), 1);
+        assert_eq!(
+            next_free_index(&directory.path().join("missing")).unwrap(),
+            1
+        );
+    }
+
+    fn detector(
+        decoder_mode: &str,
+        output_order: Option<[u32; 4]>,
+        gate: bool,
+        dequantization: Option<crate::model::Dequantization>,
+    ) -> ResolvedDetector {
+        ResolvedDetector {
+            framework: "edgetpu".to_string(),
+            custom: Some("device_type:usb".to_string()),
+            model: PathBuf::from("/tmp/a model.tflite"),
+            labels: PathBuf::from("/tmp/coco labels.txt"),
+            shared_key: "pharus-detector".to_string(),
+            input_width: 300,
+            input_height: 300,
+            decoder_mode: decoder_mode.to_string(),
+            output_order,
+            output_tensors: if output_order.is_some() { 4 } else { 1 },
+            output_type: if dequantization.is_some() {
+                crate::model::TensorType::Uint8
+            } else {
+                crate::model::TensorType::Float32
+            },
+            dequantization,
+            gate,
+            gate_score_tensor: gate.then_some(2),
+            score_threshold: 0.6,
+            decoder_option3: if output_order.is_some() {
+                "0:1:2:3,60".to_string()
+            } else {
+                "0:0.6:0.45".to_string()
+            },
+        }
+    }
+
+    fn camera() -> CameraConfig {
+        CameraConfig {
+            id: "cam0".to_string(),
+            uri: "file:///tmp/a clip.mp4".to_string(),
+            detect_fps: 2,
+            width: 1280,
+            height: 720,
+            loop_: false,
+        }
+    }
+
+    fn output() -> OutputSpec {
+        OutputSpec {
+            root: PathBuf::from("/tmp/detections with space"),
+            jpeg_quality: 85,
+            start_index: 7,
+        }
+    }
+
+    #[test]
+    fn yolov5_pipeline_adds_the_model_dequantization() {
+        let detector = detector(
+            "yolov5",
+            None,
+            false,
+            Some(crate::model::Dequantization {
+                scale: 0.009883733,
+                zero_point: 3,
+            }),
+        );
+        let pipeline = render_pipeline(&detector, &camera(), &output()).unwrap();
+        assert!(pipeline.contains(
+            "tensor_transform mode=arithmetic option=\"typecast:float32,add:-3,mul:0.009883733\""
+        ));
+        assert!(pipeline.contains("option1=\"yolov5\""));
+        assert!(pipeline.contains("option5=300:300"));
+        assert!(pipeline.contains("shared-tensor-filter-key=\"pharus-detector\""));
+        assert!(!pipeline.contains("tensor_mux"));
+    }
+
+    #[test]
+    fn float_pipeline_has_no_transform_and_uses_the_model_gate() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
+        let pipeline = render_pipeline(&detector, &camera(), &output()).unwrap();
+        assert!(!pipeline.contains("tensor_transform"));
+        assert!(pipeline.contains("option1=\"mobilenet-ssd-postprocess\""));
+        assert!(pipeline.contains("option3=\"0:1:2:3,60\""));
+        assert!(pipeline.contains("compared-value-option=0:0:0:0,2"));
+        assert!(pipeline.contains("then-option=4"));
+    }
+
+    #[test]
+    fn file_paths_and_uris_are_quoted_in_the_pipeline() {
+        let detector = detector("yolov5", None, false, None);
+        let pipeline = render_pipeline(&detector, &camera(), &output()).unwrap();
+        assert!(pipeline.contains("uri=\"file:///tmp/a clip.mp4\""));
+        assert!(pipeline.contains("model=\"/tmp/a model.tflite\""));
+        assert!(pipeline.contains("option2=\"/tmp/coco labels.txt\""));
+        assert!(pipeline.contains("location=\"/tmp/detections with space/cam0/frame%08d.jpg\""));
+    }
+
+    #[test]
+    fn every_camera_uses_the_same_shared_key() {
+        let detector = detector("yolov5", None, false, None);
+        let first = render_pipeline(&detector, &camera(), &output()).unwrap();
+        let mut second_camera = camera();
+        second_camera.id = "cam1".to_string();
+        let second = render_pipeline(&detector, &second_camera, &output()).unwrap();
+        assert_eq!(
+            first
+                .matches("shared-tensor-filter-key=\"pharus-detector\"")
+                .count(),
+            1
+        );
+        assert_eq!(
+            second
+                .matches("shared-tensor-filter-key=\"pharus-detector\"")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn start_index_follows_the_highest_frame_number() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("frame00000041.jpg"), b"x").unwrap();
+        fs::write(directory.path().join("frame00000007.jpg"), b"x").unwrap();
+        fs::write(directory.path().join("unrelated.jpg"), b"x").unwrap();
+        fs::write(directory.path().join("frame0000009.jpg"), b"x").unwrap();
+        assert_eq!(next_free_index(directory.path()).unwrap(), 42);
+    }
+}

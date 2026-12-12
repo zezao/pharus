@@ -1,0 +1,228 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Edgetpu,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    Usb,
+    Pci,
+}
+
+impl Device {
+    pub fn custom_property(self) -> &'static str {
+        match self {
+            Device::Usb => "device_type:usb",
+            Device::Pci => "device_type:pci",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DetectorConfig {
+    pub backend: Backend,
+    #[serde(default)]
+    pub device: Option<Device>,
+    pub model: PathBuf,
+    pub labels: PathBuf,
+    pub score_threshold: f32,
+    #[serde(default = "default_shared_key")]
+    pub shared_key: String,
+    #[serde(default)]
+    pub input_width: Option<u32>,
+    #[serde(default)]
+    pub input_height: Option<u32>,
+    #[serde(default)]
+    pub decoder_mode: Option<String>,
+    #[serde(default)]
+    pub output_order: Option<String>,
+    #[serde(default)]
+    pub output_type: Option<String>,
+    #[serde(default)]
+    pub output_scale: Option<f64>,
+    #[serde(default)]
+    pub output_zero_point: Option<i64>,
+    #[serde(default)]
+    pub decoder_option3: Option<String>,
+    #[serde(default)]
+    pub gate_score_tensor: Option<u32>,
+    #[serde(default)]
+    pub gate: Option<bool>,
+}
+
+fn default_shared_key() -> String {
+    "pharus-detector".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OutputConfig {
+    pub root: PathBuf,
+    pub jpeg_quality: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SupervisionConfig {
+    #[serde(default = "default_stall_timeout")]
+    pub stall_timeout_seconds: u64,
+}
+
+impl Default for SupervisionConfig {
+    fn default() -> Self {
+        Self {
+            stall_timeout_seconds: default_stall_timeout(),
+        }
+    }
+}
+
+fn default_stall_timeout() -> u64 {
+    15
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CameraConfig {
+    pub id: String,
+    pub uri: String,
+    pub detect_fps: u32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "loop", default)]
+    pub loop_: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub detector: DetectorConfig,
+    pub output: OutputConfig,
+    #[serde(default)]
+    pub supervision: SupervisionConfig,
+    pub cameras: Vec<CameraConfig>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("cannot read config {}", path.display()))?;
+        let config: Config = toml::from_str(&text)
+            .with_context(|| format!("cannot parse config {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.detector.validate()?;
+        if self.cameras.is_empty() {
+            bail!("at least one camera is required");
+        }
+        if !(1..=100).contains(&self.output.jpeg_quality) {
+            bail!("output.jpeg_quality must be between 1 and 100");
+        }
+        if self.output.root.as_os_str().is_empty() {
+            bail!("output.root must not be empty");
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        for camera in &self.cameras {
+            if !is_safe_camera_id(&camera.id) {
+                bail!("camera id {:?} must match [A-Za-z0-9_-]+", camera.id);
+            }
+            if !ids.insert(camera.id.as_str()) {
+                bail!("duplicate camera id {:?}", camera.id);
+            }
+            if camera.uri.trim().is_empty() {
+                bail!("camera {} has an empty uri", camera.id);
+            }
+            if camera.detect_fps == 0 {
+                bail!("camera {} detect_fps must be positive", camera.id);
+            }
+            if camera.width == 0 || camera.height == 0 {
+                bail!("camera {} width and height must be positive", camera.id);
+            }
+            if camera.loop_ && !camera.uri.starts_with("file://") {
+                bail!("camera {} sets loop for a non-file uri", camera.id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DetectorConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.score_threshold.is_finite()
+            || self.score_threshold <= 0.0
+            || self.score_threshold > 1.0
+        {
+            bail!("detector.score_threshold must be in (0, 1]");
+        }
+        if self.shared_key.trim().is_empty() {
+            bail!("detector.shared_key must not be empty");
+        }
+        if self.input_width == Some(0) || self.input_height == Some(0) {
+            bail!("detector input dimensions must be positive");
+        }
+        if let Some(scale) = self.output_scale {
+            if !scale.is_finite() || scale <= 0.0 {
+                bail!("detector.output_scale must be a positive finite number");
+            }
+        }
+        if let Some(order) = &self.output_order {
+            parse_output_order(order)?;
+        }
+        if !self.model.is_file() {
+            bail!(
+                "detector.model is not a readable file: {}",
+                self.model.display()
+            );
+        }
+        if !self.labels.is_file() {
+            bail!(
+                "detector.labels is not a readable file: {}",
+                self.labels.display()
+            );
+        }
+        match self.backend {
+            Backend::Edgetpu => {}
+            Backend::Cpu => {
+                if self.device.is_some() {
+                    bail!("detector.device is only valid with backend = \"edgetpu\"");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_output_order(value: &str) -> Result<[u32; 4]> {
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.len() != 4 {
+        bail!("output_order must have four colon-separated indexes");
+    }
+    let mut order = [0u32; 4];
+    let mut seen = [false; 4];
+    for (slot, part) in order.iter_mut().zip(parts) {
+        let index: u32 = part
+            .parse()
+            .with_context(|| format!("output_order value {part:?} is not an integer"))?;
+        if index > 3 || seen[index as usize] {
+            bail!("output_order must be a permutation of 0,1,2,3");
+        }
+        seen[index as usize] = true;
+        *slot = index;
+    }
+    Ok(order)
+}
+
+pub fn is_safe_camera_id(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}

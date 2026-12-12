@@ -1,0 +1,67 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use gstreamer as gst;
+
+use pharus::{spawn_camera, Config};
+
+fn main() -> Result<()> {
+    let config_path = env::args()
+        .nth(1)
+        .unwrap_or_else(|| "config/pharus.toml".to_string());
+    let config_path = PathBuf::from(config_path);
+    let config = Config::load(&config_path)?;
+
+    gst::init().context("cannot initialize GStreamer")?;
+    let detector = Arc::new(pharus::resolve_detector(&config.detector)?);
+    fs::create_dir_all(&config.output.root)
+        .with_context(|| format!("cannot create {}", config.output.root.display()))?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (signal_tx, signal_rx) = mpsc::channel();
+    ctrlc::set_handler(move || {
+        let _ = signal_tx.send(());
+    })
+    .context("cannot install the signal handler")?;
+
+    let mut tasks = Vec::new();
+    for camera in config.cameras.clone() {
+        tasks.push(spawn_camera(
+            camera,
+            Arc::clone(&detector),
+            config.output.root.clone(),
+            config.output.jpeg_quality,
+            Duration::from_secs(config.supervision.stall_timeout_seconds),
+            Arc::clone(&shutdown),
+        ));
+    }
+
+    loop {
+        match signal_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(()) => {
+                shutdown.store(true, Ordering::SeqCst);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if tasks.iter().all(|task| task.handle.is_finished()) {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    for task in tasks {
+        if let Err(error) = task.handle.join() {
+            eprintln!("pharus[{}]: supervisor thread panicked: {error:?}", task.id);
+        }
+    }
+
+    Ok(())
+}

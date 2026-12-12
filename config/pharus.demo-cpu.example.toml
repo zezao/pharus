@@ -4,12 +4,18 @@
 [detector]
 backend = "cpu"
 # The CPU backend needs the plain (non-EdgeTPU) model, not the *_edgetpu.tflite file.
-model = "/models/ssd_mobilenet_v2_coco_quant_postprocess.tflite"
+model = "/models/ssd_mobilenet_v1_coco_quant_postprocess.tflite"
 labels = "/models/coco_labels.txt"
-input_width = 300
-input_height = 300
-output_order = "0:1:2:3"
 score_threshold = 0.6
+shared_key = "pharus-detector"
+
+# Model metadata comes from the model file. These overrides are only needed
+# when the model cannot be inspected or when a value must be forced.
+# input_width = 300
+# input_height = 300
+# decoder_mode = "mobilenet-ssd-postprocess"
+# output_order = "0:1:2:3"
+# output_type = "float32"
 
 [output]
 root = "detections"
