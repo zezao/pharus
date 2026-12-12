@@ -2,3 +2,5 @@ pharus.zip
 
 /target/
 /detections/
+/models/
+/videos/
