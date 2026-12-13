@@ -21,6 +21,12 @@ root = "detections"
 jpeg_quality = 85
 display = false                # true opens a video window for testing
 display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
+display_mode = "tiled"         # one tiled window; "windows" uses display_sink per camera
+# display_columns = 2          # optional; defaults to a near-square grid
+
+# Optional disk safeguards. The defaults keep every frame.
+# max_files_per_camera = 5000  # per-camera cap; oldest frames are deleted first
+# retention_days = 7           # delete frames older than this at startup and periodically
 
 [supervision]
 stall_timeout_seconds = 15

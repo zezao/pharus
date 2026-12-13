@@ -1,7 +1,7 @@
 # Spike 0001: Shared Inference on the USB Coral
 
-- Status: Done (primary topology passes; contention and one-hour runs recorded)
-- Date: 2026-12-11, run 2026-12-12
+- Status: Done (primary topology passes; contention, one-hour, and CPU comparison recorded)
+- Date: 2026-12-11, runs 2026-12-12 and 2026-12-13
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
 - Related ADRs: [ADR 0001](../adr/0001-one-pipeline-per-camera.md),
   [ADR 0004](../adr/0004-detector-backends-and-hardware.md)
@@ -216,6 +216,7 @@ OS and kernel: Linux 6.18.33.2-microsoft-standard-WSL2
 GStreamer: 1.28.2
 NNStreamer: 2.7.2, branch feature/edgetpu-shared-tensor-filter-key,
   bc02a65d (based on 526d59de)
+CPU: AMD Ryzen 7 8700G, 8 cores / 16 threads
 libedgetpu: 16.0tf2.19.1-1.ubuntu24.04 (standard variant)
 Coral USB ID before / after first use: 1a6e:089a / 18d1:9302
 Model and hash:
@@ -233,6 +234,7 @@ EdgeTPU subplugin uses shared-model helpers: yes (patched)
 | 2 No-key control | Pass | Separate keys use separate interpreters on one Coral; both pipelines work. |
 | 3 Correctness and actual sharing | Pass | Shared keys use one model, context, and interpreter; two pipelines on different videos reach EOS with independent results. |
 | 4 Contention (1 / 2 / 4 pipelines) | Pass | 4 pipelines at 5 fps each: 100% inferred, median 18.4 ms, p95 35.7 ms, RSS 207.8 MiB. Details below. |
+| 4 Contention (CPU 1 / 2 / 4 pipelines) | Recorded | The CPU keeps up at 1 and 2 pipelines, but 4 pipelines fall to about 62.5% of 5 fps. Details below. |
 | 4 Contention (fast neighbor) | Not measured | Phase 1 target is 1 to 5 fps per camera. |
 | 5 Restart safety | Pass | NNStreamer `usbRestart` and `usbSameKeySharesModel` pass; Pharus RTSP reconnect test continues numbering while the other camera keeps writing. |
 | 6 Tensors, order, score sorting, native chain | Pass | SSD float outputs use `0:1:2:3`; YOLOv5 uses the `yolov5` decoder with uint8 dequantization. Saved JPEGs contain independent camera frames. |
@@ -277,6 +279,41 @@ shared model evidence is in step 3 and step 8. The CPU figures are the harness
 process from `/proc`, not the whole system, and include decode, inference,
 compositing, and JPEG encoding for all cameras.
 
+### CPU contention run (2026-12-13)
+
+The same harness and RTSP setup ran the CPU backend with the plain
+`ssd_mobilenet_v1_coco_quant_postprocess.tflite` model. The method, warmup,
+duration, resolution, and frame rate match the Coral run. The CPU model is the
+v1 SSD network because the Coral-specific v2 EdgeTPU file cannot run on the
+CPU, so this compares the backends rather than two builds of the same network.
+
+```bash
+# in spikes/shared-detector
+./target/release/shared-detector --config /path/to/cpu-cameras.toml \
+  --cameras N --warmup 15 --duration 120
+```
+
+| Pipelines | Invocations | Median | p95 | Max | RSS | CPU |
+|---|---|---|---|---|---|---|
+| 1 | 600 | 78.682 ms | 81.667 ms | 108.809 ms | 112.0 MiB | 49.9% |
+| 2 | 1202 | 92.107 ms | 142.408 ms | 276.623 ms | 157.5 MiB | 102.4% |
+| 4 | 1500 | 318.300 ms | 328.832 ms | 713.331 ms | 225.8 MiB | 132.4% |
+
+The 2-pipeline run counted 601 invocations per pipeline. The extra invocation
+is a warmup-boundary buffer, not extra throughput. One and two CPU pipelines
+kept every expected 5 fps frame. With four pipelines the median invoke time
+rose to about 318 ms and each camera kept about 62.5% of its target rate
+(374 to 376 of 600 frames), because the TensorFlow Lite interpreter is the
+bottleneck. Process CPU is 132.4%, so the machine still has idle cores; the
+serialization is in the shared model invocation.
+
+Compared with the Coral table, CPU median latency is about 4.7x higher at one
+pipeline, 5.5x higher at two, and 17x higher at four. The Coral remains at
+100% delivery at four pipelines. The result confirms that the CPU backend is
+for development and low-rate use; four 5 fps CPU cameras do not fit this
+machine's per-invocation budget. RSS is close at the low camera counts and
+about 18 MiB higher than the Coral at four pipelines.
+
 ### Sustained two-camera run (2026-12-12)
 
 Two RTSP cameras from `pharus-rtsp-server` ran through the real `pharus`
@@ -314,7 +351,8 @@ interpreter variant.
 ## Follow-up
 
 - Keep the Pharus two-pipeline and RTSP tests as regression tests.
-- Measure four pipelines and run two RTSP cameras for one hour on the target.
+- Done: measured four Coral pipelines and ran two RTSP cameras for one hour.
+- Done: added the 1 / 2 / 4 CPU comparison on the same harness.
 - Keep the NNStreamer patch in the
   [contribution note](../contributions/nnstreamer-shared-edgetpu.md) up to date
   and submit it upstream.

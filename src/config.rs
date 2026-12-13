@@ -63,18 +63,63 @@ fn default_shared_key() -> String {
     "pharus-detector".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    #[default]
+    Tiled,
+    Windows,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OutputConfig {
     pub root: PathBuf,
     pub jpeg_quality: u32,
     #[serde(default)]
     pub display: bool,
+    #[serde(default)]
+    pub display_mode: DisplayMode,
     #[serde(default = "default_display_sink")]
     pub display_sink: String,
+    #[serde(default)]
+    pub display_columns: Option<u32>,
+    #[serde(default)]
+    pub max_files_per_camera: Option<u32>,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
 }
 
 fn default_display_sink() -> String {
     "autovideosink".to_string()
+}
+
+impl OutputConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=100).contains(&self.jpeg_quality) {
+            bail!("output.jpeg_quality must be between 1 and 100");
+        }
+        if self.root.as_os_str().is_empty() {
+            bail!("output.root must not be empty");
+        }
+        if self.display_columns == Some(0) {
+            bail!("output.display_columns must be positive");
+        }
+        if self.max_files_per_camera == Some(0) {
+            bail!("output.max_files_per_camera must be positive");
+        }
+        if self.retention_days == Some(0) {
+            bail!("output.retention_days must be positive");
+        }
+        if self.display {
+            if self.display_sink.trim().is_empty() {
+                bail!("output.display_sink must not be empty");
+            }
+            if !is_safe_element_name(&self.display_sink) {
+                bail!("output.display_sink must be a GStreamer element factory name");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,22 +192,9 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.detector.validate()?;
+        self.output.validate()?;
         if self.cameras.is_empty() {
             bail!("at least one camera is required");
-        }
-        if !(1..=100).contains(&self.output.jpeg_quality) {
-            bail!("output.jpeg_quality must be between 1 and 100");
-        }
-        if self.output.root.as_os_str().is_empty() {
-            bail!("output.root must not be empty");
-        }
-        if self.output.display {
-            if self.output.display_sink.trim().is_empty() {
-                bail!("output.display_sink must not be empty");
-            }
-            if !is_safe_element_name(&self.output.display_sink) {
-                bail!("output.display_sink must be a GStreamer element factory name");
-            }
         }
 
         let mut ids = std::collections::HashSet::new();
@@ -265,4 +297,49 @@ fn is_safe_element_name(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(text: &str) -> OutputConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn output_defaults_keep_tiled_display_and_no_disk_limits() {
+        let output = output("root = \"/tmp/out\"\njpeg_quality = 85\n");
+        assert_eq!(output.display_mode, DisplayMode::Tiled);
+        assert_eq!(output.display_columns, None);
+        assert_eq!(output.max_files_per_camera, None);
+        assert_eq!(output.retention_days, None);
+        output.validate().unwrap();
+    }
+
+    #[test]
+    fn windows_display_mode_parses() {
+        let output = output(
+            "root = \"/tmp/out\"\njpeg_quality = 85\ndisplay = true\n\
+             display_mode = \"windows\"\ndisplay_sink = \"ximagesink\"\n",
+        );
+        assert_eq!(output.display_mode, DisplayMode::Windows);
+        output.validate().unwrap();
+    }
+
+    #[test]
+    fn zero_disk_limits_are_rejected() {
+        let max_files =
+            output("root = \"/tmp/out\"\njpeg_quality = 85\nmax_files_per_camera = 0\n");
+        assert!(max_files.validate().is_err());
+
+        let retention = output("root = \"/tmp/out\"\njpeg_quality = 85\nretention_days = 0\n");
+        assert!(retention.validate().is_err());
+    }
+
+    #[test]
+    fn zero_display_columns_are_rejected() {
+        let output = output("root = \"/tmp/out\"\njpeg_quality = 85\ndisplay_columns = 0\n");
+        assert!(output.validate().is_err());
+    }
 }

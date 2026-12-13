@@ -9,10 +9,9 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 ## Suggested order
 
-1. Disk safeguards (A1, A2). They are cheap and the daemon is not safe to leave
-   running without them.
-2. Benchmarks and a demo (G1, G2). Cheap, and they make the project
-   presentable.
+1. Disk safeguards (A1, A2): done as optional output settings; the defaults
+   still keep every frame.
+2. Demo polish and CI assets (G1, G2).
 3. Better output (A3 to A6) and observability (B1, B2).
 4. Recording (D1) and everything on top of detection (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
@@ -22,8 +21,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 | # | Item | Why later | Native hint |
 |---|---|---|---|
-| A1 | Disk cap per camera | Not needed to prove the slice | `multifilesink max-files=N` deletes the oldest files written by that element. It does not know about files from earlier runs, so old files need A2 |
-| A2 | Retention (age or total size, across restarts) | Needs a scan of the output tree | A small periodic Rust task that deletes the oldest files; no native element does this |
+| A1 | Disk cap per camera | **Done, optional:** `output.max_files_per_camera` | `multifilesink max-files=N` caps files written by the current run. The supervisor also prunes on startup, every second while capped, and on stop, which covers earlier runs |
+| A2 | Retention (age or total size, across restarts) | **Done for age, optional:** `output.retention_days` | The supervisor scans the camera directory at startup, every 60 s while retention is the only limit, and on stop; only `frame*.jpg` files are touched |
 | A3 | Cooldown between saved frames | Not needed for the first demo | Probably a `videorate drop-only=true max-rate=1` before `jpegenc`, to verify |
 | A4 | Label filters (for example `person`, `car` only) | Needs a way to look at class IDs | `tensor_if` can compare class values, but only for a fixed position; general filters probably need Rust (B3 or C1) |
 | A5 | Timestamped file names | `multifilesink` only counts | Options: a Rust writer fed by an `appsink`, or `multifilesink post-messages=true` and renaming, or date-partitioned directories created by Rust |
@@ -37,7 +36,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | B2 | Statistics and counters per camera (frames in, dropped, detections, latency) | Logging is enough for Phase 1 | `videorate` exposes `in`, `out`, `drop`; queue levels are readable properties |
 | B3 | Typed event model with a bounded non-blocking channel to a consumer | No consumer exists yet | Keep media callbacks non-blocking and `try_send` into a Tokio channel |
 | B4 | Metrics endpoint (Prometheus style) | Needs B2 | A tiny HTTP listener in Rust |
-| B5 | Benchmark table in the README: CPU %, match latency, dropped frames, for 1, 2, and 4 cameras on the Coral and on the CPU | Not needed to finish Phase 1 | Spike 0001 already has Coral contention numbers and the `spikes/shared-detector` harness; add the CPU runs and a README table |
+| B5 | Benchmark table: CPU %, latency, and frame delivery for 1, 2, and 4 cameras on the Coral and on the CPU | **Done:** Spike 0001 has both full tables and the README has the summary | The `spikes/shared-detector` harness produced the 1 / 2 / 4 CPU runs; re-run it after upgrades |
 
 ## C. Detection features
 

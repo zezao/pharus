@@ -20,16 +20,19 @@ model through the patched `shared-tensor-filter-key` subplugin, and saves
 annotated detection frames. The CPU backend and the single-pipeline fallback
 remain available.
 
-The final validation on 2026-12-12 recorded:
+The final Coral validation on 2026-12-12 and the CPU comparison on 2026-12-13
+recorded:
 
 | Check | Result |
 |---|---|
 | 1, 2, and 4 pipelines at 5 fps on one Coral | Pass. 100% of frames inferred; 4-pipeline median 18.4 ms, p95 35.7 ms, RSS 207.8 MiB |
+| CPU backend, 1, 2, and 4 pipelines at 5 fps | 100% at 1 and 2 pipelines; about 62.5% at 4. 4-pipeline median 318.3 ms, RSS 225.8 MiB |
 | Two RTSP cameras for one hour | Pass. 7195 and 7183 frames at 2 fps; RSS 171.5 MiB; no restarts or errors. See [Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md#sustained-two-camera-run-2026-12-12) |
 
 [Spike 0001](docs/spikes/0001-shared-inference-on-usb-coral.md) has the method
 and full tables. [ADR 0001](docs/adr/0001-one-pipeline-per-camera.md) records
-the topology decision.
+the topology decision. The display now defaults to one tiled window across
+cameras, and optional per-camera file caps and age retention are available.
 
 ## Quick start
 
@@ -74,6 +77,10 @@ RTSP camera or video file
 - Native NNStreamer components for detection, box drawing, gating, and saving.
 - The display branch runs at the source frame rate. Detection and saved JPEGs
   stay at `detect_fps` through separate `videorate` elements.
+- Display defaults to one tiled window for all cameras. Set
+  `output.display_mode = "windows"` to keep one sink window per camera.
+- Optional `output.max_files_per_camera` and `output.retention_days` limit disk
+  use across restarts. Both default to unlimited.
 
 ## Layout
 
@@ -84,8 +91,9 @@ src/
   main.rs         # startup, detector preflight, signal handling
   config.rs       # TOML config and validation
   model.rs        # TFLite inspection and detector resolution
-  pipeline.rs     # renders the pipeline template, finds the start index
+  pipeline.rs     # renders the template, start index, and frame pruning
   camera.rs       # one supervisor thread per camera
+  display.rs      # one tiled display pipeline over inter-video channels
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
 tests/            # CPU, Coral, RTSP, compositor, and lifecycle tests
@@ -152,6 +160,8 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 ## Target environment
 
 - GStreamer 1.20 or newer. The target was validated with GStreamer 1.28.2.
+- `gstreamer1.0-plugins-bad` for the `inter` plugin used by the default tiled
+  display. Without it, use `display_mode = "windows"`.
 - NNStreamer with the `tensor_filter` subplugins you use:
   - `edgetpu` for the Coral, built from the shared-model branch until the patch
     is upstream;
@@ -166,31 +176,36 @@ Package names and versions are in the [setup guide](docs/setup.md).
 
 ## Known limitations
 
-- Multiple `ximagesink` windows overlap. `ximagesink` is the working WSLg sink;
+- The tiled display needs the `inter` plugin from
+  `gstreamer1.0-plugins-bad`. If it is missing, Pharus logs a warning and falls
+  back to per-camera windows. `ximagesink` is the working WSLg sink;
   `xvimagesink` fails Xv initialisation, and `autovideosink` may pick
-  `glimagesink` with awkward window handling. Run one display camera at a time
-  until the tiled display lands.
-- Phase 1 has no disk cap, cooldown, or retention. See the warning below.
+  `glimagesink` with awkward window handling. In `windows` mode the per-camera
+  windows can still overlap.
+- Disk limits are optional. Without `max_files_per_camera` or `retention_days`,
+  every detection frame is kept. There is still no cooldown between saves.
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
   those to the camera's aspect ratio.
+- The CPU backend cannot keep four cameras at 5 fps on the benchmark machine.
+  Use the Coral for multi-camera load; see Spike 0001 for the numbers.
 
 ## Warning: disk use
 
-Phase 1 has no disk cap and no cooldown between saved frames. While an object
-stays in view, every detect frame is saved. At 5 frames per second and roughly
-100 KB per JPEG, that is about 40 GB per day per camera in the worst case.
+The optional safeguards are off by default. While an object stays in view,
+every detect frame is saved. At 5 frames per second and roughly 100 KB per
+JPEG, that is about 40 GB per day per camera in the worst case.
 
-Until the disk safeguards from the roadmap exist:
-
-- keep `detect_fps` low (1 or 2 is plenty for snapshots);
-- watch the disk, and delete old folders by hand.
+Set `output.max_files_per_camera` and `output.retention_days` to bound this, and
+keep `detect_fps` low (1 or 2 is plenty for snapshots). Without limits, watch
+the disk and delete old folders by hand.
 
 ## Immediate next steps
 
 1. Submit the EdgeTPU shared-model patch upstream, then re-run the setup guide
    against the packaged NNStreamer.
-2. Optional display work: a single tiled window across cameras, or a
-   `gtksink` fleet with sane window placement.
-3. Start on the roadmap's disk safeguards and the public benchmark table.
+2. Record the demo GIF or short clip and cache the demo assets for CI
+   (roadmap G1, G2).
+3. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
+   upgrades, and retest the tiled display on WSLg.

@@ -1,22 +1,26 @@
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::{CameraConfig, OutputConfig, PipelineConfig};
+use crate::config::{CameraConfig, DisplayMode, OutputConfig, PipelineConfig};
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
-    next_free_index, render_pipeline, OutputSpec, PipelineEvent, PipelineRunner,
+    next_free_index, prune_camera_dir, render_pipeline, DisplayTarget, OutputSpec, PipelineEvent,
+    PipelineRunner,
 };
 
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
+pub const CAP_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+pub const RETENTION_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct CameraTask {
     pub id: String,
@@ -69,12 +73,30 @@ fn run_camera(
         let camera_dir = output.root.join(&camera.id);
         fs::create_dir_all(&camera_dir)
             .with_context(|| format!("cannot create {}", camera_dir.display()))?;
+        let removed = prune_camera_dir(
+            &camera_dir,
+            output.max_files_per_camera,
+            output.retention_days,
+            SystemTime::now(),
+        )?;
+        if removed > 0 {
+            eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id);
+        }
         let start_index = next_free_index(&camera_dir)?;
+        let display = if output.display {
+            Some(match output.display_mode {
+                DisplayMode::Tiled => DisplayTarget::InterVideo(camera.id.clone()),
+                DisplayMode::Windows => DisplayTarget::Sink(output.display_sink.clone()),
+            })
+        } else {
+            None
+        };
         let output_spec = OutputSpec {
             root: output.root.clone(),
             jpeg_quality: output.jpeg_quality,
             start_index,
-            display_sink: output.display.then(|| output.display_sink.clone()),
+            display,
+            max_files: output.max_files_per_camera,
         };
         let description = render_pipeline(detector, camera, &output_spec, pipeline_config)?;
 
@@ -103,8 +125,16 @@ fn run_camera(
         }
 
         let started = Instant::now();
-        let reason = stream_until_stopped(&runner, camera, stall_timeout, shutdown);
+        let reason = stream_until_stopped(
+            &runner,
+            camera,
+            output,
+            &camera_dir,
+            stall_timeout,
+            shutdown,
+        );
         runner.stop();
+        prune_frames(camera, &camera_dir, output);
         match &reason {
             StopReason::Error(error) => {
                 eprintln!("pharus[{}]: pipeline stopped: {error}", camera.id)
@@ -127,14 +157,35 @@ fn run_camera(
     }
 }
 
+fn prune_frames(camera: &CameraConfig, camera_dir: &Path, output: &OutputConfig) {
+    match prune_camera_dir(
+        camera_dir,
+        output.max_files_per_camera,
+        output.retention_days,
+        SystemTime::now(),
+    ) {
+        Ok(0) => {}
+        Ok(removed) => eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id),
+        Err(error) => eprintln!("pharus[{}]: cleanup failed: {error:#}", camera.id),
+    }
+}
+
 fn stream_until_stopped(
     runner: &PipelineRunner,
     camera: &CameraConfig,
+    output: &OutputConfig,
+    camera_dir: &Path,
     stall_timeout: Duration,
     shutdown: &AtomicBool,
 ) -> StopReason {
     let mut last_input = None;
     let mut last_input_change = Instant::now();
+    let mut last_prune = Instant::now();
+    let prune_interval = if output.max_files_per_camera.is_some() {
+        CAP_PRUNE_INTERVAL
+    } else {
+        RETENTION_PRUNE_INTERVAL
+    };
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -167,6 +218,11 @@ fn stream_until_stopped(
                     return StopReason::Stalled;
                 }
             }
+        }
+
+        if last_prune.elapsed() >= prune_interval {
+            prune_frames(camera, camera_dir, output);
+            last_prune = Instant::now();
         }
     }
 }

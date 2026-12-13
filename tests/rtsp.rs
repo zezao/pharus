@@ -243,7 +243,8 @@ fn two_rtsp_pipelines_use_the_real_videos() {
         root: output_root,
         jpeg_quality: 85,
         start_index: 1,
-        display_sink: None,
+        display: None,
+        max_files: None,
     };
     let first_runner = PipelineRunner::build(
         &render_pipeline(
@@ -321,7 +322,8 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         root: output_root.clone(),
         jpeg_quality: 85,
         start_index: 1,
-        display_sink: None,
+        display: None,
+        max_files: None,
     };
     let second_output = first_output.clone();
     let first_runner = PipelineRunner::build(
@@ -371,7 +373,8 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         root: output_root,
         jpeg_quality: 85,
         start_index: first_before,
-        display_sink: None,
+        display: None,
+        max_files: None,
     };
     let restarted_runner = PipelineRunner::build(
         &render_pipeline(

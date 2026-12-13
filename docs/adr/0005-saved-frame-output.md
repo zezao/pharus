@@ -40,15 +40,23 @@ the highest existing `frameNNNNNNNN.jpg`, and passes `index = highest + 1` (or
 `1` when the directory is empty) to `multifilesink`. `multifilesink` uses the
 index as-is for the first file, so starting at `1` produces
 `frame00000001.jpg`, not `frame00000000.jpg`. This also applies after a
-reconnect, so numbering continues across restarts. It is the only disk work in
-Rust, and it happens before streaming starts.
+reconnect, so numbering continues across restarts. Rust also prunes old frames
+before the index is chosen and while the pipeline runs.
 
-### No cap, no cooldown
+### Optional disk limits
 
-Phase 1 does not limit disk use and does not throttle saves. While an object
-stays in view, every detect frame is saved. The README warns about this and
-recommends a low `detect_fps`. The disk safeguards are the first items of the
-[roadmap](../roadmap.md).
+The defaults still keep every frame and there is no cooldown. Two optional
+output settings bound disk use:
+
+- `max_files_per_camera` keeps the newest N `frame*.jpg` files per camera.
+  `multifilesink max-files=N` enforces it within a run; the supervisor also
+  prunes at startup, about once a second while capped, and on stop so files
+  from earlier runs count too.
+- `retention_days` deletes frames older than the given age at startup, every
+  60 seconds while running, and on stop.
+
+Only `frameNNNNNNNN.jpg` files are touched. The README warns about unlimited
+operation and recommends a low `detect_fps`.
 
 ## Consequences
 
@@ -62,7 +70,8 @@ Negative:
 
 - Counters do not say when a frame was taken, only the order.
 - No labels or scores outside the picture.
-- The daemon is not safe to leave running unattended for long.
+- The daemon is only safe to leave running unattended when at least one disk
+  limit is configured.
 - A busy camera can write many files into one directory. Date-based folders are
   on the roadmap (A5).
 
@@ -85,12 +94,13 @@ and makes later retention harder.
 
 ### A cap with `multifilesink max-files`
 
-Native and cheap, but it only knows the files written by the current run, so
-older files would remain. Listed in the roadmap (A1) together with retention
-(A2).
+Native and cheap, but it only knows the files written by the current run.
+Implementation combines it with a Rust scan on startup, periodically, and on
+stop, so older files are covered without a custom writer (roadmap A1 and A2).
 
 ## Follow-up
 
 - Done: `multifilesink index=` continues the numbering after a restart, and the
   start-index tests cover empty, missing, and populated directories.
-- Revisit the layout when the first disk safeguard is added.
+- Done: optional per-camera caps and age retention scan the output tree and
+  are covered by unit tests and a daemon lifecycle test.

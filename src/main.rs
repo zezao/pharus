@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 
-use pharus::{spawn_camera, Config};
+use pharus::{spawn_camera, Config, DisplayMode, DisplayPipeline, PipelineEvent};
 
 fn main() -> Result<()> {
     let mut config_path = None;
@@ -41,6 +41,26 @@ fn main() -> Result<()> {
     fs::create_dir_all(&config.output.root)
         .with_context(|| format!("cannot create {}", config.output.root.display()))?;
 
+    let mut output = config.output.clone();
+    let mut display = if output.display {
+        match output.display_mode {
+            DisplayMode::Tiled => match DisplayPipeline::start(&config.cameras, &output) {
+                Ok(pipeline) => Some(pipeline),
+                Err(error) => {
+                    eprintln!(
+                        "pharus: tiled display unavailable ({error:#}); \
+                         falling back to per-camera windows"
+                    );
+                    output.display_mode = DisplayMode::Windows;
+                    None
+                }
+            },
+            DisplayMode::Windows => None,
+        }
+    } else {
+        None
+    };
+
     let shutdown = Arc::new(AtomicBool::new(false));
     let (signal_tx, signal_rx) = mpsc::channel();
     ctrlc::set_handler(move || {
@@ -53,7 +73,7 @@ fn main() -> Result<()> {
         tasks.push(spawn_camera(
             camera,
             Arc::clone(&detector),
-            config.output.clone(),
+            output.clone(),
             config.pipeline.clone(),
             Duration::from_secs(config.supervision.stall_timeout_seconds),
             Arc::clone(&shutdown),
@@ -67,6 +87,29 @@ fn main() -> Result<()> {
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut display_failed = false;
+                if let Some(active) = display.as_ref() {
+                    match active.poll_event(Duration::from_millis(1)) {
+                        Ok(Some(PipelineEvent::Error(error))) => {
+                            eprintln!("pharus: display stopped: {error}");
+                            display_failed = true;
+                        }
+                        Ok(Some(PipelineEvent::Eos)) => {
+                            eprintln!("pharus: display stopped at end of stream");
+                            display_failed = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            eprintln!("pharus: display supervision failed: {error:#}");
+                            display_failed = true;
+                        }
+                    }
+                }
+                if display_failed {
+                    if let Some(active) = display.take() {
+                        active.stop();
+                    }
+                }
                 if tasks.iter().all(|task| task.handle.is_finished()) {
                     break;
                 }
@@ -80,6 +123,9 @@ fn main() -> Result<()> {
         if let Err(error) = task.handle.join() {
             eprintln!("pharus[{}]: supervisor thread panicked: {error:?}", task.id);
         }
+    }
+    if let Some(display) = display.take() {
+        display.stop();
     }
 
     Ok(())

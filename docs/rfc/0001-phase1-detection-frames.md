@@ -1,7 +1,7 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 4)
-- Date: 2026-12-11, accepted 2026-12-12
+- Status: Accepted (revision 5)
+- Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-13
 - Scope: Phase 1
 - Related ADRs:
   - [ADR 0001](../adr/0001-one-pipeline-per-camera.md)
@@ -56,7 +56,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 Everything below is deferred to the [roadmap](../roadmap.md):
 
 - JSON metadata, timestamped file names, structured events, metrics.
-- Cooldown between saves, label filters, disk cap, retention.
+- Cooldown between saves and label filters. Disk caps and age retention are now
+  available as optional settings, but remain off by default.
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
 - MQTT, HTTP API, web UI, Home Assistant.
@@ -205,8 +206,10 @@ compositor name=comp sink_0::zorder=1 sink_1::zorder=2
     ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
     ! videoconvert ! tee name=view
 
-# Optional display branch, only when output.display is true:
-# view. ! queue ! videoconvert ! {display_sink} sync=false
+# Optional display branch, only when output.display is true.
+# Tiled mode (default): view. ! queue ! videoconvert ! intervideosink channel={camera_id} sync=false
+# Windows mode:          view. ! queue ! videoconvert ! {display_sink} sync=false
+# The tiled display pipeline owns the one window and reads each camera's channel.
 
 view. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
     ! videorate name=save_rate drop-only=true
@@ -338,9 +341,10 @@ key is ignored, each pipeline may load its own model.
   accurate to the pipeline latency.
 - Rust creates `<root>/<camera-id>/` before starting a pipeline, and sets
   `start_index` so that a restart never overwrites existing files.
-- There is no metadata file, cooldown, cap, or retention in Phase 1. See the
-  disk warning in the [README](../../README.md#warning-disk-use) and the
-  [roadmap](../roadmap.md).
+- There is no metadata file or cooldown. Optional `max_files_per_camera` and
+  `retention_days` settings bound disk use across restarts; both default to
+  unlimited. See the disk warning in the
+  [README](../../README.md#warning-disk-use) and the [roadmap](../roadmap.md).
 
 Rationale and alternatives: [ADR 0005](../adr/0005-saved-frame-output.md).
 
@@ -394,6 +398,12 @@ score_threshold = 0.6          # rendered as a whole percentage for box filterin
 [output]
 root = "detections"
 jpeg_quality = 85
+display = false
+display_mode = "tiled"         # "tiled" (one window) or "windows"
+display_sink = "ximagesink"
+# display_columns = 2          # optional; defaults to a near-square grid
+# max_files_per_camera = 5000  # optional; oldest frames are deleted first
+# retention_days = 7           # optional; delete frames older than this
 
 [supervision]
 stall_timeout_seconds = 15
@@ -425,6 +435,8 @@ Validation:
   rounding; do not rely on exact floating-point multiples of `0.01`;
 - `detect_fps`, `width`, `height`, `input_width`, `input_height` are positive,
   and `jpeg_quality` is 1 to 100;
+- `display_mode` is `tiled` or `windows`, and `display_columns`,
+  `max_files_per_camera`, and `retention_days` are positive when set;
 - `loop` is only allowed for `file://` URIs;
 - every URI and path inserted into the pipeline template is parse-safe or
   passed through the tested quoting helper.
@@ -465,6 +477,10 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   `file_pacing`, and paths), including a case with a space in a URI or path.
 - Start index: empty directory gives `1`; directory with `frame00000041.jpg`
   gives `42`; unrelated files are ignored.
+- Pruning: the file cap keeps the newest frames, retention removes only old
+  `frame*.jpg` files, and unrelated files are never touched.
+- Tile layout: two cameras are side by side, larger counts use a near-square
+  grid, and the rendered one-window pipeline has one sink.
 - Backoff schedule and reset.
 
 ### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
@@ -477,6 +493,8 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
 - One camera whose source disappears reconnects, and the other keeps writing.
 - A restart continues the file numbering without overwriting.
 - A `loop = true` file source keeps producing frames after EOS.
+- The tiled display stays alive before cameras start and with two inter-video
+  channels; it skips when the `inter` plugin is unavailable.
 
 ### 12.3 Hardware validation (manual, USB Coral)
 
@@ -533,8 +551,8 @@ stays local because large assets are not committed.
    annotated frame. Spike 0001 and the saved-frame tests confirmed that the
    overlay and frame match on the target. `compositor`'s `latency` and the
    queue sizes remain tunable.
-5. **Disk growth.** No cap and no cooldown. Keep `detect_fps` low. The first
-   roadmap items fix this.
+5. **Disk growth.** Caps and age retention are optional and off by default.
+   Keep `detect_fps` low and set both limits when running unattended.
 6. **Decode cost.** `videorate` runs after the decoder, so each camera is fully
    decoded at its native frame rate even when detecting at 2 fps. Use the
    camera's sub-stream. Hardware decoding is on the roadmap.

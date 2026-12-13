@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use gstreamer as gst;
@@ -18,12 +18,19 @@ const Q_DROP_30: &str =
 const Q_DROP_50: &str =
     "queue leaky=downstream max-size-buffers=50 max-size-bytes=0 max-size-time=0";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayTarget {
+    Sink(String),
+    InterVideo(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct OutputSpec {
     pub root: PathBuf,
     pub jpeg_quality: u32,
     pub start_index: u64,
-    pub display_sink: Option<String>,
+    pub display: Option<DisplayTarget>,
+    pub max_files: Option<u32>,
 }
 
 pub fn quote_gst(value: &str) -> String {
@@ -80,6 +87,10 @@ pub fn render_pipeline(
         ),
         None => String::new(),
     };
+    let max_files = output
+        .max_files
+        .map(|files| format!(" max-files={files}"))
+        .unwrap_or_default();
 
     let source = format!(
         "uridecodebin3 name=source uri={uri} caps={caps} \
@@ -123,11 +134,17 @@ pub fn render_pipeline(
         "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency={compositor_latency} \
          ! {Q_DROP_20} ! videoconvert n-threads=1"
     );
-    let (compositor_defs, save_head) = match output.display_sink.as_deref() {
+    let display_sink = output.display.as_ref().map(|target| match target {
+        DisplayTarget::Sink(sink) => format!("{sink} sync=false"),
+        DisplayTarget::InterVideo(channel) => {
+            format!("intervideosink channel={} sync=false", quote_gst(channel))
+        }
+    });
+    let (compositor_defs, save_head) = match display_sink.as_deref() {
         Some(sink) => (
             format!(
                 "{compositor_prefix} ! {Q_DROP_20} ! tee name=view\n\
-                 view. ! {Q_DROP_10} ! videoconvert n-threads=1 ! {sink} sync=false\n"
+                 view. ! {Q_DROP_10} ! videoconvert n-threads=1 ! {sink}\n"
             ),
             "view.".to_string(),
         ),
@@ -157,7 +174,7 @@ pub fn render_pipeline(
         let save = format!(
             "gate.src_0 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
              ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
-             ! {Q_DROP_50} ! multifilesink location={location} index={start_index}",
+             ! {Q_DROP_50} ! multifilesink location={location} index={start_index}{max_files}",
             jpeg_quality = output.jpeg_quality,
             start_index = output.start_index,
         );
@@ -172,7 +189,7 @@ pub fn render_pipeline(
              ! tensor_converter ! {Q_DROP_20} \
              ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
              ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
-             ! multifilesink location={location} index={start_index}",
+             ! multifilesink location={location} index={start_index}{max_files}",
             detect_fps = camera.detect_fps,
             jpeg_quality = output.jpeg_quality,
             start_index = output.start_index,
@@ -237,6 +254,93 @@ fn parse_frame_number(name: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+struct FrameFile {
+    path: PathBuf,
+    number: u64,
+    modified: Option<SystemTime>,
+}
+
+pub fn prune_camera_dir(
+    camera_dir: &Path,
+    max_files: Option<u32>,
+    retention_days: Option<u32>,
+    now: SystemTime,
+) -> Result<usize> {
+    if max_files.is_none() && retention_days.is_none() {
+        return Ok(0);
+    }
+
+    let entries = match fs::read_dir(camera_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", camera_dir.display()))
+        }
+    };
+
+    let mut frames = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(number) = parse_frame_number(name) else {
+            continue;
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => continue,
+        };
+        frames.push(FrameFile {
+            path: entry.path(),
+            number,
+            modified: metadata.modified().ok(),
+        });
+    }
+
+    let mut remove = vec![false; frames.len()];
+    if let Some(days) = retention_days {
+        let age = Duration::from_secs(u64::from(days) * 24 * 60 * 60);
+        if let Some(cutoff) = now.checked_sub(age) {
+            for (index, frame) in frames.iter().enumerate() {
+                if frame.modified.is_some_and(|modified| modified < cutoff) {
+                    remove[index] = true;
+                }
+            }
+        }
+    }
+
+    if let Some(max_files) = max_files {
+        let mut kept: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _)| (!remove[index]).then_some(index))
+            .collect();
+        kept.sort_by_key(|&index| frames[index].number);
+        let excess = kept.len().saturating_sub(max_files as usize);
+        for &index in kept.iter().take(excess) {
+            remove[index] = true;
+        }
+    }
+
+    let mut deleted = 0;
+    for (index, frame) in frames.iter().enumerate() {
+        if !remove[index] {
+            continue;
+        }
+        match fs::remove_file(&frame.path) {
+            Ok(()) => deleted += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot remove {}", frame.path.display()))
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,7 +501,8 @@ mod tests {
             root: PathBuf::from("/tmp/detections with space"),
             jpeg_quality: 85,
             start_index: 7,
-            display_sink: None,
+            display: None,
+            max_files: None,
         }
     }
 
@@ -450,17 +555,44 @@ mod tests {
     fn display_branch_uses_the_configured_sink() {
         let detector = detector("yolov5", None, false, None);
         let mut output = output();
-        output.display_sink = Some("autovideosink".to_string());
+        output.display = Some(DisplayTarget::Sink("autovideosink".to_string()));
         let pipeline =
             render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
         assert!(pipeline.contains("tee name=view"));
         assert!(pipeline.contains("view. !"));
         assert!(pipeline.contains("autovideosink sync=false"));
 
-        output.display_sink = None;
+        output.display = None;
         let plain =
             render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
         assert!(!plain.contains("tee name=view"));
+    }
+
+    #[test]
+    fn tiled_display_branch_uses_an_intervideo_channel() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.display = Some(DisplayTarget::InterVideo("cam0".to_string()));
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains("tee name=view"));
+        assert!(pipeline.contains("intervideosink channel=\"cam0\" sync=false"));
+        assert!(!pipeline.contains("ximagesink"));
+    }
+
+    #[test]
+    fn multifilesink_gets_the_configured_file_cap() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.max_files = Some(250);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains("index=7 max-files=250"));
+
+        output.max_files = None;
+        let unlimited =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(!unlimited.contains("max-files"));
     }
 
     #[test]
@@ -499,6 +631,73 @@ mod tests {
         fs::write(directory.path().join("unrelated.jpg"), b"x").unwrap();
         fs::write(directory.path().join("frame0000009.jpg"), b"x").unwrap();
         assert_eq!(next_free_index(directory.path()).unwrap(), 42);
+    }
+
+    fn write_frame(directory: &Path, number: u64) -> PathBuf {
+        let path = directory.join(format!("frame{number:08}.jpg"));
+        fs::write(&path, b"x").unwrap();
+        path
+    }
+
+    fn set_modified(path: &Path, modified: SystemTime) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_the_oldest_frames_over_the_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        for number in 1..=5 {
+            write_frame(directory.path(), number);
+        }
+        let removed = prune_camera_dir(directory.path(), Some(2), None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 3);
+        assert!(!directory.path().join("frame00000001.jpg").exists());
+        assert!(!directory.path().join("frame00000003.jpg").exists());
+        assert!(directory.path().join("frame00000004.jpg").exists());
+        assert!(directory.path().join("frame00000005.jpg").exists());
+    }
+
+    #[test]
+    fn prune_removes_frames_older_than_the_retention() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = write_frame(directory.path(), 1);
+        let recent = write_frame(directory.path(), 2);
+        let now = SystemTime::now();
+        set_modified(&old, now - Duration::from_secs(10 * 24 * 60 * 60));
+        set_modified(&recent, now);
+
+        let removed = prune_camera_dir(directory.path(), None, Some(5), now).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!old.exists());
+        assert!(recent.exists());
+    }
+
+    #[test]
+    fn prune_never_touches_unrelated_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let unrelated = directory.path().join("notes.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+        set_modified(
+            &unrelated,
+            SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60),
+        );
+        write_frame(directory.path(), 1);
+
+        let removed =
+            prune_camera_dir(directory.path(), Some(1), Some(1), SystemTime::now()).unwrap();
+        assert_eq!(removed, 0);
+        assert!(unrelated.exists());
+        assert!(directory.path().join("frame00000001.jpg").exists());
+    }
+
+    #[test]
+    fn prune_is_a_no_op_when_both_limits_are_unset() {
+        let directory = tempfile::tempdir().unwrap();
+        write_frame(directory.path(), 1);
+        let removed = prune_camera_dir(directory.path(), None, None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 0);
+        assert!(directory.path().join("frame00000001.jpg").exists());
     }
 }
 
@@ -545,7 +744,8 @@ mod latency_tests {
             root: PathBuf::from("/tmp/out"),
             jpeg_quality: 85,
             start_index: 1,
-            display_sink: None,
+            display: None,
+            max_files: None,
         };
         let config = PipelineConfig {
             compositor_latency_ms: 250,

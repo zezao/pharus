@@ -47,6 +47,8 @@ sudo apt install -y \
 
 `gstreamer1.0-libav` provides the H.264 software decoder used by the example
 videos. `gstreamer1.0-plugins-good` provides `qtdemux` and the RTSP client.
+`gstreamer1.0-plugins-bad` provides the `inter` plugin (`intervideosink` and
+`intervideosrc`) used by the default tiled display.
 
 Ubuntu 26.04 does not ship NNStreamer packages, so build it from source. For
 the shared Coral model path, use the patched branch described in
@@ -181,13 +183,28 @@ cargo run --release -- --display /tmp/pharus-demo.toml
 ```
 
 The server probes every stream and exits non-zero if a source fails. The
-daemon draws the boxes and saves frames under `detections/<camera-id>/`. On
-WSLg use `ximagesink`; `xvimagesink` fails Xv initialisation, and
-`autovideosink` may select a sink with awkward window handling. Multiple
-`ximagesink` windows overlap; that is a known Phase 1 limitation.
+daemon draws the boxes and saves frames under `detections/<camera-id>/`. The
+default `display_mode = "tiled"` puts every camera in one window through the
+`inter` plugin. On WSLg use `ximagesink`; `xvimagesink` fails Xv
+initialisation, and `autovideosink` may select a sink with awkward window
+handling. If the `inter` plugin is missing, Pharus falls back to per-camera
+windows; set `display_mode = "windows"` to choose that path explicitly.
 
 For the same demo on the Coral, start from
 `config/pharus.coral-rtsp-demo.example.toml`.
+
+### Disk safeguards
+
+Set these optional output keys to bound the detection frames:
+
+```toml
+[output]
+max_files_per_camera = 5000  # delete the oldest frame when a camera exceeds this
+retention_days = 7           # delete frames older than this
+```
+
+Both default to unlimited. Limits are applied at startup, while streaming, and
+again when a camera stops, so they also cover files from earlier runs.
 
 ## 8. Verification
 
@@ -204,10 +221,10 @@ meson test -C /path/to/nnstreamer/build \
 ```
 
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
-or the Coral is missing. The NNStreamer USB tests skip cleanly when no Coral is
-present. The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP
-helper build, and `cargo test` on Ubuntu; the asset-backed tests skip there
-because models and videos are not committed.
+the `inter` plugin, or the Coral is missing. The NNStreamer USB tests skip
+cleanly when no Coral is present. The GitHub Actions workflow runs
+`cargo fmt --check`, clippy, the RTSP helper build, and `cargo test` on Ubuntu;
+the asset-backed tests skip there because models and videos are not committed.
 
 ## 9. Troubleshooting
 
@@ -223,7 +240,9 @@ because models and videos are not committed.
 - **The CPU backend is not found.** Build NNStreamer with
   `libtensorflow-lite-dev` and make sure the `tensorflow-lite` subplugin is in
   the installed plugin set.
-- **Display problems.** Use `ximagesink` on WSLg. Multiple windows overlap;
-  run one camera with display at a time until the display improvement lands.
-- **Disk fills up.** Phase 1 has no cap and no cooldown. Keep `detect_fps` low;
+- **Display problems.** Use `ximagesink` on WSLg. Tiled mode needs the `inter`
+  plugin from `gstreamer1.0-plugins-bad`; without it Pharus falls back to
+  per-camera windows. Set `display_mode = "windows"` to force that fallback.
+- **Disk fills up.** Set `output.max_files_per_camera` and/or
+  `output.retention_days`; both default to unlimited. Keep `detect_fps` low;
   see the warning in the [README](../README.md#warning-disk-use).

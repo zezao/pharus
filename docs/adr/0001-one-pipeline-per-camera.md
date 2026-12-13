@@ -103,6 +103,10 @@ Spike 0001 ran on 2026-12-12 with the patched EdgeTPU subplugin
 - Four pipelines at 5 fps each inferred 100% of their expected frames over a
   120 s run. The combined median was 18.4 ms, the p95 was 35.7 ms, and RSS was
   207.8 MiB. The 4-pipeline p95 is well under the 100 ms budget in the spike.
+- The CPU comparison on the same harness kept 100% of 5 fps at one and two
+  pipelines (medians 78.7 and 92.1 ms) but fell to about 62.5% at four
+  pipelines (median 318.3 ms). The CPU backend is therefore for development and
+  low-rate use, not a replacement for the Coral at four 5 fps cameras.
 - Two RTSP cameras then ran through the Pharus daemon for 3602 s on the USB
   Coral at 2 fps each. cam0 saved 7195 frames and cam1 saved 7183 (about
   1.99 fps each). Process RSS stayed at 171.3 to 171.5 MiB and CPU at 19.6% to

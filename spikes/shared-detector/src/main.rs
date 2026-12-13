@@ -101,7 +101,8 @@ fn main() -> Result<()> {
             root: config.output.root.clone(),
             jpeg_quality: config.output.jpeg_quality,
             start_index: next_free_index(&camera_dir)?,
-            display_sink: None,
+            display: None,
+            max_files: config.output.max_files_per_camera,
         };
         let description = render_pipeline(&detector, camera, &output, &config.pipeline)?;
         let runner = PipelineRunner::build(&description)
