@@ -43,9 +43,9 @@ index as-is for the first file, so starting at `1` produces
 reconnect, so numbering continues across restarts. Rust also prunes old frames
 before the index is chosen and while the pipeline runs.
 
-### Optional disk limits
+### Optional disk and rate limits
 
-The defaults still keep every frame and there is no cooldown. Two optional
+The defaults still keep every frame and apply no cooldown. Three optional
 output settings bound disk use:
 
 - `max_files_per_camera` keeps the newest N `frame*.jpg` files per camera.
@@ -54,6 +54,9 @@ output settings bound disk use:
   from earlier runs count too.
 - `retention_days` deletes frames older than the given age at startup, every
   60 seconds while running, and on stop.
+- `cooldown_seconds` lowers the save branch's `videorate` target to one frame
+  every N seconds, so saved frames keep that minimum gap while detection and
+  display stay at `detect_fps` and the source rate.
 
 Only `frameNNNNNNNN.jpg` files are touched. The README warns about unlimited
 operation and recommends a low `detect_fps`.
@@ -104,3 +107,5 @@ stop, so older files are covered without a custom writer (roadmap A1 and A2).
   start-index tests cover empty, missing, and populated directories.
 - Done: optional per-camera caps and age retention scan the output tree and
   are covered by unit tests and a daemon lifecycle test.
+- Done: optional `cooldown_seconds` lowers only the save branch's `videorate`
+  target, with a rendering unit test and a CPU pipeline test.

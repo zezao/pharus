@@ -4,6 +4,12 @@ The repository does not commit models or videos. They are large and their
 licenses vary. Put local assets in `models/` and `videos/`; both directories
 are ignored by Git.
 
+The README's `docs/demo.gif` is a short recording of Pharus running on a
+public-domain traffic clip: [Bangkok Traffic During Enduring Partners 26
+(1009429)](https://commons.wikimedia.org/wiki/File:Bangkok_Traffic_During_Enduring_Partners_26_(1009429).webm)
+from Wikimedia Commons. The clip is public domain; the source video itself is
+not committed.
+
 ## Videos
 
 The example configs use short H.264 MP4 clips with people or vehicles:
@@ -91,3 +97,7 @@ The examples in `config/` use these names. Copy an example to
 `config/pharus.toml` (or use it directly) and edit the paths if your files
 differ. The setup guide has the full workflow:
 [`docs/setup.md`](../docs/setup.md).
+
+CI does not need your local media. `scripts/prepare-test-assets` downloads the
+public CPU model and generates small synthetic MP4 clips, then GitHub Actions
+caches them for the integration tests.

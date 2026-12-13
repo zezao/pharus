@@ -11,8 +11,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 1. Disk safeguards (A1, A2): done as optional output settings; the defaults
    still keep every frame.
-2. Demo polish and CI assets (G1, G2).
-3. Better output (A3 to A6) and observability (B1, B2).
+2. Demo/GIF polish (G2); the CI asset cache (G1) is done.
+3. Better output (A4 to A6) and observability (B1, B2).
 4. Recording (D1) and everything on top of detection (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -23,7 +23,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 |---|---|---|---|
 | A1 | Disk cap per camera | **Done, optional:** `output.max_files_per_camera` | `multifilesink max-files=N` caps files written by the current run. The supervisor also prunes on startup, every second while capped, and on stop, which covers earlier runs |
 | A2 | Retention (age or total size, across restarts) | **Done for age, optional:** `output.retention_days` | The supervisor scans the camera directory at startup, every 60 s while retention is the only limit, and on stop; only `frame*.jpg` files are touched |
-| A3 | Cooldown between saved frames | Not needed for the first demo | Probably a `videorate drop-only=true max-rate=1` before `jpegenc`, to verify |
+| A3 | Cooldown between saved frames | **Done, optional:** `output.cooldown_seconds` | The save branch's `videorate` target becomes `1/N`; detection and display rates are unchanged |
 | A4 | Label filters (for example `person`, `car` only) | Needs a way to look at class IDs | `tensor_if` can compare class values, but only for a fixed position; general filters probably need Rust (B3 or C1) |
 | A5 | Timestamped file names | `multifilesink` only counts | Options: a Rust writer fed by an `appsink`, or `multifilesink post-messages=true` and renaming, or date-partitioned directories created by Rust |
 | A6 | Raw frames in addition to annotated ones | Phase 1 draws boxes into the JPEG | Another `tee` branch to a second `multifilesink`, without the overlay |
@@ -83,8 +83,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 | # | Item | Why later | Notes |
 |---|---|---|---|
-| G1 | CI running the Rust tests and the CPU integration tests | The tests come first | Basic CI now runs fmt, clippy, and the Rust tests; the asset-backed tests skip until the sample clip and CPU model are in a cache |
-| G2 | Demo GIF or short video in the README | Needs a working M2 | Record the sample clip with saved frames |
+| G1 | CI running the Rust tests and the CPU integration tests | **Done:** CI runs fmt, clippy, the RTSP helper build, and `cargo test`; it downloads and caches the CPU model plus small synthetic MP4 clips so the CPU integration tests run | Coral tests remain disabled in CI because the runner has no device |
+| G2 | Demo GIF or short video in the README | **Done:** `docs/demo.gif` shows annotated detection frames from a public-domain clip | Record again if the display or output changes visibly |
 | G3 | Custom Rust GStreamer plugins: fair N-to-1 `roundrobin` and route-based 1-to-N `streamrouter` | Solves a problem Phase 1 does not have | Build as a generic, standalone crate with its own tests. A good showcase once Phase 1 is done |
 | G4 | A TFLite-based Rust detector without NNStreamer | Last resort | Only if the shared detector cannot be made to work |
 | G5 | Upstream `shared-tensor-filter-key` support for the NNStreamer EdgeTPU subplugin | Needed only if independent pipelines cannot share the Coral | Implemented and reviewed on the local branch; submit it upstream when asked. See [the contribution note](contributions/nnstreamer-shared-edgetpu.md) |

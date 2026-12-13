@@ -31,6 +31,7 @@ pub struct OutputSpec {
     pub start_index: u64,
     pub display: Option<DisplayTarget>,
     pub max_files: Option<u32>,
+    pub cooldown_seconds: Option<u32>,
 }
 
 pub fn quote_gst(value: &str) -> String {
@@ -91,6 +92,10 @@ pub fn render_pipeline(
         .max_files
         .map(|files| format!(" max-files={files}"))
         .unwrap_or_default();
+    let save_framerate = output
+        .cooldown_seconds
+        .map(|seconds| format!("1/{seconds}"))
+        .unwrap_or_else(|| format!("{}/1", camera.detect_fps));
 
     let source = format!(
         "uridecodebin3 name=source uri={uri} caps={caps} \
@@ -166,9 +171,8 @@ pub fn render_pipeline(
         );
         let compositor = format!(
             "{save_head} ! {Q_DROP_20} ! videorate name=save_rate drop-only=true \
-             ! video/x-raw,framerate={detect_fps}/1 ! tensor_converter \
+             ! video/x-raw,framerate={save_framerate} ! tensor_converter \
              ! {Q_DROP_20} ! mux.sink_1",
-            detect_fps = camera.detect_fps,
         );
         let detector_to_mux = format!("det. ! {Q_DROP_20} ! mux.sink_0");
         let save = format!(
@@ -185,12 +189,11 @@ pub fn render_pipeline(
     } else {
         let save = format!(
             "{save_head} ! {Q_DROP_20} ! videorate name=save_rate drop-only=true \
-             ! video/x-raw,framerate={detect_fps}/1 \
+             ! video/x-raw,framerate={save_framerate} \
              ! tensor_converter ! {Q_DROP_20} \
              ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
              ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
              ! multifilesink location={location} index={start_index}{max_files}",
-            detect_fps = camera.detect_fps,
             jpeg_quality = output.jpeg_quality,
             start_index = output.start_index,
         );
@@ -503,6 +506,7 @@ mod tests {
             start_index: 7,
             display: None,
             max_files: None,
+            cooldown_seconds: None,
         }
     }
 
@@ -578,6 +582,24 @@ mod tests {
         assert!(pipeline.contains("tee name=view"));
         assert!(pipeline.contains("intervideosink channel=\"cam0\" sync=false"));
         assert!(!pipeline.contains("ximagesink"));
+    }
+
+    #[test]
+    fn cooldown_sets_the_save_rate() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.cooldown_seconds = Some(5);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline
+            .contains("videorate name=save_rate drop-only=true ! video/x-raw,framerate=1/5"));
+
+        output.cooldown_seconds = None;
+        let regular =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(
+            regular.contains("videorate name=save_rate drop-only=true ! video/x-raw,framerate=2/1")
+        );
     }
 
     #[test]
@@ -746,6 +768,7 @@ mod latency_tests {
             start_index: 1,
             display: None,
             max_files: None,
+            cooldown_seconds: None,
         };
         let config = PipelineConfig {
             compositor_latency_ms: 250,

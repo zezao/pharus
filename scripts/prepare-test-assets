@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+model_dir="${PHARUS_MODEL_DIR:-$root/models}"
+video_dir="${PHARUS_VIDEO_DIR:-$root/videos}"
+model_name=ssd_mobilenet_v1_coco_quant_postprocess.tflite
+model_url='https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip'
+
+die() {
+  printf 'prepare-test-assets: %s\n' "$*" >&2
+  exit 1
+}
+
+mkdir -p "$model_dir" "$video_dir"
+
+if [[ ! -s "$model_dir/$model_name" ]]; then
+  command -v curl >/dev/null 2>&1 || die "curl is required to download the test model"
+  command -v unzip >/dev/null 2>&1 || die "unzip is required to extract the test model"
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  printf 'downloading %s\n' "$model_name"
+  curl -LfsS -A 'PharusCI/0.1' "$model_url" -o "$tmp/model.zip"
+  unzip -q "$tmp/model.zip" -d "$tmp/model"
+  install -m644 "$tmp/model/detect.tflite" "$model_dir/$model_name"
+  rm -rf "$tmp"
+  trap - EXIT
+fi
+
+make_video() {
+  local name=$1
+  local pattern=$2
+  local filter=$3
+  local path="$video_dir/$name"
+
+  if [[ -s "$path" ]]; then
+    return 0
+  fi
+
+  printf 'creating %s\n' "$name"
+  if gst-inspect-1.0 x264enc >/dev/null 2>&1; then
+    gst-launch-1.0 -q -e \
+      videotestsrc num-buffers=150 pattern="$pattern" \
+      ! video/x-raw,width=640,height=360,framerate=15/1 \
+      ! x264enc tune=zerolatency speed-preset=ultrafast \
+      ! h264parse ! mp4mux ! filesink location="$path" \
+      || die "gst-launch-1.0 could not create $name"
+  elif command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg -hide_banner -loglevel error \
+      -f lavfi -i "$filter=size=640x360:rate=15:duration=10" \
+      -pix_fmt yuv420p -c:v libx264 -preset ultrafast \
+      -movflags +faststart -y "$path" \
+      || die "ffmpeg could not create $name"
+  else
+    die "install gstreamer1.0-plugins-ugly (x264enc) or ffmpeg"
+  fi
+}
+
+make_video crowded_city.mp4 ball testsrc2
+make_video pedestrians.mp4 smpte smptebars
+make_video town_center_clip.mp4 circular rgbtestsrc
+
+printf 'test assets are ready in %s and %s\n' "$model_dir" "$video_dir"

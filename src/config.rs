@@ -87,6 +87,8 @@ pub struct OutputConfig {
     pub max_files_per_camera: Option<u32>,
     #[serde(default)]
     pub retention_days: Option<u32>,
+    #[serde(default)]
+    pub cooldown_seconds: Option<u32>,
 }
 
 fn default_display_sink() -> String {
@@ -109,6 +111,9 @@ impl OutputConfig {
         }
         if self.retention_days == Some(0) {
             bail!("output.retention_days must be positive");
+        }
+        if self.cooldown_seconds == Some(0) {
+            bail!("output.cooldown_seconds must be positive");
         }
         if self.display {
             if self.display_sink.trim().is_empty() {
@@ -314,6 +319,7 @@ mod tests {
         assert_eq!(output.display_columns, None);
         assert_eq!(output.max_files_per_camera, None);
         assert_eq!(output.retention_days, None);
+        assert_eq!(output.cooldown_seconds, None);
         output.validate().unwrap();
     }
 
@@ -335,6 +341,9 @@ mod tests {
 
         let retention = output("root = \"/tmp/out\"\njpeg_quality = 85\nretention_days = 0\n");
         assert!(retention.validate().is_err());
+
+        let cooldown = output("root = \"/tmp/out\"\njpeg_quality = 85\ncooldown_seconds = 0\n");
+        assert!(cooldown.validate().is_err());
     }
 
     #[test]

@@ -97,6 +97,7 @@ fn run_camera(
             start_index,
             display,
             max_files: output.max_files_per_camera,
+            cooldown_seconds: output.cooldown_seconds,
         };
         let description = render_pipeline(detector, camera, &output_spec, pipeline_config)?;
 

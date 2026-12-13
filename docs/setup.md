@@ -201,10 +201,12 @@ Set these optional output keys to bound the detection frames:
 [output]
 max_files_per_camera = 5000  # delete the oldest frame when a camera exceeds this
 retention_days = 7           # delete frames older than this
+cooldown_seconds = 2         # keep at least this many seconds between saves
 ```
 
-Both default to unlimited. Limits are applied at startup, while streaming, and
-again when a camera stops, so they also cover files from earlier runs.
+The file and age limits default to unlimited; the cooldown is off by default.
+Limits are applied at startup, while streaming, and again when a camera stops,
+so they also cover files from earlier runs.
 
 ## 8. Verification
 
@@ -223,8 +225,10 @@ meson test -C /path/to/nnstreamer/build \
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
 the `inter` plugin, or the Coral is missing. The NNStreamer USB tests skip
 cleanly when no Coral is present. The GitHub Actions workflow runs
-`cargo fmt --check`, clippy, the RTSP helper build, and `cargo test` on Ubuntu;
-the asset-backed tests skip there because models and videos are not committed.
+`cargo fmt --check`, clippy, the RTSP helper build, and `cargo test` on Ubuntu.
+It downloads the public CPU model and generates small synthetic MP4 clips with
+`scripts/prepare-test-assets`, then caches both, so the CPU integration tests
+run; the Coral tests stay disabled in CI.
 
 ## 9. Troubleshooting
 

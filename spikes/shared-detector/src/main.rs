@@ -103,6 +103,7 @@ fn main() -> Result<()> {
             start_index: next_free_index(&camera_dir)?,
             display: None,
             max_files: config.output.max_files_per_camera,
+            cooldown_seconds: config.output.cooldown_seconds,
         };
         let description = render_pipeline(&detector, camera, &output, &config.pipeline)?;
         let runner = PipelineRunner::build(&description)

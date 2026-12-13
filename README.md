@@ -20,6 +20,8 @@ model through the patched `shared-tensor-filter-key` subplugin, and saves
 annotated detection frames. The CPU backend and the single-pipeline fallback
 remain available.
 
+![Pharus saving annotated detection frames](docs/demo.gif)
+
 The final Coral validation on 2026-12-12 and the CPU comparison on 2026-12-13
 recorded:
 
@@ -80,7 +82,8 @@ RTSP camera or video file
 - Display defaults to one tiled window for all cameras. Set
   `output.display_mode = "windows"` to keep one sink window per camera.
 - Optional `output.max_files_per_camera` and `output.retention_days` limit disk
-  use across restarts. Both default to unlimited.
+  use across restarts. `output.cooldown_seconds` keeps a minimum gap between
+  saved frames. All three default to unlimited or zero.
 
 ## Layout
 
@@ -99,7 +102,7 @@ src/
 tests/            # CPU, Coral, RTSP, compositor, and lifecycle tests
 tools/rtsp-test-launch/ # vendored gst-rtsp-server test-launch source
 spikes/shared-detector/ # contention harness used by Spike 0001
-scripts/          # coral-usbip and the RTSP test-server build helper
+scripts/          # coral-usbip, RTSP helper, and test-asset preparation
 config/
   pharus.coral-usb.example.toml
   pharus.coral-rtsp-demo.example.toml
@@ -182,8 +185,9 @@ Package names and versions are in the [setup guide](docs/setup.md).
   `xvimagesink` fails Xv initialisation, and `autovideosink` may pick
   `glimagesink` with awkward window handling. In `windows` mode the per-camera
   windows can still overlap.
-- Disk limits are optional. Without `max_files_per_camera` or `retention_days`,
-  every detection frame is kept. There is still no cooldown between saves.
+- Disk limits and the save cooldown are optional. Without
+  `max_files_per_camera`, `retention_days`, or `cooldown_seconds`, every
+  detection frame is kept.
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -197,15 +201,16 @@ The optional safeguards are off by default. While an object stays in view,
 every detect frame is saved. At 5 frames per second and roughly 100 KB per
 JPEG, that is about 40 GB per day per camera in the worst case.
 
-Set `output.max_files_per_camera` and `output.retention_days` to bound this, and
-keep `detect_fps` low (1 or 2 is plenty for snapshots). Without limits, watch
-the disk and delete old folders by hand.
+Set `output.max_files_per_camera`, `output.retention_days`, and
+`output.cooldown_seconds` to bound this, and keep `detect_fps` low (1 or 2 is
+plenty for snapshots). Without limits, watch the disk and delete old folders by
+hand.
 
 ## Immediate next steps
 
 1. Submit the EdgeTPU shared-model patch upstream, then re-run the setup guide
    against the packaged NNStreamer.
-2. Record the demo GIF or short clip and cache the demo assets for CI
-   (roadmap G1, G2).
+2. Decide whether to pursue timestamped names and structured metadata
+   (roadmap A5, B1).
 3. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
    upgrades, and retest the tiled display on WSLg.

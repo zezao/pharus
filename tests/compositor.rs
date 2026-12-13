@@ -105,6 +105,7 @@ fn real_video_does_not_explode_the_saved_frame_count() {
         start_index: 1,
         display: None,
         max_files: None,
+        cooldown_seconds: None,
     };
     let detector = Arc::new(cpu_detector(model, labels));
     let description =

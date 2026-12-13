@@ -27,6 +27,7 @@ display_mode = "tiled"         # one tiled window; "windows" uses display_sink p
 # Optional disk safeguards. The defaults keep every frame.
 # max_files_per_camera = 5000  # per-camera cap; oldest frames are deleted first
 # retention_days = 7           # delete frames older than this at startup and periodically
+# cooldown_seconds = 2         # keep at least this many seconds between saved frames
 
 [supervision]
 stall_timeout_seconds = 15

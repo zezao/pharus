@@ -111,6 +111,7 @@ fn run_two_pipelines(
         start_index: 1,
         display: None,
         max_files: None,
+        cooldown_seconds: None,
     };
     fs::create_dir_all(&first_directory).unwrap();
     fs::create_dir_all(&second_directory).unwrap();
@@ -245,6 +246,7 @@ fn changing_the_model_changes_the_rendered_pipeline() {
         start_index: 1,
         display: None,
         max_files: None,
+        cooldown_seconds: None,
     };
     let camera = camera("model", &directory.path().join("clip.webm"), 320, 240);
     let yolo_pipeline =
@@ -315,6 +317,7 @@ fn gated_cpu_pipeline_reaches_eos() {
             "fakesink".to_string(),
         )),
         max_files: None,
+        cooldown_seconds: None,
     };
     fs::create_dir_all(output.root.join("gated")).unwrap();
     let description = render_pipeline(
@@ -330,6 +333,59 @@ fn gated_cpu_pipeline_reaches_eos() {
     let result = runner.wait_for_eos(Duration::from_secs(120));
     runner.stop();
     result.unwrap();
+}
+
+#[test]
+fn cooldown_limits_saved_frames() {
+    gst::init().unwrap();
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("cooldown.webm");
+    make_video(&video, "ball");
+
+    let detector = Arc::new(cpu_detector(model, labels, false, "pharus-cpu-cooldown"));
+    let output = OutputSpec {
+        root: directory.path().join("detections"),
+        jpeg_quality: 85,
+        start_index: 1,
+        display: None,
+        max_files: None,
+        cooldown_seconds: Some(2),
+    };
+    let camera_directory = output.root.join("cooldown");
+    fs::create_dir_all(&camera_directory).unwrap();
+    let description = render_pipeline(
+        &detector,
+        &camera("cooldown", &video, 320, 240),
+        &output,
+        &PipelineConfig::default(),
+    )
+    .unwrap();
+    let runner = PipelineRunner::build(&description)
+        .unwrap_or_else(|error| panic!("{error:#}\n{description}"));
+    runner.play().unwrap();
+    let result = runner.wait_for_eos(Duration::from_secs(120));
+    runner.stop();
+    result.unwrap();
+
+    let frames = fs::read_dir(&camera_directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("frame") && name.ends_with(".jpg"))
+        })
+        .count();
+    assert!(frames > 0, "the cooldown pipeline wrote no frames");
+    assert!(frames <= 2, "the cooldown pipeline saved {frames} frames");
 }
 
 #[test]
