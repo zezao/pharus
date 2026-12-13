@@ -100,6 +100,7 @@ fn main() -> Result<()> {
         let output = OutputSpec {
             root: config.output.root.clone(),
             jpeg_quality: config.output.jpeg_quality,
+            naming: config.output.naming,
             start_index: next_free_index(&camera_dir)?,
             display: None,
             max_files: config.output.max_files_per_camera,

@@ -17,8 +17,8 @@ descriptive English names.
 Phase 1 is implemented and hardware-validated on the USB Coral. The Rust daemon
 builds one NNStreamer pipeline per camera in one process, shares one EdgeTPU
 model through the patched `shared-tensor-filter-key` subplugin, and saves
-annotated detection frames. The CPU backend and the single-pipeline fallback
-remain available.
+annotated detection frames with counter or UTC timestamp names. The CPU backend
+and the single-pipeline fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -68,6 +68,7 @@ RTSP camera or video file
    ─► decode ─► rate limit ─► detect (shared Coral, or CPU)
    ─► frame has a detection above the threshold?
           yes ─► draw boxes ─► JPEG ─► detections/<camera-id>/frame00000001.jpg
+                                      or frame_20261213T161845.123456789Z.jpg
 ```
 
 - Primary topology: one pipeline per camera, so a failing camera reconnects
@@ -81,9 +82,13 @@ RTSP camera or video file
   stay at `detect_fps` through separate `videorate` elements.
 - Display defaults to one tiled window for all cameras. Set
   `output.display_mode = "windows"` to keep one sink window per camera.
+- Saved names default to counters (`frame%08d.jpg`). Set
+  `output.naming = "timestamp"` for UTC names such as
+  `frame_20261213T161845.123456789Z.jpg`; the supervisor renames completed
+  `multifilesink` files and adds a suffix instead of overwriting.
 - Optional `output.max_files_per_camera` and `output.retention_days` limit disk
-  use across restarts. `output.cooldown_seconds` keeps a minimum gap between
-  saved frames. All three default to unlimited or zero.
+  use across restarts and both naming styles. `output.cooldown_seconds` keeps a
+  minimum gap between saved frames. All three default to unlimited or zero.
 
 ## Layout
 
@@ -188,6 +193,10 @@ Package names and versions are in the [setup guide](docs/setup.md).
 - Disk limits and the save cooldown are optional. Without
   `max_files_per_camera`, `retention_days`, or `cooldown_seconds`, every
   detection frame is kept.
+- Timestamp names record when the finished JPEG was written, not the camera
+  exposure time. They lag capture by the pipeline latency and can lag more if
+  the supervisor has a bus backlog. Counter names use the file modification
+  time.
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -210,7 +219,6 @@ hand.
 
 1. Submit the EdgeTPU shared-model patch upstream, then re-run the setup guide
    against the packaged NNStreamer.
-2. Decide whether to pursue timestamped names and structured metadata
-   (roadmap A5, B1).
+2. Decide whether to pursue structured metadata (roadmap B1).
 3. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
    upgrades, and retest the tiled display on WSLg.

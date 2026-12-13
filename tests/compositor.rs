@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gstreamer as gst;
 use pharus::{
-    render_pipeline, resolve_detector, Backend, CameraConfig, DetectorConfig, OutputSpec,
-    PipelineConfig, PipelineRunner, ResolvedDetector,
+    render_pipeline, resolve_detector, Backend, CameraConfig, DetectorConfig, NamingMode,
+    OutputSpec, PipelineConfig, PipelineRunner, ResolvedDetector,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -102,6 +102,7 @@ fn real_video_does_not_explode_the_saved_frame_count() {
     let output = OutputSpec {
         root: output_root.clone(),
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: 1,
         display: None,
         max_files: None,

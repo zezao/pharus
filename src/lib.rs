@@ -6,12 +6,14 @@ pub mod pipeline;
 
 pub use camera::{spawn_camera, CameraTask};
 pub use config::{
-    Backend, CameraConfig, Config, DetectorConfig, Device, DisplayMode, OutputConfig,
+    Backend, CameraConfig, Config, DetectorConfig, Device, DisplayMode, NamingMode, OutputConfig,
     PipelineConfig, SupervisionConfig,
 };
 pub use display::{render_display_pipeline, DisplayPipeline, TileLayout};
 pub use model::{resolve_detector, Dequantization, ResolvedDetector, TensorType, TfLiteModelInfo};
 pub use pipeline::{
-    next_free_index, prune_camera_dir, quote_gst, render_pipeline, DisplayTarget, OutputSpec,
-    PipelineEvent, PipelineRunner,
+    next_free_index, parse_frame_name, parse_timestamped_frame_name, prune_camera_dir, quote_gst,
+    remove_pending_frames, rename_saved_frame, rename_to_timestamped, render_pipeline, saved_frame,
+    timestamped_frame_name, timestamped_frame_path, unique_timestamped_frame_path, DisplayTarget,
+    FrameName, OutputSpec, PipelineEvent, PipelineRunner, SavedFrame,
 };

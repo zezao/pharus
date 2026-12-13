@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 6)
+- Status: Accepted (revision 7)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-13
 - Scope: Phase 1
 - Related ADRs:
@@ -44,7 +44,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 - Share one Coral device/context across all cameras; share one model
   interpreter too if the backend supports it.
 - Save each frame that has a detection above the threshold as a JPEG with boxes
-  drawn, in a per-camera directory.
+  drawn, in a per-camera directory. Names default to counters; UTC timestamp
+  names are an optional mode.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -55,9 +56,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 
 Everything below is deferred to the [roadmap](../roadmap.md):
 
-- JSON metadata, timestamped file names, structured events, metrics.
-- Label filters. Save cooldowns, disk caps, and age retention are now available
-  as optional settings, but remain off by default.
+- JSON metadata and structured events, metrics.
+- Label filters.
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
 - MQTT, HTTP API, web UI, Home Assistant.
@@ -65,11 +65,15 @@ Everything below is deferred to the [roadmap](../roadmap.md):
 - Custom GStreamer plugins and Rust-side tensor decoding.
 - Runtime add/remove of cameras and config reload.
 
+Save cooldowns, disk caps, age retention, and optional timestamped names are
+available as settings. Counter names remain the default, and the cooldown and
+disk safeguards stay off until configured.
+
 ## 3. Decisions at a Glance
 
 | # | Decision | Record | Status |
 |---|---|---|---|
-| D1 | Output is an annotated JPEG per detection frame, counter-named, one directory per camera | [ADR 0005](../adr/0005-saved-frame-output.md) | Accepted |
+| D1 | Output is an annotated JPEG per detection frame, counter- or timestamp-named, one directory per camera | [ADR 0005](../adr/0005-saved-frame-output.md) | Accepted |
 | D2 | Native NNStreamer components for detection, decoding, gating, and saving | [ADR 0002](../adr/0002-native-nnstreamer-components.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
@@ -86,7 +90,7 @@ Everything below is deferred to the [roadmap](../roadmap.md):
 | Config parsing and validation | Rust |
 | Building each camera's pipeline from a template | Rust |
 | Linking the decoder's video pad | Rust (one `pad-added` closure per camera) |
-| Creating the output directory, choosing the first file number | Rust |
+| Creating the output directory, choosing the counter start index, renaming completed timestamp frames | Rust |
 | Reconnect, backoff, stall detection, shutdown | Rust |
 | Decode, rate limit, scale, convert | GStreamer |
 | Inference | NNStreamer `tensor_filter` |
@@ -229,6 +233,11 @@ gate.src_0
     ! tensor_decoder mode=direct_video ! videoconvert
     ! jpegenc quality={jpeg_quality}
     ! multifilesink location={output_root}/{camera_id}/frame%08d.jpg index={start_index}
+
+# naming = "timestamp" replaces the last line with a staging sink:
+#     ! multifilesink location={output_root}/{camera_id}/frame_pending%08d.jpg
+#                     index=1 post-messages=true
+# The supervisor renames each completed file to the UTC timestamp name.
 ```
 
 The template follows the Python POC's native chain, which already ran on the
@@ -272,8 +281,11 @@ in a path or URI.
   the first value of the scores tensor and passes tensor 4 only when it is at
   or above the threshold. Otherwise the frame is skipped.
 - **Save.** `tensor_decoder mode=direct_video` turns the tensor back into video.
-  `jpegenc` and `multifilesink` write `frame00000001.jpg`, `frame00000002.jpg`,
-  and so on.
+  `jpegenc` and `multifilesink` write counter or staging names. In counter mode
+  the files are `frame00000001.jpg`, `frame00000002.jpg`, and so on. In
+  timestamp mode the supervisor handles the `GstMultiFileSink` completion
+  messages and renames each `frame_pendingNNNNNNNN.jpg` to a UTC timestamp
+  name. See section 7.
 - **Leaky queues** between stages drop the oldest frames when something is
   slow, so a slow detector never stalls decoding. Queue sizes are the POC's
   values scaled down. Memory is bounded: 30 frames of 1280x720 video is about
@@ -290,8 +302,8 @@ in a path or URI.
 | `threshold` | detector `score_threshold` (for example `0.6`) |
 | `threshold_percent` | `round(score_threshold * 100)` (for example `60`) |
 | `scores_index` | third number of `output_order` (`0:1:2:3` gives `2`; `3:2:1:0` gives `1`) |
-| `jpeg_quality`, `output_root` | output config |
-| `start_index` | one more than the highest existing file number in the camera's directory, or `1` if the directory is empty |
+| `jpeg_quality`, `output_root`, `naming` | output config |
+| `start_index` | counter mode: one more than the highest existing counter file number in the camera's directory, or `1` if there is none |
 | `file_pacing` | `identity sync=true ! ` when `uri` starts with `file://`, else empty |
 
 The threshold is set once in the config. It appears twice in the pipeline, in
@@ -330,22 +342,51 @@ key is ignored, each pipeline may load its own model.
 
 ## 7. Output
 
+Counter names (default, `output.naming = "counter"`):
+
 ```
 <root>/<camera-id>/frame00000001.jpg
 <root>/<camera-id>/frame00000002.jpg
 ...
 ```
 
-- JPEGs have the boxes drawn on them, at `width` x `height`.
-- File names are counters. The capture time is the file's modification time,
-  accurate to the pipeline latency.
-- Rust creates `<root>/<camera-id>/` before starting a pipeline, and sets
-  `start_index` so that a restart never overwrites existing files.
+Timestamp names (`output.naming = "timestamp"`):
+
+```
+<root>/<camera-id>/frame_20261213T161845.123456789Z.jpg
+<root>/<camera-id>/frame_20261213T161845.123456789Z_1.jpg
+...
+```
+
+- JPEGs have the boxes drawn on them, at `width` x `height`. Both naming modes
+  use the same per-camera directory.
+- Counter names keep the existing behavior. The capture time is the file's
+  modification time, accurate to the pipeline latency. Rust creates
+  `<root>/<camera-id>/` before starting a pipeline, and sets `start_index` so
+  that a restart never overwrites existing counter files.
+- Timestamp names are `frame_YYYYMMDDTHHMMSS.NNNNNNNNNZ.jpg` in UTC. Nine
+  fractional digits give nanosecond precision, more than enough for any
+  configured `detect_fps`, and the names sort in time order.
+- The timestamp is the UTC wall-clock time when the supervisor handles the
+  `multifilesink` completion message for the finished JPEG. It is not the
+  camera exposure time: it lags capture by the decode, detect, overlay, JPEG,
+  and write pipeline latency, and can be later if the supervisor has a bus
+  backlog. It is intended for human browsing and one-camera ordering, not for
+  millisecond cross-camera comparisons.
+- Timestamp mode writes `frame_pendingNNNNNNNN.jpg` through `multifilesink
+  post-messages=true`, then renames the completed file. The rename never
+  overwrites an existing name; an optional `_1`, `_2`, ... suffix resolves a
+  collision. Stale pending files are removed at startup, and the bus is drained
+  on stop so the last frame is flushed.
+- Counter and timestamp files do not overwrite each other when the mode
+  changes. The counter start-index scan ignores timestamp names, and timestamp
+  names have a different layout.
 - There is no metadata file. Optional `max_files_per_camera` and
-  `retention_days` settings bound disk use across restarts, and
-  `cooldown_seconds` keeps a minimum gap between saved frames. All default to
-  unlimited or zero. See the disk warning in the
-  [README](../../README.md#warning-disk-use) and the [roadmap](../roadmap.md).
+  `retention_days` settings bound disk use across restarts, including both
+  naming styles and files from earlier runs, and `cooldown_seconds` keeps a
+  minimum gap between saved frames. All default to unlimited or zero. See the
+  disk warning in the [README](../../README.md#warning-disk-use) and the
+  [roadmap](../roadmap.md).
 
 Rationale and alternatives: [ADR 0005](../adr/0005-saved-frame-output.md).
 
@@ -356,7 +397,7 @@ runtime). It runs this loop:
 
 ```
 loop:
-    start_index = next free file number in <root>/<camera-id>/
+    start_index = next free counter number in <root>/<camera-id>/   (counter mode)
     render the template, build the pipeline, set it to PLAYING
     wait until one of:
         - the bus reports an ERROR                  → restart
@@ -365,7 +406,9 @@ loop:
         - videorate "in" counter unchanged for
           stall_timeout_seconds                     → restart
         - shutdown requested                        → stop
+    handle timestamp save messages while waiting
     set the pipeline to NULL
+    drain remaining save messages, prune, then stop
     wait for the backoff delay (1 s, doubling, up to 30 s;
         reset to 1 s after 60 s of continuous streaming)
 ```
@@ -373,7 +416,8 @@ loop:
 - Every state change (starting, streaming, restarting with the reason, stopped)
   is logged with the camera ID. No event system exists in Phase 1.
 - The only callback is the `pad-added` closure that links the video pad. It
-  only links pads. No callback touches the disk or blocks.
+  only links pads. No callback touches the disk or blocks. Timestamp renames
+  happen in the supervisor thread while it polls the bus.
 - If the detector cannot be opened at startup (for example the Coral is not
   found), Pharus exits with a non-zero status and a clear message instead of
   retrying forever.
@@ -399,6 +443,7 @@ score_threshold = 0.6          # rendered as a whole percentage for box filterin
 [output]
 root = "detections"
 jpeg_quality = 85
+naming = "counter"             # "counter" (default) or "timestamp"
 display = false
 display_mode = "tiled"         # "tiled" (one window) or "windows"
 display_sink = "ximagesink"
@@ -437,6 +482,7 @@ Validation:
   rounding; do not rely on exact floating-point multiples of `0.01`;
 - `detect_fps`, `width`, `height`, `input_width`, `input_height` are positive,
   and `jpeg_quality` is 1 to 100;
+- `naming` is `counter` or `timestamp` and defaults to `counter`;
 - `display_mode` is `tiled` or `windows`, and `display_columns`,
   `max_files_per_camera`, `retention_days`, and `cooldown_seconds` are positive
   when set;
@@ -479,9 +525,17 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   an expected string (checks `threshold_percent`, `scores_index`,
   `file_pacing`, and paths), including a case with a space in a URI or path.
 - Start index: empty directory gives `1`; directory with `frame00000041.jpg`
-  gives `42`; unrelated files are ignored.
-- Pruning: the file cap keeps the newest frames, retention removes only old
-  `frame*.jpg` files, and unrelated files are never touched.
+  gives `42`; timestamp and unrelated files are ignored.
+- Naming: `naming` defaults to `counter`; `timestamp` renders the staging sink
+  with `post-messages=true`; counter rendering is unchanged; unknown values are
+  rejected.
+- Timestamp names: UTC formatting and parsing round-trip, nanosecond precision,
+  collision suffixes, uniqueness when a name already exists, and restart-safe
+  renames that never overwrite.
+- Pruning: the file cap keeps the newest counter or timestamp frames, retention
+  removes only old managed frames (using the name time for timestamp files),
+  unrelated and pending files are never touched, and caps span both naming
+  styles.
 - Cooldown: the save branch renders the configured `1/N` framerate while the
   detection branch keeps `detect_fps`.
 - Tile layout: two cameras are side by side, larger counts use a near-square
@@ -496,7 +550,10 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   one and cars in the other) write only to their own directories, and each
   directory's frames show the right clip's content.
 - One camera whose source disappears reconnects, and the other keeps writing.
-- A restart continues the file numbering without overwriting.
+- A restart continues the counter numbering without overwriting.
+- A timestamp-mode pipeline writes UTC names through the real
+  `GstMultiFileSink` message and a second run adds new unique names without
+  changing the first run's files.
 - A `loop = true` file source keeps producing frames after EOS.
 - The tiled display stays alive before cameras start and with two inter-video
   channels; it skips when the `inter` plugin is unavailable.
@@ -563,8 +620,11 @@ stays local because large assets are not committed.
    camera's sub-stream. Hardware decoding is on the roadmap.
 7. **Stretched frames.** The saved frame is scaled to the configured `width` and
    `height`. A wrong aspect ratio stretches the picture.
-8. **No timestamps in file names.** The file modification time is the only time
-   information. Fine for Phase 1.
+8. **Timestamp accuracy.** Timestamp names record the UTC time the finished
+   JPEG was reported by `multifilesink`, not the camera exposure time. They lag
+   capture by the pipeline latency and can lag more under a bus backlog.
+   Counter names still use the file modification time. Neither is a substitute
+   for structured capture metadata (roadmap B1).
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.
@@ -582,9 +642,11 @@ stays local because large assets are not committed.
 ## 15. Alternatives Considered
 
 - **A Rust-side decoder and metadata files.** Parse the detector's tensors in
-  Rust through appsinks and write JPEG plus JSON. It gives structured data,
-  timestamped names, and unit-testable decoding. Deferred to the roadmap
-  because Phase 1 only needs the frames, and the native chain already does it.
+  Rust through appsinks and write JPEG plus JSON. It gives structured data and
+  unit-testable decoding. Deferred to the roadmap because Phase 1 only needs the
+  frames, and the native chain already does it. Timestamped names are now
+  available natively through `multifilesink` messages and a small rename
+  handler, so they do not need the Rust decoder.
 - **Custom Rust GStreamer plugins (`roundrobin`, `streamrouter`).** An earlier
   draft shared one pipeline through custom mux and demux elements. Rejected for
   Phase 1: they add the riskiest code in the project to solve a fairness

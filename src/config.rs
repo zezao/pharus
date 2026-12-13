@@ -71,10 +71,20 @@ pub enum DisplayMode {
     Windows,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NamingMode {
+    #[default]
+    Counter,
+    Timestamp,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OutputConfig {
     pub root: PathBuf,
     pub jpeg_quality: u32,
+    #[serde(default)]
+    pub naming: NamingMode,
     #[serde(default)]
     pub display: bool,
     #[serde(default)]
@@ -313,14 +323,29 @@ mod tests {
     }
 
     #[test]
-    fn output_defaults_keep_tiled_display_and_no_disk_limits() {
+    fn output_defaults_keep_counter_names_tiled_display_and_no_disk_limits() {
         let output = output("root = \"/tmp/out\"\njpeg_quality = 85\n");
+        assert_eq!(output.naming, NamingMode::Counter);
         assert_eq!(output.display_mode, DisplayMode::Tiled);
         assert_eq!(output.display_columns, None);
         assert_eq!(output.max_files_per_camera, None);
         assert_eq!(output.retention_days, None);
         assert_eq!(output.cooldown_seconds, None);
         output.validate().unwrap();
+    }
+
+    #[test]
+    fn timestamp_naming_parses() {
+        let output = output("root = \"/tmp/out\"\njpeg_quality = 85\nnaming = \"timestamp\"\n");
+        assert_eq!(output.naming, NamingMode::Timestamp);
+        output.validate().unwrap();
+    }
+
+    #[test]
+    fn unknown_naming_is_rejected() {
+        let result: Result<OutputConfig, _> =
+            toml::from_str("root = \"/tmp/out\"\njpeg_quality = 85\nnaming = \"clock\"\n");
+        assert!(result.is_err());
     }
 
     #[test]

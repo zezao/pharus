@@ -13,8 +13,9 @@ snapshots on the score.
 
 An earlier draft of this project moved the detection decoding into Rust, with an
 `appsink` per branch, a frame-matching task, and JSON metadata files. That adds
-real code, and its main benefits (structured data, timestamped names) are not
-part of the Phase 1 goal.
+real code, and its main benefit (structured data) is not part of the Phase 1
+goal. Optional UTC timestamp names use the native sink's completion message and
+a small Rust rename handler instead ([ADR 0005](0005-saved-frame-output.md)).
 
 ## Decision
 
@@ -78,7 +79,8 @@ Negative:
 
 - No structured data. There is no list of labels or boxes, only the annotated
   JPEG.
-- File names are counters, not timestamps.
+- File names are counters by default. UTC timestamp names are optional and use
+  a small rename handler on the sink's native completion messages.
 - The chain has several moving parts (`compositor`, `tensor_mux`, `tensor_if`)
   whose timing in live pipelines needs checking (RFC risk 4).
 - The gate looks at one score only.
@@ -91,14 +93,15 @@ Negative:
 
 Read the detector's tensors from an `appsink`, match them to frames by PTS,
 decode boxes, and write JPEG plus a JSON sidecar. It gives structured events,
-filters, timestamped names, and unit-testable decoding. Deferred to the
-roadmap (C1, B1, A5), because none of it is needed to save detection frames.
+filters, and unit-testable decoding. Deferred to the roadmap (C1, B1), because
+none of it is needed to save detection frames.
 
 ### `appsink` for the final JPEG only
 
 Let the pipeline gate and encode natively, then pass the JPEG bytes to Rust to
-name and write. It would give timestamped names with little code. Deferred
-(roadmap A5), because `multifilesink` already works.
+name and write. It would give timestamped names with little code. Not chosen:
+`multifilesink post-messages=true` already reports each completed file, so
+Rust only renames it ([ADR 0005](0005-saved-frame-output.md)).
 
 ### Raw frames without overlay
 

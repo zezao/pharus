@@ -1,7 +1,7 @@
 # ADR 0005: Saved-Frame Output
 
 - Status: Accepted
-- Date: 2026-12-11
+- Date: 2026-12-11, revised 2026-12-13
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
 
 ## Context
@@ -14,11 +14,18 @@ with that:
   frames;
 - the output directory has to exist already, and `multifilesink` does not create
   it;
-- there is no limit on disk use.
+- there is no limit on disk use;
+- a counter says when a frame was saved relative to other frames, but not when
+  it was captured.
+
+The first three are fixed by the current implementation. This revision adds
+optional timestamped names while keeping the counter layout as the default.
 
 ## Decision
 
 ### Layout
+
+Counter names (default, `output.naming = "counter"`):
 
 ```
 <root>/<camera-id>/frame00000001.jpg
@@ -26,64 +33,142 @@ with that:
 ...
 ```
 
-- One directory per camera, named by the camera ID (validated in config).
-- File names are zero-padded counters (`frame%08d.jpg`).
+Timestamp names (`output.naming = "timestamp"`):
+
+```
+<root>/<camera-id>/frame_20261213T161845.123456789Z.jpg
+<root>/<camera-id>/frame_20261213T161845.123456789Z_1.jpg
+...
+```
+
+- One directory per camera, named by the camera ID (validated in config), for
+  both modes. Switching modes does not move or rename old frames.
+- Counter names are zero-padded counters (`frame%08d.jpg`). This mode keeps the
+  existing behavior: the start index, restart numbering, `multifilesink
+  max-files`, retention, and cooldown are unchanged.
+- Timestamp names use an ISO-8601-like UTC stamp,
+  `frame_YYYYMMDDTHHMMSS.NNNNNNNNNZ.jpg`. The fractional field has nine digits
+  (nanoseconds), far more precision than any configured `detect_fps` needs.
+  Names sort lexicographically in time order.
 - JPEGs are the annotated frames: boxes are drawn in. The size is the camera's
   configured `width` and `height`. Quality is `jpeg_quality`.
-- There is no metadata file. The capture time is the file's modification time,
-  accurate to the pipeline latency.
+- There is no metadata file. In counter mode the capture time is the file's
+  modification time, accurate to the pipeline latency.
+
+### Timestamp accuracy
+
+The timestamp is the UTC wall-clock time when the supervisor handles the
+`multifilesink` completion message for the file. That is normally immediately
+after `jpegenc` and the file write finish, so it lags the sensor capture by the
+decode, detect, overlay, JPEG, and write pipeline latency. It is the
+file-completion time, not the camera exposure time. Under a backlog it can be
+later by the time the supervisor needs to drain its bus. Millisecond-level
+comparisons across cameras are therefore not meaningful; the stamp is for
+human browsing and for ordering one camera's frames.
+
+### Timestamp writing and collisions
+
+`multifilesink` can only render a counter in its location template, so the
+timestamp mode uses a staging name:
+
+```
+multifilesink location=<camera>/frame_pending%08d.jpg index=1 post-messages=true
+```
+
+For every written buffer, `multifilesink` posts a `GstMultiFileSink` element
+message whose structure contains `filename`, `index`, and `timestamp` (the
+buffer PTS). The supervisor handles that message on the pipeline's bus and
+renames the file to the UTC name. The message is posted after the file is
+closed, and the structure was verified against GStreamer 1.28.2 before this
+design was accepted.
+
+- The rename uses a hard link with exclusive creation and falls back to a
+  create-new copy, so an existing name is never overwritten even if another
+  process left a file with the same timestamp.
+- If the base timestamp already exists, the supervisor appends `_1`, `_2`, and
+  so on before `.jpg`. The parser accepts that suffix, so these frames still
+  count for caps and retention.
+- On startup, stale `frame_pendingNNNNNNNN.jpg` files from an interrupted run
+  are removed. Pending files are never treated as saved frames.
+- On stop, the supervisor drains the remaining bus messages before pruning, so
+  the last frame is renamed and flushed.
+- Bus messages are handled only by the camera's own supervisor thread. The
+  one-pipeline-per-camera topology and the shared detector are unchanged.
 
 ### Starting index
 
-Before each pipeline start, Rust creates `<root>/<camera-id>/` if needed, finds
-the highest existing `frameNNNNNNNN.jpg`, and passes `index = highest + 1` (or
-`1` when the directory is empty) to `multifilesink`. `multifilesink` uses the
-index as-is for the first file, so starting at `1` produces
-`frame00000001.jpg`, not `frame00000000.jpg`. This also applies after a
-reconnect, so numbering continues across restarts. Rust also prunes old frames
-before the index is chosen and while the pipeline runs.
+Counter mode creates `<root>/<camera-id>/` if needed, finds the highest
+existing `frameNNNNNNNN.jpg`, and passes `index = highest + 1` (or `1` when the
+directory is empty) to `multifilesink`. `multifilesink` uses the index as-is for
+the first file, so starting at `1` produces `frame00000001.jpg`, not
+`frame00000000.jpg`. This also applies after a reconnect, so numbering
+continues across restarts. Timestamp names do not participate in the counter
+scan, so switching to timestamp mode and back never overwrites either kind.
 
 ### Optional disk and rate limits
 
 The defaults still keep every frame and apply no cooldown. Three optional
-output settings bound disk use:
+output settings bound disk use in both naming modes:
 
-- `max_files_per_camera` keeps the newest N `frame*.jpg` files per camera.
-  `multifilesink max-files=N` enforces it within a run; the supervisor also
-  prunes at startup, about once a second while capped, and on stop so files
-  from earlier runs count too.
+- `max_files_per_camera` keeps the newest N managed frames per camera. A
+  managed frame is either an existing `frameNNNNNNNN.jpg` or a timestamp name
+  matching the layout above, including files from earlier runs and from the
+  other naming mode. Counter mode uses `multifilesink max-files=N` within a
+  run; the supervisor also prunes at startup, about once a second while
+  capped, and on stop. Timestamp mode does not use `max-files` because the
+  files are renamed after writing; the supervisor prunes at the same points.
 - `retention_days` deletes frames older than the given age at startup, every
-  60 seconds while running, and on stop.
+  60 seconds while running, and on stop. Counter files use their modification
+  time; timestamp files use the UTC time encoded in the name.
 - `cooldown_seconds` lowers the save branch's `videorate` target to one frame
   every N seconds, so saved frames keep that minimum gap while detection and
   display stay at `detect_fps` and the source rate.
 
-Only `frameNNNNNNNN.jpg` files are touched. The README warns about unlimited
-operation and recommends a low `detect_fps`.
+Only managed frame names are touched. Pending files are removed only when they
+match `frame_pendingNNNNNNNN.jpg`, and unrelated files are never deleted. The
+README warns about unlimited operation and recommends a low `detect_fps`.
 
 ## Consequences
 
 Positive:
 
-- Native, with no custom writer.
-- Restarts never overwrite earlier frames.
-- Simple to browse and to delete by hand.
+- Native, with no custom GStreamer writer. Rust only renames completed files.
+- Counter mode is unchanged and remains the default.
+- Restarts never overwrite earlier frames in either mode, including collisions
+  with files left by an earlier run.
+- Timestamp names are human-readable, UTC, sortable, and precise enough for the
+  configured frame rate.
+- Caps and retention cover both naming schemes, so a mode change cannot cause
+  unbounded growth in one directory.
 
 Negative:
 
-- Counters do not say when a frame was taken, only the order.
+- Timestamps are file-completion time, not exposure time, and can lag under a
+  backlog.
+- A collision suffix keeps the same timestamp but changes the lexical order
+  among frames written at the same instant; the suffix is the tie-breaker.
+- Timestamp mode relies on the documented `multifilesink` message structure. A
+  future GStreamer change would need the message parser updated or the appsink
+  fallback below.
 - No labels or scores outside the picture.
 - The daemon is only safe to leave running unattended when at least one disk
   limit is configured.
-- A busy camera can write many files into one directory. Date-based folders are
-  on the roadmap (A5).
 
 ## Alternatives Considered
 
-### Timestamped names
+### An appsink JPEG writer in Rust
 
-Needs either a Rust writer behind an `appsink` or renaming from
-`multifilesink`'s messages. Deferred (roadmap A5).
+This would let Rust choose the final name and write with `create_new` directly.
+It was not chosen because the native `jpegenc` and `multifilesink` path is
+already proven, the `GstMultiFileSink` message is stable and documented, and
+moving JPEG buffers through Rust would violate the native-first rule for no
+functional gain. It remains the fallback if the message contract changes.
+
+### A direct time-based `multifilesink` location
+
+`multifilesink` renders a counter, not `strftime`-style time fields. Writing a
+small custom element or patching GStreamer for this is more maintenance than
+the message-and-rename handler.
 
 ### A JSON sidecar next to each JPEG
 
@@ -95,17 +180,21 @@ and C1).
 Avoids the index scan, but spreads one camera's frames over many directories
 and makes later retention harder.
 
-### A cap with `multifilesink max-files`
+### A cap with `multifilesink max-files` in timestamp mode
 
-Native and cheap, but it only knows the files written by the current run.
-Implementation combines it with a Rust scan on startup, periodically, and on
-stop, so older files are covered without a custom writer (roadmap A1 and A2).
+The sink tracks the staging names it wrote, not the final timestamp names, so
+its deletion would miss renamed files. The supervisor scan covers earlier runs
+and both naming modes instead.
 
 ## Follow-up
 
-- Done: `multifilesink index=` continues the numbering after a restart, and the
-  start-index tests cover empty, missing, and populated directories.
+- Done: `multifilesink index=` continues the counter numbering after a restart,
+  and the start-index tests cover empty, missing, and populated directories.
 - Done: optional per-camera caps and age retention scan the output tree and
   are covered by unit tests and a daemon lifecycle test.
 - Done: optional `cooldown_seconds` lowers only the save branch's `videorate`
   target, with a rendering unit test and a CPU pipeline test.
+- Done: optional `output.naming = "timestamp"` writes UTC names through the
+  `GstMultiFileSink` message and a collision-safe Rust rename; caps and
+  retention recognize both naming styles, and tests cover rendering, parsing,
+  uniqueness, restarts, and pruning across a mode change.

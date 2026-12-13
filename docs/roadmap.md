@@ -25,7 +25,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | A2 | Retention (age or total size, across restarts) | **Done for age, optional:** `output.retention_days` | The supervisor scans the camera directory at startup, every 60 s while retention is the only limit, and on stop; only `frame*.jpg` files are touched |
 | A3 | Cooldown between saved frames | **Done, optional:** `output.cooldown_seconds` | The save branch's `videorate` target becomes `1/N`; detection and display rates are unchanged |
 | A4 | Label filters (for example `person`, `car` only) | Needs a way to look at class IDs | `tensor_if` can compare class values, but only for a fixed position; general filters probably need Rust (B3 or C1) |
-| A5 | Timestamped file names | `multifilesink` only counts | Options: a Rust writer fed by an `appsink`, or `multifilesink post-messages=true` and renaming, or date-partitioned directories created by Rust |
+| A5 | Timestamped file names | **Done, optional:** `output.naming = "timestamp"`; counter names remain the default | `multifilesink post-messages=true` writes a staging counter, and the supervisor renames each completed file to a UTC `frame_YYYYMMDDTHHMMSS.NNNNNNNNNZ.jpg` with a collision suffix. Caps and retention recognize both naming styles. See [ADR 0005](adr/0005-saved-frame-output.md) |
 | A6 | Raw frames in addition to annotated ones | Phase 1 draws boxes into the JPEG | Another `tee` branch to a second `multifilesink`, without the overlay |
 
 ## B. Observability

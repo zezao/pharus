@@ -2,12 +2,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use gstreamer as gst;
 use pharus::{
-    quote_gst, render_pipeline, resolve_detector, Backend, CameraConfig, DetectorConfig, Device,
-    OutputSpec, PipelineConfig, PipelineRunner, ResolvedDetector,
+    parse_timestamped_frame_name, quote_gst, rename_saved_frame, render_pipeline, resolve_detector,
+    saved_frame, Backend, CameraConfig, DetectorConfig, Device, NamingMode, OutputSpec,
+    PipelineConfig, PipelineRunner, ResolvedDetector,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -108,6 +109,7 @@ fn run_two_pipelines(
     let output = OutputSpec {
         root: output_root.to_path_buf(),
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: 1,
         display: None,
         max_files: None,
@@ -243,6 +245,7 @@ fn changing_the_model_changes_the_rendered_pipeline() {
     let output = OutputSpec {
         root: directory.path().join("detections"),
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: 1,
         display: None,
         max_files: None,
@@ -312,6 +315,7 @@ fn gated_cpu_pipeline_reaches_eos() {
     let output = OutputSpec {
         root: directory.path().join("detections"),
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: 1,
         display: Some(pharus::pipeline::DisplayTarget::Sink(
             "fakesink".to_string(),
@@ -353,6 +357,7 @@ fn cooldown_limits_saved_frames() {
     let output = OutputSpec {
         root: directory.path().join("detections"),
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: 1,
         display: None,
         max_files: None,
@@ -386,6 +391,185 @@ fn cooldown_limits_saved_frames() {
         .count();
     assert!(frames > 0, "the cooldown pipeline wrote no frames");
     assert!(frames <= 2, "the cooldown pipeline saved {frames} frames");
+}
+
+fn drain_timestamped_messages(
+    runner: &PipelineRunner,
+    camera_directory: &Path,
+    renamed: &mut Vec<PathBuf>,
+) {
+    while let Some(message) = runner.poll_message(Duration::ZERO) {
+        match rename_saved_frame(&message, camera_directory, SystemTime::now()) {
+            Ok(Some(target)) => renamed.push(target),
+            Ok(None) => {}
+            Err(error) => panic!("cannot rename a saved frame: {error:#}"),
+        }
+    }
+}
+
+fn run_timestamped_pipeline(
+    detector: &ResolvedDetector,
+    camera: &CameraConfig,
+    output: &OutputSpec,
+) -> Vec<PathBuf> {
+    let description =
+        render_pipeline(detector, camera, output, &PipelineConfig::default()).unwrap();
+    let camera_directory = output.root.join(&camera.id);
+    let runner = PipelineRunner::build(&description)
+        .unwrap_or_else(|error| panic!("{error:#}\n{description}"));
+    runner.play().unwrap();
+    let mut renamed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if Instant::now() >= deadline {
+            runner.stop();
+            panic!("timed out waiting for the timestamped pipeline");
+        }
+        let Some(message) = runner.poll_message(Duration::from_millis(100)) else {
+            continue;
+        };
+        match message.view() {
+            gst::MessageView::Eos(_) => break,
+            gst::MessageView::Error(error) => {
+                runner.stop();
+                panic!("pipeline error: {}", error.error());
+            }
+            gst::MessageView::Element(_) => {
+                if let Some(target) =
+                    rename_saved_frame(&message, &camera_directory, SystemTime::now()).unwrap()
+                {
+                    renamed.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+    runner.stop();
+    drain_timestamped_messages(&runner, &camera_directory, &mut renamed);
+    renamed
+}
+
+#[test]
+fn timestamped_multifilesink_messages_rename_frames() {
+    gst::init().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let camera_directory = directory.path().join("cam0");
+    fs::create_dir_all(&camera_directory).unwrap();
+    let location = camera_directory.join("frame_pending%08d.jpg");
+    let description = format!(
+        "videotestsrc num-buffers=3 pattern=black \
+         ! video/x-raw,width=32,height=32,framerate=10/1 \
+         ! jpegenc quality=85 ! multifilesink location={} index=1 post-messages=true",
+        quote_gst(&location.to_string_lossy())
+    );
+    let runner = PipelineRunner::build(&description).unwrap();
+    runner.play().unwrap();
+    let mut renamed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if Instant::now() >= deadline {
+            runner.stop();
+            panic!("timed out waiting for multifilesink messages");
+        }
+        let Some(message) = runner.poll_message(Duration::from_millis(100)) else {
+            continue;
+        };
+        match message.view() {
+            gst::MessageView::Eos(_) => break,
+            gst::MessageView::Error(error) => {
+                runner.stop();
+                panic!("pipeline error: {}", error.error());
+            }
+            gst::MessageView::Element(_) => {
+                if let Some(saved) = saved_frame(&message) {
+                    assert!(saved.filename.starts_with(&camera_directory));
+                    assert!(saved.index >= 1);
+                    let target = rename_saved_frame(&message, &camera_directory, SystemTime::now())
+                        .unwrap()
+                        .expect("the multifilesink message was not recognized");
+                    renamed.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+    runner.stop();
+    drain_timestamped_messages(&runner, &camera_directory, &mut renamed);
+
+    assert_eq!(renamed.len(), 3);
+    let mut names: Vec<String> = renamed
+        .iter()
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 3, "timestamp names repeated");
+    for name in &names {
+        assert!(parse_timestamped_frame_name(name).is_some(), "{name}");
+    }
+    let pending = fs::read_dir(&camera_directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("frame_pending"))
+        });
+    assert!(!pending, "a pending frame was not renamed");
+}
+
+#[test]
+fn timestamp_pipeline_writes_unique_frames_across_restarts() {
+    gst::init().unwrap();
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("timestamp.webm");
+    make_video(&video, "ball");
+
+    let detector = Arc::new(cpu_detector(model, labels, false, "pharus-timestamp"));
+    let output = OutputSpec {
+        root: directory.path().join("detections"),
+        jpeg_quality: 85,
+        naming: NamingMode::Timestamp,
+        start_index: 1,
+        display: None,
+        max_files: None,
+        cooldown_seconds: None,
+    };
+    let camera = camera("timestamp", &video, 320, 240);
+    fs::create_dir_all(output.root.join(&camera.id)).unwrap();
+
+    let first = run_timestamped_pipeline(&detector, &camera, &output);
+    assert!(!first.is_empty(), "the first run wrote no frames");
+    let second = run_timestamped_pipeline(&detector, &camera, &output);
+    assert!(!second.is_empty(), "the second run wrote no frames");
+    for path in &first {
+        assert!(path.exists(), "a first-run frame was overwritten");
+    }
+
+    let mut names: Vec<String> = first
+        .iter()
+        .chain(second.iter())
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
+        .collect();
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        count,
+        "timestamp names repeated across restarts"
+    );
+    for name in &names {
+        assert!(parse_timestamped_frame_name(name).is_some(), "{name}");
+    }
 }
 
 #[test]

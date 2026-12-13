@@ -151,12 +151,15 @@ $EDITOR config/pharus.toml          # set the video, model, and labels paths
 cargo run --release -- config/pharus.toml
 ```
 
-The daemon prints the detector preflight, the start index of each camera, and
-the output directory. With the example config and a valid clip:
+The daemon prints the detector preflight, the output directory, and (in counter
+mode) the start index of each camera. With the example config and a valid clip:
 
 ```bash
 find detections/demo -name 'frame*.jpg' | head
 ```
+
+The same find command matches timestamp names such as
+`frame_20261213T161845.123456789Z.jpg`.
 
 The CPU backend is slower than the Coral. Start with `detect_fps = 1` or `2`.
 
@@ -195,18 +198,32 @@ For the same demo on the Coral, start from
 
 ### Disk safeguards
 
-Set these optional output keys to bound the detection frames:
+Saved-frame names default to counters (`frame%08d.jpg`). Set `naming` and the
+optional safeguards to bound the detection frames:
 
 ```toml
 [output]
+naming = "counter"           # or "timestamp"
 max_files_per_camera = 5000  # delete the oldest frame when a camera exceeds this
 retention_days = 7           # delete frames older than this
 cooldown_seconds = 2         # keep at least this many seconds between saves
 ```
 
+Counter mode keeps the existing behavior, including the start index after a
+restart. `naming = "timestamp"` writes names such as
+`frame_20261213T161845.123456789Z.jpg`: UTC, sortable, with nine fractional
+digits. The supervisor renames each completed `frame_pendingNNNNNNNN.jpg` after
+`multifilesink` reports it, so the stamp is the file-completion time, not the
+camera exposure time. It lags capture by the pipeline latency (decode, detect,
+overlay, JPEG, write) and can lag more under a backlog. If a name already
+exists, `_1`, `_2`, and so on are appended instead of overwriting it. Stale
+pending files are removed at startup.
+
 The file and age limits default to unlimited; the cooldown is off by default.
 Limits are applied at startup, while streaming, and again when a camera stops,
-so they also cover files from earlier runs.
+so they also cover files from earlier runs and both naming styles. Retention
+uses the timestamp in the name for timestamp files and the modification time
+for counter files.
 
 ## 8. Verification
 

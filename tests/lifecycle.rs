@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
-use pharus::{quote_gst, PipelineRunner};
+use pharus::{parse_timestamped_frame_name, quote_gst, PipelineRunner};
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -395,4 +395,94 @@ loop = true
         .expect("pharus did not stop after SIGINT");
     assert!(status.success(), "pharus failed on SIGINT: {status}");
     assert!(next > 10, "the looping file stopped after {next} frames");
+}
+
+fn timestamp_names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            parse_timestamped_frame_name(&name)?;
+            Some(name)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn timestamp_names_survive_a_daemon_restart() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("timestamp.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("timestamp");
+    let config = directory.path().join("pharus.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-timestamp-restart"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+naming = "timestamp"
+
+[[cameras]]
+id = "timestamp"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+
+    let run_daemon = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let status = wait_for_exit(&mut child, Duration::from_secs(60))
+            .expect("pharus did not stop after the short video");
+        assert!(status.success(), "pharus failed: {status}");
+    };
+
+    run_daemon();
+    let first = timestamp_names(&camera_directory);
+    assert!(!first.is_empty(), "the first run wrote no frames");
+
+    run_daemon();
+    let all = timestamp_names(&camera_directory);
+    assert!(all.len() > first.len(), "the restart wrote no new frames");
+    for name in &first {
+        assert!(
+            camera_directory.join(name).exists(),
+            "the restart overwrote {name}"
+        );
+    }
+    let unique: std::collections::HashSet<&String> = all.iter().collect();
+    assert_eq!(unique.len(), all.len(), "timestamp names repeated");
 }

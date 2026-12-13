@@ -9,11 +9,11 @@ use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::{CameraConfig, DisplayMode, OutputConfig, PipelineConfig};
+use crate::config::{CameraConfig, DisplayMode, NamingMode, OutputConfig, PipelineConfig};
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
-    next_free_index, prune_camera_dir, render_pipeline, DisplayTarget, OutputSpec, PipelineEvent,
-    PipelineRunner,
+    next_free_index, prune_camera_dir, remove_pending_frames, rename_saved_frame, render_pipeline,
+    DisplayTarget, OutputSpec, PipelineRunner,
 };
 
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -73,6 +73,15 @@ fn run_camera(
         let camera_dir = output.root.join(&camera.id);
         fs::create_dir_all(&camera_dir)
             .with_context(|| format!("cannot create {}", camera_dir.display()))?;
+        if output.naming == NamingMode::Timestamp {
+            let removed = remove_pending_frames(&camera_dir)?;
+            if removed > 0 {
+                eprintln!(
+                    "pharus[{}]: removed {removed} stale pending frame(s)",
+                    camera.id
+                );
+            }
+        }
         let removed = prune_camera_dir(
             &camera_dir,
             output.max_files_per_camera,
@@ -94,6 +103,7 @@ fn run_camera(
         let output_spec = OutputSpec {
             root: output.root.clone(),
             jpeg_quality: output.jpeg_quality,
+            naming: output.naming,
             start_index,
             display,
             max_files: output.max_files_per_camera,
@@ -101,10 +111,20 @@ fn run_camera(
         };
         let description = render_pipeline(detector, camera, &output_spec, pipeline_config)?;
 
-        eprintln!(
-            "pharus[{}]: starting pipeline at frame {start_index}",
-            camera.id
-        );
+        match output.naming {
+            NamingMode::Counter => {
+                eprintln!(
+                    "pharus[{}]: starting pipeline at frame {start_index}",
+                    camera.id
+                )
+            }
+            NamingMode::Timestamp => {
+                eprintln!(
+                    "pharus[{}]: starting pipeline with timestamp names",
+                    camera.id
+                )
+            }
+        }
         let runner = match PipelineRunner::build(&description) {
             Ok(runner) => runner,
             Err(error) => {
@@ -135,6 +155,7 @@ fn run_camera(
             shutdown,
         );
         runner.stop();
+        drain_saved_frames(&runner, camera, output, &camera_dir);
         prune_frames(camera, &camera_dir, output);
         match &reason {
             StopReason::Error(error) => {
@@ -171,6 +192,39 @@ fn prune_frames(camera: &CameraConfig, camera_dir: &Path, output: &OutputConfig)
     }
 }
 
+fn handle_saved_frame(
+    message: &gst::Message,
+    camera: &CameraConfig,
+    output: &OutputConfig,
+    camera_dir: &Path,
+) {
+    if output.naming != NamingMode::Timestamp {
+        return;
+    }
+    if let Err(error) = rename_saved_frame(message, camera_dir, SystemTime::now()) {
+        eprintln!(
+            "pharus[{}]: cannot rename saved frame: {error:#}",
+            camera.id
+        );
+    }
+}
+
+fn drain_saved_frames(
+    runner: &PipelineRunner,
+    camera: &CameraConfig,
+    output: &OutputConfig,
+    camera_dir: &Path,
+) {
+    if output.naming != NamingMode::Timestamp {
+        return;
+    }
+    while let Some(message) = runner.poll_message(Duration::ZERO) {
+        if matches!(message.view(), gst::MessageView::Element(_)) {
+            handle_saved_frame(&message, camera, output, camera_dir);
+        }
+    }
+}
+
 fn stream_until_stopped(
     runner: &PipelineRunner,
     camera: &CameraConfig,
@@ -193,21 +247,32 @@ fn stream_until_stopped(
             return StopReason::Shutdown;
         }
 
-        match runner.poll_event(Duration::from_millis(250)) {
-            Ok(Some(PipelineEvent::Eos)) => {
-                if camera.loop_ && camera.uri.starts_with("file://") {
-                    if let Err(error) = runner.seek_to_start() {
-                        return StopReason::Error(format!("{error:#}"));
+        if let Some(message) = runner.poll_message(Duration::from_millis(250)) {
+            match message.view() {
+                gst::MessageView::Eos(_) => {
+                    if camera.loop_ && camera.uri.starts_with("file://") {
+                        if let Err(error) = runner.seek_to_start() {
+                            return StopReason::Error(format!("{error:#}"));
+                        }
+                        last_input = None;
+                        last_input_change = Instant::now();
+                        continue;
                     }
-                    last_input = None;
-                    last_input_change = Instant::now();
-                    continue;
+                    return StopReason::Eos;
                 }
-                return StopReason::Eos;
+                gst::MessageView::Error(message) => {
+                    let error = message.error();
+                    let detail = message
+                        .debug()
+                        .map(|debug| format!(" ({debug})"))
+                        .unwrap_or_default();
+                    return StopReason::Error(format!("{error}{detail}"));
+                }
+                gst::MessageView::Element(_) => {
+                    handle_saved_frame(&message, camera, output, camera_dir);
+                }
+                _ => {}
             }
-            Ok(Some(PipelineEvent::Error(error))) => return StopReason::Error(error),
-            Ok(None) => {}
-            Err(error) => return StopReason::Error(format!("{error:#}")),
         }
 
         if let Some(rate) = runner.pipeline().by_name("rate") {

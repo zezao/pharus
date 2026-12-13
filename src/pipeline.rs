@@ -1,12 +1,13 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::{CameraConfig, PipelineConfig};
+use crate::config::{CameraConfig, NamingMode, PipelineConfig};
 use crate::model::ResolvedDetector;
 
 const Q_DROP_10: &str =
@@ -28,6 +29,7 @@ pub enum DisplayTarget {
 pub struct OutputSpec {
     pub root: PathBuf,
     pub jpeg_quality: u32,
+    pub naming: NamingMode,
     pub start_index: u64,
     pub display: Option<DisplayTarget>,
     pub max_files: Option<u32>,
@@ -60,13 +62,21 @@ pub fn render_pipeline(
     let labels = quote_gst(&detector.labels.to_string_lossy());
     let decoder_mode = quote_gst(&detector.decoder_mode);
     let decoder_option3 = quote_gst(&detector.decoder_option3);
-    let location = quote_gst(
-        &output
-            .root
-            .join(&camera.id)
-            .join("frame%08d.jpg")
-            .to_string_lossy(),
-    );
+    let camera_dir = output.root.join(&camera.id);
+    let max_files = output
+        .max_files
+        .map(|files| format!(" max-files={files}"))
+        .unwrap_or_default();
+    let (location, sink_options) = match output.naming {
+        NamingMode::Counter => (
+            quote_gst(&camera_dir.join("frame%08d.jpg").to_string_lossy()),
+            format!(" index={}{max_files}", output.start_index),
+        ),
+        NamingMode::Timestamp => (
+            quote_gst(&camera_dir.join("frame_pending%08d.jpg").to_string_lossy()),
+            " index=1 post-messages=true".to_string(),
+        ),
+    };
     let pacing = if camera.uri.starts_with("file://") {
         "identity sync=true ! "
     } else {
@@ -88,10 +98,6 @@ pub fn render_pipeline(
         ),
         None => String::new(),
     };
-    let max_files = output
-        .max_files
-        .map(|files| format!(" max-files={files}"))
-        .unwrap_or_default();
     let save_framerate = output
         .cooldown_seconds
         .map(|seconds| format!("1/{seconds}"))
@@ -178,9 +184,8 @@ pub fn render_pipeline(
         let save = format!(
             "gate.src_0 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
              ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
-             ! {Q_DROP_50} ! multifilesink location={location} index={start_index}{max_files}",
+             ! {Q_DROP_50} ! multifilesink location={location}{sink_options}",
             jpeg_quality = output.jpeg_quality,
-            start_index = output.start_index,
         );
         Ok(format!(
             "{source}\n{detect_branch}\n{mux_chain}\n{detector_to_mux}\n\
@@ -193,9 +198,8 @@ pub fn render_pipeline(
              ! tensor_converter ! {Q_DROP_20} \
              ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
              ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
-             ! multifilesink location={location} index={start_index}{max_files}",
+             ! multifilesink location={location}{sink_options}",
             jpeg_quality = output.jpeg_quality,
-            start_index = output.start_index,
         );
         Ok(format!(
             "{source}\n{detect_branch}\n{compositor_defs}{save}\n{video_branch}\n{overlay_branch}"
@@ -259,10 +263,289 @@ fn parse_frame_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameName {
+    Counter(u64),
+    Timestamp(SystemTime),
+}
+
+pub fn parse_frame_name(name: &str) -> Option<FrameName> {
+    if let Some(number) = parse_frame_number(name) {
+        return Some(FrameName::Counter(number));
+    }
+    parse_timestamped_frame_name(name).map(FrameName::Timestamp)
+}
+
+pub fn timestamped_frame_name(time: SystemTime) -> String {
+    let (year, month, day, hour, minute, second, nanos) = utc_parts(time);
+    format!("frame_{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}.{nanos:09}Z.jpg")
+}
+
+fn utc_parts(time: SystemTime) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_seconds = duration.as_secs();
+    let nanos = duration.subsec_nanos();
+    let days = total_seconds.div_euclid(86_400) as i64;
+    let seconds_of_day = total_seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (
+        year,
+        month,
+        day,
+        (seconds_of_day / 3_600) as u32,
+        (seconds_of_day % 3_600 / 60) as u32,
+        (seconds_of_day % 60) as u32,
+        nanos,
+    )
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day = i64::from(day);
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+pub fn parse_timestamped_frame_name(name: &str) -> Option<SystemTime> {
+    let body = name.strip_prefix("frame_")?.strip_suffix(".jpg")?;
+    let timestamp = match body.rsplit_once('_') {
+        Some((timestamp, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            timestamp
+        }
+        _ => body,
+    };
+    let bytes = timestamp.as_bytes();
+    if bytes.len() != 26 || bytes[8] != b'T' || bytes[15] != b'.' || bytes[25] != b'Z' {
+        return None;
+    }
+    if !bytes[..8].iter().all(u8::is_ascii_digit)
+        || !bytes[9..15].iter().all(u8::is_ascii_digit)
+        || !bytes[16..25].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let field =
+        |range: std::ops::Range<usize>| -> Option<u32> { timestamp.get(range)?.parse().ok() };
+    let year: i64 = timestamp.get(..4)?.parse().ok()?;
+    let month = field(4..6)?;
+    let day = field(6..8)?;
+    let hour = field(9..11)?;
+    let minute = field(11..13)?;
+    let second = field(13..15)?;
+    let nanos = field(16..25)?;
+    if month == 0 || month > 12 || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
+    let time = UNIX_EPOCH.checked_add(Duration::new(u64::try_from(seconds).ok()?, nanos))?;
+    let canonical = timestamped_frame_name(time);
+    let canonical = canonical.strip_prefix("frame_")?.strip_suffix(".jpg")?;
+    (canonical == timestamp).then_some(time)
+}
+
+pub fn timestamped_frame_path(camera_dir: &Path, time: SystemTime) -> PathBuf {
+    camera_dir.join(timestamped_frame_name(time))
+}
+
+pub fn unique_timestamped_frame_path(camera_dir: &Path, time: SystemTime) -> PathBuf {
+    let base = timestamped_frame_name(time);
+    let stem = base.strip_suffix(".jpg").unwrap_or(&base);
+    let mut suffix = 0u64;
+    loop {
+        let candidate = if suffix == 0 {
+            camera_dir.join(&base)
+        } else {
+            camera_dir.join(format!("{stem}_{suffix}.jpg"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+pub fn rename_to_timestamped(
+    source: &Path,
+    camera_dir: &Path,
+    time: SystemTime,
+) -> Result<PathBuf> {
+    let base = timestamped_frame_name(time);
+    let stem = base
+        .strip_suffix(".jpg")
+        .context("the timestamped frame name has no .jpg suffix")?;
+    let mut suffix = 0u64;
+    loop {
+        let target = if suffix == 0 {
+            camera_dir.join(&base)
+        } else {
+            camera_dir.join(format!("{stem}_{suffix}.jpg"))
+        };
+        match move_without_overwrite(source, &target) {
+            Ok(()) => return Ok(target),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                suffix = suffix
+                    .checked_add(1)
+                    .context("too many timestamped frame name collisions")?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot rename {} to {}", source.display(), target.display())
+                })
+            }
+        }
+    }
+}
+
+fn move_without_overwrite(source: &Path, target: &Path) -> io::Result<()> {
+    match fs::hard_link(source, target) {
+        Ok(()) => fs::remove_file(source),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => copy_without_overwrite(source, target),
+    }
+}
+
+fn copy_without_overwrite(source: &Path, target: &Path) -> io::Result<()> {
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    drop(output);
+    if let Err(error) = copied {
+        let _ = fs::remove_file(target);
+        return Err(error);
+    }
+    fs::remove_file(source)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedFrame {
+    pub filename: PathBuf,
+    pub index: i32,
+    pub timestamp_ns: u64,
+}
+
+pub fn saved_frame(message: &gst::Message) -> Option<SavedFrame> {
+    let gst::MessageView::Element(element) = message.view() else {
+        return None;
+    };
+    let structure = element.structure()?;
+    if structure.name() != "GstMultiFileSink" {
+        return None;
+    }
+    let filename: String = structure.get("filename").ok()?;
+    let index: i32 = structure.get("index").ok()?;
+    let timestamp_ns: u64 = structure.get("timestamp").ok()?;
+    Some(SavedFrame {
+        filename: PathBuf::from(filename),
+        index,
+        timestamp_ns,
+    })
+}
+
+pub fn rename_saved_frame(
+    message: &gst::Message,
+    camera_dir: &Path,
+    now: SystemTime,
+) -> Result<Option<PathBuf>> {
+    let Some(saved) = saved_frame(message) else {
+        return Ok(None);
+    };
+    rename_to_timestamped(&saved.filename, camera_dir, now).map(Some)
+}
+
+pub fn remove_pending_frames(camera_dir: &Path) -> Result<usize> {
+    let entries = match fs::read_dir(camera_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", camera_dir.display()))
+        }
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_pending_frame_name(name) {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot remove {}", entry.path().display()))
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn is_pending_frame_name(name: &str) -> bool {
+    let Some(digits) = name
+        .strip_prefix("frame_pending")
+        .and_then(|rest| rest.strip_suffix(".jpg"))
+    else {
+        return false;
+    };
+    digits.len() == 8 && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 struct FrameFile {
     path: PathBuf,
-    number: u64,
+    name: FrameName,
     modified: Option<SystemTime>,
+}
+
+impl FrameFile {
+    fn capture_time(&self) -> Option<SystemTime> {
+        match self.name {
+            FrameName::Counter(_) => self.modified,
+            FrameName::Timestamp(timestamp) => Some(timestamp),
+        }
+    }
+
+    fn counter_number(&self) -> Option<u64> {
+        match self.name {
+            FrameName::Counter(number) => Some(number),
+            FrameName::Timestamp(_) => None,
+        }
+    }
 }
 
 pub fn prune_camera_dir(
@@ -290,7 +573,7 @@ pub fn prune_camera_dir(
         let Some(name) = name.to_str() else {
             continue;
         };
-        let Some(number) = parse_frame_number(name) else {
+        let Some(name) = parse_frame_name(name) else {
             continue;
         };
         let metadata = match entry.metadata() {
@@ -299,7 +582,7 @@ pub fn prune_camera_dir(
         };
         frames.push(FrameFile {
             path: entry.path(),
-            number,
+            name,
             modified: metadata.modified().ok(),
         });
     }
@@ -309,7 +592,7 @@ pub fn prune_camera_dir(
         let age = Duration::from_secs(u64::from(days) * 24 * 60 * 60);
         if let Some(cutoff) = now.checked_sub(age) {
             for (index, frame) in frames.iter().enumerate() {
-                if frame.modified.is_some_and(|modified| modified < cutoff) {
+                if frame.capture_time().is_some_and(|time| time < cutoff) {
                     remove[index] = true;
                 }
             }
@@ -322,7 +605,22 @@ pub fn prune_camera_dir(
             .enumerate()
             .filter_map(|(index, _)| (!remove[index]).then_some(index))
             .collect();
-        kept.sort_by_key(|&index| frames[index].number);
+        let has_timestamp = frames
+            .iter()
+            .any(|frame| matches!(frame.name, FrameName::Timestamp(_)));
+        if has_timestamp {
+            kept.sort_by(|&left, &right| {
+                let left = &frames[left];
+                let right = &frames[right];
+                let left_time = left.capture_time().unwrap_or(UNIX_EPOCH);
+                let right_time = right.capture_time().unwrap_or(UNIX_EPOCH);
+                left_time
+                    .cmp(&right_time)
+                    .then_with(|| left.path.cmp(&right.path))
+            });
+        } else {
+            kept.sort_by_key(|&index| frames[index].counter_number().unwrap_or(0));
+        }
         let excess = kept.len().saturating_sub(max_files as usize);
         for &index in kept.iter().take(excess) {
             remove[index] = true;
@@ -390,6 +688,11 @@ impl PipelineRunner {
             .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO)
             .context("cannot seek the pipeline back to the start")?;
         Ok(())
+    }
+
+    pub fn poll_message(&self, timeout: Duration) -> Option<gst::Message> {
+        let timeout = gst::ClockTime::from_mseconds(timeout.as_millis() as u64);
+        self.bus.timed_pop(timeout)
     }
 
     pub fn poll_event(&self, timeout: Duration) -> Result<Option<PipelineEvent>> {
@@ -503,6 +806,7 @@ mod tests {
         OutputSpec {
             root: PathBuf::from("/tmp/detections with space"),
             jpeg_quality: 85,
+            naming: NamingMode::Counter,
             start_index: 7,
             display: None,
             max_files: None,
@@ -553,6 +857,34 @@ mod tests {
         assert!(pipeline.contains("model=\"/tmp/a model.tflite\""));
         assert!(pipeline.contains("option2=\"/tmp/coco labels.txt\""));
         assert!(pipeline.contains("location=\"/tmp/detections with space/cam0/frame%08d.jpg\""));
+    }
+
+    #[test]
+    fn counter_naming_keeps_the_counter_location_and_options() {
+        let detector = detector("yolov5", None, false, None);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains("location=\"/tmp/detections with space/cam0/frame%08d.jpg\""));
+        assert!(pipeline.contains("multifilesink location="));
+        assert!(pipeline.contains(" index=7"));
+        assert!(!pipeline.contains("post-messages"));
+        assert!(!pipeline.contains("frame_pending"));
+    }
+
+    #[test]
+    fn timestamp_naming_uses_pending_files_and_post_messages() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.naming = NamingMode::Timestamp;
+        output.max_files = Some(250);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains(
+            "location=\"/tmp/detections with space/cam0/frame_pending%08d.jpg\" \
+             index=1 post-messages=true"
+        ));
+        assert!(!pipeline.contains("frame%08d.jpg"));
+        assert!(!pipeline.contains("max-files"));
     }
 
     #[test]
@@ -646,12 +978,13 @@ mod tests {
     }
 
     #[test]
-    fn start_index_follows_the_highest_frame_number() {
+    fn start_index_follows_the_highest_frame_number_and_ignores_timestamps() {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join("frame00000041.jpg"), b"x").unwrap();
         fs::write(directory.path().join("frame00000007.jpg"), b"x").unwrap();
         fs::write(directory.path().join("unrelated.jpg"), b"x").unwrap();
         fs::write(directory.path().join("frame0000009.jpg"), b"x").unwrap();
+        write_timestamped(directory.path(), 1_700_000_000);
         assert_eq!(next_free_index(directory.path()).unwrap(), 42);
     }
 
@@ -661,9 +994,183 @@ mod tests {
         path
     }
 
+    fn write_timestamped(directory: &Path, seconds_after_epoch: u64) -> PathBuf {
+        let time = UNIX_EPOCH + Duration::from_secs(seconds_after_epoch);
+        let path = directory.join(timestamped_frame_name(time));
+        fs::write(&path, b"x").unwrap();
+        path
+    }
+
     fn set_modified(path: &Path, modified: SystemTime) {
         let file = fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn timestamp_names_use_utc_and_parse_back() {
+        assert_eq!(
+            timestamped_frame_name(UNIX_EPOCH),
+            "frame_19700101T000000.000000000Z.jpg"
+        );
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        assert_eq!(
+            timestamped_frame_name(time),
+            "frame_20231114T221320.123456789Z.jpg"
+        );
+        assert_eq!(
+            parse_timestamped_frame_name(&timestamped_frame_name(time)),
+            Some(time)
+        );
+        assert!(
+            timestamped_frame_name(time + Duration::from_nanos(1)) > timestamped_frame_name(time)
+        );
+    }
+
+    #[test]
+    fn timestamp_parser_accepts_collision_suffixes_and_rejects_other_names() {
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let name = timestamped_frame_name(time);
+        let stem = name.strip_suffix(".jpg").unwrap();
+        assert_eq!(
+            parse_timestamped_frame_name(&format!("{stem}_7.jpg")),
+            Some(time)
+        );
+        assert_eq!(
+            parse_frame_name("frame00000001.jpg"),
+            Some(FrameName::Counter(1))
+        );
+        assert_eq!(parse_timestamped_frame_name("frame00000001.jpg"), None);
+        assert_eq!(
+            parse_timestamped_frame_name("frame_pending00000001.jpg"),
+            None
+        );
+        assert_eq!(
+            parse_timestamped_frame_name("frame_20230230T000000.000000000Z.jpg"),
+            None
+        );
+        assert_eq!(parse_timestamped_frame_name(&format!("{stem}_x.jpg")), None);
+        assert_eq!(parse_frame_name("notes.txt"), None);
+    }
+
+    #[test]
+    fn unique_timestamped_paths_avoid_existing_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 42);
+        let name = timestamped_frame_name(time);
+        let stem = name.strip_suffix(".jpg").unwrap();
+        assert_eq!(
+            unique_timestamped_frame_path(directory.path(), time),
+            directory.path().join(&name)
+        );
+        fs::write(directory.path().join(&name), b"old").unwrap();
+        let second = unique_timestamped_frame_path(directory.path(), time);
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            format!("{stem}_1.jpg")
+        );
+        fs::write(&second, b"old").unwrap();
+        let third = unique_timestamped_frame_path(directory.path(), time);
+        assert_eq!(
+            third.file_name().unwrap().to_str().unwrap(),
+            format!("{stem}_2.jpg")
+        );
+    }
+
+    #[test]
+    fn renaming_a_saved_frame_never_overwrites_an_existing_timestamp() {
+        let directory = tempfile::tempdir().unwrap();
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 7);
+        let base = timestamped_frame_path(directory.path(), time);
+        fs::write(&base, b"old").unwrap();
+        let source = directory.path().join("frame_pending00000001.jpg");
+        fs::write(&source, b"new").unwrap();
+
+        let target = rename_to_timestamped(&source, directory.path(), time).unwrap();
+        assert_eq!(fs::read(&base).unwrap(), b"old");
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!source.exists());
+        assert_eq!(
+            parse_timestamped_frame_name(target.file_name().unwrap().to_str().unwrap()),
+            Some(time)
+        );
+    }
+
+    #[test]
+    fn pending_files_are_removed_but_frames_and_unrelated_files_are_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let pending = directory.path().join("frame_pending00000001.jpg");
+        fs::write(&pending, b"x").unwrap();
+        let frame = write_timestamped(directory.path(), 1_700_000_000);
+        let unrelated = directory.path().join("notes.txt");
+        fs::write(&unrelated, b"x").unwrap();
+
+        let removed = remove_pending_frames(directory.path()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!pending.exists());
+        assert!(frame.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn prune_caps_timestamp_named_frames_and_keeps_the_newest() {
+        let directory = tempfile::tempdir().unwrap();
+        for offset in 0..5 {
+            write_timestamped(directory.path(), 1_700_000_000 + offset);
+        }
+        let removed = prune_camera_dir(directory.path(), Some(2), None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 3);
+        for offset in 0..3 {
+            assert!(!directory
+                .path()
+                .join(timestamped_frame_name(
+                    UNIX_EPOCH + Duration::from_secs(1_700_000_000 + offset)
+                ))
+                .exists());
+        }
+        for offset in 3..5 {
+            assert!(directory
+                .path()
+                .join(timestamped_frame_name(
+                    UNIX_EPOCH + Duration::from_secs(1_700_000_000 + offset)
+                ))
+                .exists());
+        }
+    }
+
+    #[test]
+    fn prune_uses_the_timestamp_name_for_retention() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = write_timestamped(directory.path(), 1_600_000_000);
+        let recent = write_timestamped(directory.path(), 1_700_000_000);
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+
+        let removed = prune_camera_dir(directory.path(), None, Some(5), now).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!old.exists());
+        assert!(recent.exists());
+    }
+
+    #[test]
+    fn prune_caps_counter_and_timestamp_names_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let counter = write_frame(directory.path(), 7);
+        set_modified(&counter, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let timestamp = write_timestamped(directory.path(), 1_700_000_100);
+
+        let removed = prune_camera_dir(directory.path(), Some(1), None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!counter.exists());
+        assert!(timestamp.exists());
+
+        let directory = tempfile::tempdir().unwrap();
+        let timestamp = write_timestamped(directory.path(), 1_700_000_000);
+        let counter = write_frame(directory.path(), 8);
+        set_modified(&counter, UNIX_EPOCH + Duration::from_secs(1_700_000_100));
+
+        let removed = prune_camera_dir(directory.path(), Some(1), None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!timestamp.exists());
+        assert!(counter.exists());
     }
 
     #[test]
@@ -704,12 +1211,20 @@ mod tests {
             &unrelated,
             SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60),
         );
+        let pending = directory.path().join("frame_pending00000001.jpg");
+        fs::write(&pending, b"keep").unwrap();
+        let invalid_timestamp = directory
+            .path()
+            .join("frame_20230230T000000.000000000Z.jpg");
+        fs::write(&invalid_timestamp, b"keep").unwrap();
         write_frame(directory.path(), 1);
 
         let removed =
             prune_camera_dir(directory.path(), Some(1), Some(1), SystemTime::now()).unwrap();
         assert_eq!(removed, 0);
         assert!(unrelated.exists());
+        assert!(pending.exists());
+        assert!(invalid_timestamp.exists());
         assert!(directory.path().join("frame00000001.jpg").exists());
     }
 
@@ -765,6 +1280,7 @@ mod latency_tests {
         let output = OutputSpec {
             root: PathBuf::from("/tmp/out"),
             jpeg_quality: 85,
+            naming: NamingMode::Counter,
             start_index: 1,
             display: None,
             max_files: None,

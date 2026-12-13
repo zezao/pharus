@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use pharus::{
     next_free_index, quote_gst, render_pipeline, resolve_detector, Backend, CameraConfig,
-    DetectorConfig, OutputSpec, PipelineConfig, PipelineRunner, ResolvedDetector,
+    DetectorConfig, NamingMode, OutputSpec, PipelineConfig, PipelineRunner, ResolvedDetector,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -242,6 +242,7 @@ fn two_rtsp_pipelines_use_the_real_videos() {
     let output = OutputSpec {
         root: output_root,
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: 1,
         display: None,
         max_files: None,
@@ -322,6 +323,7 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
     let first_output = OutputSpec {
         root: output_root.clone(),
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: 1,
         display: None,
         max_files: None,
@@ -374,6 +376,7 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
     let restarted_output = OutputSpec {
         root: output_root,
         jpeg_quality: 85,
+        naming: NamingMode::Counter,
         start_index: first_before,
         display: None,
         max_files: None,
