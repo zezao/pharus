@@ -1,0 +1,804 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection};
+
+use crate::events::{DaemonEvent, EventSendError};
+use crate::metadata::{BoxMetadata, Detection, NormalizedBox};
+use crate::pipeline::format_utc_timestamp;
+
+pub const INDEX_QUEUE_CAPACITY: usize = 256;
+
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS frames (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    camera_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    raw_filename TEXT,
+    timestamp_unix_ns INTEGER NOT NULL,
+    timestamp TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    UNIQUE(camera_id, filename)
+);
+CREATE INDEX IF NOT EXISTS idx_frames_camera_time
+    ON frames(camera_id, timestamp_unix_ns);
+CREATE INDEX IF NOT EXISTS idx_frames_time
+    ON frames(timestamp_unix_ns);
+
+CREATE TABLE IF NOT EXISTS detections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    frame_id INTEGER NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    class_id INTEGER NOT NULL,
+    score REAL NOT NULL,
+    box_x INTEGER NOT NULL,
+    box_y INTEGER NOT NULL,
+    box_width INTEGER NOT NULL,
+    box_height INTEGER NOT NULL,
+    xmin REAL NOT NULL,
+    ymin REAL NOT NULL,
+    xmax REAL NOT NULL,
+    ymax REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_detections_frame ON detections(frame_id);
+CREATE INDEX IF NOT EXISTS idx_detections_label ON detections(label);
+CREATE INDEX IF NOT EXISTS idx_detections_class ON detections(class_id);
+"#;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexedFrame {
+    pub camera_id: String,
+    pub filename: String,
+    pub raw_filename: Option<String>,
+    pub timestamp_unix_ns: u64,
+    pub timestamp: String,
+    pub width: u32,
+    pub height: u32,
+    pub detections: Vec<Detection>,
+}
+
+pub struct SqliteIndex {
+    connection: Connection,
+}
+
+impl SqliteIndex {
+    pub fn open(path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            bail!(
+                "index.path must be a SQLite file path, got a directory: {}",
+                path.display()
+            );
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("cannot create index directory {}", parent.display())
+                })?;
+            }
+        }
+        let mut connection = Connection::open(path)
+            .with_context(|| format!("cannot open SQLite index {}", path.display()))?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .with_context(|| format!("cannot configure SQLite index {}", path.display()))?;
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;\n\
+                 PRAGMA synchronous = NORMAL;\n\
+                 PRAGMA foreign_keys = ON;",
+            )
+            .with_context(|| format!("cannot configure SQLite index {}", path.display()))?;
+        init_schema(&mut connection, path)?;
+        Ok(Self { connection })
+    }
+
+    pub fn record_frame(&mut self, frame: &IndexedFrame) -> Result<bool> {
+        let timestamp_unix_ns = i64::try_from(frame.timestamp_unix_ns)
+            .context("frame timestamp exceeds SQLite INTEGER range")?;
+        let width = i64::from(frame.width);
+        let height = i64::from(frame.height);
+        let tx = self.connection.transaction()?;
+        let inserted = tx.execute(
+            "INSERT INTO frames \
+             (camera_id, filename, raw_filename, timestamp_unix_ns, timestamp, width, height) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(camera_id, filename) DO NOTHING",
+            params![
+                frame.camera_id,
+                frame.filename,
+                frame.raw_filename,
+                timestamp_unix_ns,
+                frame.timestamp,
+                width,
+                height,
+            ],
+        )?;
+        if inserted == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let frame_id = tx.last_insert_rowid();
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO detections \
+                 (frame_id, label, class_id, score, box_x, box_y, box_width, box_height, \
+                  xmin, ymin, xmax, ymax) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for detection in &frame.detections {
+                statement.execute(params![
+                    frame_id,
+                    detection.label,
+                    i64::from(detection.class_id),
+                    f64::from(detection.score),
+                    i64::from(detection.box_.x),
+                    i64::from(detection.box_.y),
+                    i64::from(detection.box_.width),
+                    i64::from(detection.box_.height),
+                    f64::from(detection.normalized_box.xmin),
+                    f64::from(detection.normalized_box.ymin),
+                    f64::from(detection.normalized_box.xmax),
+                    f64::from(detection.normalized_box.ymax),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn remove_frame(&mut self, camera_id: &str, filename: &str) -> Result<bool> {
+        let removed = self.connection.execute(
+            "DELETE FROM frames WHERE camera_id = ?1 AND (filename = ?2 OR raw_filename = ?2)",
+            params![camera_id, filename],
+        )?;
+        Ok(removed > 0)
+    }
+
+    pub fn frames(&self) -> Result<Vec<IndexedFrame>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, camera_id, filename, raw_filename, timestamp_unix_ns, timestamp, \
+             width, height FROM frames \
+             ORDER BY timestamp_unix_ns, camera_id, filename",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut frames = Vec::new();
+        let mut positions = HashMap::new();
+        for row in rows {
+            let (
+                id,
+                camera_id,
+                filename,
+                raw_filename,
+                timestamp_unix_ns,
+                timestamp,
+                width,
+                height,
+            ) = row?;
+            positions.insert(id, frames.len());
+            frames.push(IndexedFrame {
+                camera_id,
+                filename,
+                raw_filename,
+                timestamp_unix_ns: u64::try_from(timestamp_unix_ns)
+                    .context("stored frame timestamp is negative")?,
+                timestamp,
+                width: u32::try_from(width).context("stored frame width is out of range")?,
+                height: u32::try_from(height).context("stored frame height is out of range")?,
+                detections: Vec::new(),
+            });
+        }
+
+        let mut statement = self.connection.prepare(
+            "SELECT frame_id, label, class_id, score, box_x, box_y, box_width, box_height, \
+             xmin, ymin, xmax, ymax FROM detections ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, f64>(8)?,
+                row.get::<_, f64>(9)?,
+                row.get::<_, f64>(10)?,
+                row.get::<_, f64>(11)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                frame_id,
+                label,
+                class_id,
+                score,
+                box_x,
+                box_y,
+                box_width,
+                box_height,
+                xmin,
+                ymin,
+                xmax,
+                ymax,
+            ) = row?;
+            let Some(position) = positions.get(&frame_id).copied() else {
+                continue;
+            };
+            frames[position].detections.push(Detection {
+                label,
+                class_id: u32::try_from(class_id)
+                    .context("stored detection class_id is out of range")?,
+                score: score as f32,
+                box_: BoxMetadata {
+                    x: u32::try_from(box_x).context("stored detection box_x is out of range")?,
+                    y: u32::try_from(box_y).context("stored detection box_y is out of range")?,
+                    width: u32::try_from(box_width)
+                        .context("stored detection box_width is out of range")?,
+                    height: u32::try_from(box_height)
+                        .context("stored detection box_height is out of range")?,
+                },
+                normalized_box: NormalizedBox {
+                    xmin: xmin as f32,
+                    ymin: ymin as f32,
+                    xmax: xmax as f32,
+                    ymax: ymax as f32,
+                },
+            });
+        }
+        Ok(frames)
+    }
+
+    pub fn frame_count(&self) -> Result<u64> {
+        let count: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM frames", [], |row| row.get(0))?;
+        u64::try_from(count).context("stored frame count is negative")
+    }
+
+    pub fn detection_count(&self) -> Result<u64> {
+        let count: i64 =
+            self.connection
+                .query_row("SELECT COUNT(*) FROM detections", [], |row| row.get(0))?;
+        u64::try_from(count).context("stored detection count is negative")
+    }
+
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+}
+
+fn init_schema(connection: &mut Connection, path: &Path) -> Result<()> {
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .with_context(|| format!("cannot read SQLite index schema version {}", path.display()))?;
+    match version {
+        0 => {
+            let tx = connection
+                .transaction()
+                .with_context(|| format!("cannot initialize SQLite index {}", path.display()))?;
+            tx.execute_batch(SCHEMA_SQL)
+                .with_context(|| format!("cannot create SQLite index schema {}", path.display()))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .with_context(|| {
+                    format!("cannot set SQLite index schema version {}", path.display())
+                })?;
+            tx.commit()
+                .with_context(|| format!("cannot commit SQLite index schema {}", path.display()))?;
+            Ok(())
+        }
+        SCHEMA_VERSION => Ok(()),
+        other => bail!(
+            "unsupported SQLite index schema version {other} in {} (expected {SCHEMA_VERSION})",
+            path.display()
+        ),
+    }
+}
+
+fn timestamp_text(timestamp_unix_ns: u64) -> Result<String> {
+    let time = UNIX_EPOCH
+        .checked_add(Duration::from_nanos(timestamp_unix_ns))
+        .context("frame timestamp is out of range")?;
+    Ok(format_utc_timestamp(time))
+}
+
+#[derive(Debug, Default)]
+struct CounterInner {
+    queued: AtomicU64,
+    dropped_full: AtomicU64,
+    dropped_disconnected: AtomicU64,
+    frames_indexed: AtomicU64,
+    detections_indexed: AtomicU64,
+    frames_removed: AtomicU64,
+    errors: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexCountersSnapshot {
+    pub queued: u64,
+    pub dropped_total: u64,
+    pub dropped_full: u64,
+    pub dropped_disconnected: u64,
+    pub frames_indexed: u64,
+    pub detections_indexed: u64,
+    pub frames_removed: u64,
+    pub errors: u64,
+}
+
+#[derive(Clone)]
+pub struct IndexHandle {
+    sender: SyncSender<IndexCommand>,
+    counters: Arc<CounterInner>,
+}
+
+impl IndexHandle {
+    pub fn submit(&self, event: &DaemonEvent) {
+        match event {
+            DaemonEvent::FrameSaved {
+                camera_id,
+                filename,
+                raw_filename,
+                timestamp_unix_ns,
+                width,
+                height,
+                detections,
+            } => {
+                let _ = self.try_send(IndexCommand::RecordFrame(FrameInput {
+                    camera_id: camera_id.clone(),
+                    filename: filename.clone(),
+                    raw_filename: raw_filename.clone(),
+                    timestamp_unix_ns: *timestamp_unix_ns,
+                    width: *width,
+                    height: *height,
+                    detections: detections.clone(),
+                }));
+            }
+            DaemonEvent::FramePruned {
+                camera_id,
+                filename,
+            } => {
+                let _ = self.try_send(IndexCommand::RemoveFrame {
+                    camera_id: camera_id.clone(),
+                    filename: filename.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn try_send(&self, command: IndexCommand) -> Result<(), EventSendError> {
+        match self.sender.try_send(command) {
+            Ok(()) => {
+                self.counters.queued.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.counters.dropped_full.fetch_add(1, Ordering::Relaxed);
+                Err(EventSendError::Full)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.counters
+                    .dropped_disconnected
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(EventSendError::Disconnected)
+            }
+        }
+    }
+
+    pub fn counters(&self) -> IndexCountersSnapshot {
+        let dropped_full = self.counters.dropped_full.load(Ordering::Relaxed);
+        let dropped_disconnected = self.counters.dropped_disconnected.load(Ordering::Relaxed);
+        IndexCountersSnapshot {
+            queued: self.counters.queued.load(Ordering::Relaxed),
+            dropped_total: dropped_full.saturating_add(dropped_disconnected),
+            dropped_full,
+            dropped_disconnected,
+            frames_indexed: self.counters.frames_indexed.load(Ordering::Relaxed),
+            detections_indexed: self.counters.detections_indexed.load(Ordering::Relaxed),
+            frames_removed: self.counters.frames_removed.load(Ordering::Relaxed),
+            errors: self.counters.errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct FrameInput {
+    camera_id: String,
+    filename: String,
+    raw_filename: Option<String>,
+    timestamp_unix_ns: u64,
+    width: u32,
+    height: u32,
+    detections: Vec<Detection>,
+}
+
+enum IndexCommand {
+    RecordFrame(FrameInput),
+    RemoveFrame { camera_id: String, filename: String },
+}
+
+pub struct IndexService {
+    handle: IndexHandle,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl IndexService {
+    pub fn start(path: &Path) -> Result<Self> {
+        Self::start_with_capacity(path, INDEX_QUEUE_CAPACITY)
+    }
+
+    fn start_with_capacity(path: &Path, capacity: usize) -> Result<Self> {
+        let index = SqliteIndex::open(path)
+            .with_context(|| format!("cannot open SQLite index {}", path.display()))?;
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let counters = Arc::new(CounterInner::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_counters = Arc::clone(&counters);
+        let thread_path = path.to_path_buf();
+        let worker = thread::Builder::new()
+            .name("pharus-index".to_string())
+            .spawn(move || {
+                run_index_worker(index, receiver, thread_stop, thread_counters, &thread_path)
+            })
+            .with_context(|| {
+                format!(
+                    "cannot spawn the SQLite index thread for {}",
+                    path.display()
+                )
+            })?;
+        Ok(Self {
+            handle: IndexHandle { sender, counters },
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn handle(&self) -> IndexHandle {
+        self.handle.clone()
+    }
+
+    pub fn counters(&self) -> IndexCountersSnapshot {
+        self.handle.counters()
+    }
+
+    pub fn stop(mut self) {
+        self.stop_internal();
+    }
+
+    fn stop_internal(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for IndexService {
+    fn drop(&mut self) {
+        self.stop_internal();
+    }
+}
+
+fn run_index_worker(
+    mut index: SqliteIndex,
+    receiver: Receiver<IndexCommand>,
+    stop: Arc<AtomicBool>,
+    counters: Arc<CounterInner>,
+    path: &Path,
+) {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            while let Ok(command) = receiver.try_recv() {
+                apply_command(&mut index, command, &counters, path);
+            }
+            break;
+        }
+        match receiver.recv_timeout(WORKER_POLL_INTERVAL) {
+            Ok(command) => apply_command(&mut index, command, &counters, path),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                while let Ok(command) = receiver.try_recv() {
+                    apply_command(&mut index, command, &counters, path);
+                }
+                break;
+            }
+        }
+    }
+    if let Err(error) = index.checkpoint() {
+        counters.errors.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "pharus: index {}: cannot checkpoint database: {error:#}",
+            path.display()
+        );
+    }
+}
+
+fn apply_command(
+    index: &mut SqliteIndex,
+    command: IndexCommand,
+    counters: &CounterInner,
+    path: &Path,
+) {
+    match command {
+        IndexCommand::RecordFrame(input) => {
+            let timestamp = match timestamp_text(input.timestamp_unix_ns) {
+                Ok(timestamp) => timestamp,
+                Err(error) => {
+                    counters.errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "pharus: index {}: cannot record frame {}: {error:#}",
+                        path.display(),
+                        input.filename
+                    );
+                    return;
+                }
+            };
+            let detection_count = input.detections.len() as u64;
+            let frame = IndexedFrame {
+                camera_id: input.camera_id,
+                filename: input.filename,
+                raw_filename: input.raw_filename,
+                timestamp_unix_ns: input.timestamp_unix_ns,
+                timestamp,
+                width: input.width,
+                height: input.height,
+                detections: input.detections,
+            };
+            match index.record_frame(&frame) {
+                Ok(true) => {
+                    counters.frames_indexed.fetch_add(1, Ordering::Relaxed);
+                    counters
+                        .detections_indexed
+                        .fetch_add(detection_count, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    counters.errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "pharus: index {}: cannot record frame {}: {error:#}",
+                        path.display(),
+                        frame.filename
+                    );
+                }
+            }
+        }
+        IndexCommand::RemoveFrame {
+            camera_id,
+            filename,
+        } => match index.remove_frame(&camera_id, &filename) {
+            Ok(true) => {
+                counters.frames_removed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                counters.errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "pharus: index {}: cannot remove frame {}: {error:#}",
+                    path.display(),
+                    filename
+                );
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::Detection;
+
+    fn detection(label: &str, class_id: u32, score: f32) -> Detection {
+        Detection {
+            label: label.to_string(),
+            class_id,
+            score,
+            box_: BoxMetadata {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            },
+            normalized_box: NormalizedBox {
+                xmin: 0.1,
+                ymin: 0.2,
+                xmax: 0.3,
+                ymax: 0.4,
+            },
+        }
+    }
+
+    fn indexed_frame(filename: &str, timestamp_unix_ns: u64) -> IndexedFrame {
+        IndexedFrame {
+            camera_id: "cam0".to_string(),
+            filename: filename.to_string(),
+            raw_filename: Some(format!("{}_raw.jpg", filename.trim_end_matches(".jpg"))),
+            timestamp_unix_ns,
+            timestamp: timestamp_text(timestamp_unix_ns).unwrap(),
+            width: 640,
+            height: 360,
+            detections: vec![detection("person", 0, 0.9)],
+        }
+    }
+
+    #[test]
+    fn schema_round_trips_frames_and_detections_and_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested/pharus.sqlite3");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        assert!(path.exists());
+        let frame = indexed_frame("frame00000001.jpg", 1_700_000_000_123_456_789);
+        assert!(index.record_frame(&frame).unwrap());
+        assert!(!index.record_frame(&frame).unwrap());
+        assert_eq!(index.frame_count().unwrap(), 1);
+        assert_eq!(index.detection_count().unwrap(), 1);
+
+        let frames = index.frames().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], frame);
+        assert_eq!(frames[0].timestamp, "2023-11-14T22:13:20.123456789Z");
+
+        drop(index);
+        let reopened = SqliteIndex::open(&path).unwrap();
+        assert_eq!(reopened.frames().unwrap()[0], frame);
+        assert_eq!(reopened.detection_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn removing_a_frame_deletes_its_detections_and_accepts_raw_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut index = SqliteIndex::open(&directory.path().join("index.sqlite3")).unwrap();
+        let annotated = indexed_frame("frame00000001.jpg", 1_700_000_000_000_000_000);
+        let raw = indexed_frame("frame00000002.jpg", 1_700_000_001_000_000_000);
+        index.record_frame(&annotated).unwrap();
+        index.record_frame(&raw).unwrap();
+        assert!(index.remove_frame("cam0", "frame00000001.jpg").unwrap());
+        assert!(index.remove_frame("cam0", "frame00000002_raw.jpg").unwrap());
+        assert_eq!(index.frame_count().unwrap(), 0);
+        assert_eq!(index.detection_count().unwrap(), 0);
+        assert!(!index.remove_frame("cam0", "frame00000002.jpg").unwrap());
+    }
+
+    #[test]
+    fn opening_a_directory_or_unsupported_schema_fails_clearly() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = match SqliteIndex::open(directory.path()) {
+            Ok(_) => panic!("opened a directory as a SQLite index"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("directory"), "{error}");
+
+        let path = directory.path().join("future.sqlite3");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.pragma_update(None, "user_version", 99).unwrap();
+        }
+        let error = match SqliteIndex::open(&path) {
+            Ok(_) => panic!("accepted an unsupported schema version"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("schema version 99"), "{error}");
+
+        let corrupt_path = directory.path().join("corrupt.sqlite3");
+        fs::write(&corrupt_path, b"not a sqlite database").unwrap();
+        let error = match SqliteIndex::open(&corrupt_path) {
+            Ok(_) => panic!("accepted a corrupt database"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("SQLite index"), "{error}");
+        assert!(
+            error.contains(&corrupt_path.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn service_consumes_typed_events_drains_on_stop_and_ignores_other_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.sqlite3");
+        let service = IndexService::start(&path).unwrap();
+        let handle = service.handle();
+        handle.submit(&DaemonEvent::CameraState {
+            camera_id: "cam0".to_string(),
+            state: crate::events::CameraState::Starting,
+            reason: None,
+        });
+        handle.submit(&DaemonEvent::FrameSaved {
+            camera_id: "cam0".to_string(),
+            filename: "frame00000001.jpg".to_string(),
+            raw_filename: Some("frame00000001_raw.jpg".to_string()),
+            timestamp_unix_ns: 1_700_000_000_000_000_000,
+            width: 640,
+            height: 360,
+            detections: vec![detection("person", 0, 0.9)],
+        });
+        handle.submit(&DaemonEvent::FrameSaved {
+            camera_id: "cam0".to_string(),
+            filename: "frame00000002.jpg".to_string(),
+            raw_filename: None,
+            timestamp_unix_ns: 1_700_000_001_000_000_000,
+            width: 640,
+            height: 360,
+            detections: Vec::new(),
+        });
+        handle.submit(&DaemonEvent::FramePruned {
+            camera_id: "cam0".to_string(),
+            filename: "frame00000001.jpg".to_string(),
+        });
+        service.stop();
+        let counters = handle.counters();
+        assert_eq!(counters.queued, 3);
+        assert_eq!(counters.dropped_total, 0);
+        assert_eq!(counters.frames_indexed, 2);
+        assert_eq!(counters.detections_indexed, 1);
+        assert_eq!(counters.frames_removed, 1);
+
+        let index = SqliteIndex::open(&path).unwrap();
+        let frames = index.frames().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].filename, "frame00000002.jpg");
+        assert_eq!(frames[0].detections.len(), 0);
+    }
+
+    #[test]
+    fn full_index_queue_drops_without_blocking_and_counts_drops() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.sqlite3");
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let counters = Arc::new(CounterInner::default());
+        let handle = IndexHandle { sender, counters };
+        let frame = indexed_frame("frame00000001.jpg", 1);
+        let command = || {
+            IndexCommand::RecordFrame(FrameInput {
+                camera_id: frame.camera_id.clone(),
+                filename: frame.filename.clone(),
+                raw_filename: frame.raw_filename.clone(),
+                timestamp_unix_ns: frame.timestamp_unix_ns,
+                width: frame.width,
+                height: frame.height,
+                detections: frame.detections.clone(),
+            })
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(handle.try_send(command()), Ok(()));
+        assert_eq!(handle.try_send(command()), Err(EventSendError::Full));
+        assert_eq!(handle.try_send(command()), Err(EventSendError::Full));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let snapshot = handle.counters();
+        assert_eq!(snapshot.queued, 1);
+        assert_eq!(snapshot.dropped_full, 2);
+        assert_eq!(snapshot.dropped_total, 2);
+        drop(receiver);
+        assert_eq!(
+            handle.try_send(command()),
+            Err(EventSendError::Disconnected)
+        );
+        assert_eq!(handle.counters().dropped_disconnected, 1);
+        let _ = path;
+    }
+}

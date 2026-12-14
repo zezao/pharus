@@ -14,8 +14,9 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 2. Demo/GIF polish (G2); the CI asset cache (G1) is done.
 3. Observability: structured metadata (B1), Rust detection decoding (C1),
    label filters (A4), raw frames (A6), per-camera statistics (B2), typed
-   events (B3), and the Prometheus metrics endpoint (B4) are done.
-4. Recording (D1) and everything on top of detection (C, E).
+   events (B3), the Prometheus metrics endpoint (B4), and the SQLite index (E1)
+   are done.
+4. Recording (D1) and the remaining detection/application features (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
 
@@ -63,7 +64,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 | # | Item | Why later | Native hint |
 |---|---|---|---|
-| E1 | SQLite index of detections and files | Needs B1 | Rust, from the event stream (B3) |
+| E1 | SQLite index of detections and files | **Done, optional:** `[index] enabled = false` by default, `path = "pharus-index.sqlite3"` | `src/index.rs` consumes `FrameSaved`/`FramePruned` events from the typed stream through a second bounded non-blocking queue into a dedicated `rusqlite` writer thread. Stores frames (camera, filename, optional raw sibling, UTC time, dimensions) and per-detection label/class/score/boxes; idempotent duplicates, persists across restarts, prunes rows with caps/retention, and works without metadata sidecars. Requires a supported Rust decoder mode and fails startup clearly on path/schema errors. See [ADR 0011](adr/0011-sqlite-index.md) |
 | E2 | MQTT | Needs B3 | A consumer of the event stream |
 | E3 | HTTP API | Needs E1 | Rust, for example with Axum |
 | E4 | Web UI | Needs E3 | Separate front end |

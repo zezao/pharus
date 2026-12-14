@@ -391,6 +391,48 @@ the stack with:
 docker compose -f docker-compose.observability.yml down
 ```
 
+### Optional SQLite index
+
+The optional E1 index records saved frames and decoded detections for queries
+without scanning JPEGs or JSON sidecars. It is disabled by default and creates
+no database unless enabled:
+
+```toml
+[index]
+enabled = true
+path = "pharus-index.sqlite3"   # parent directories are created when needed
+```
+
+The index requires one of the supported Rust detector decoder modes
+(`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, or `yolov10`). It works with
+`output.metadata = false` and writes no sidecars; when metadata is also on, the
+indexed detections match the sidecar detections. Frames and optional raw
+siblings are stored in `frames`, and their detections in `detections`
+(`label`, `class_id`, `score`, pixel box, and normalized box). Rows persist
+across daemon restarts and duplicate `(camera_id, filename)` inserts are
+ignored.
+
+The daemon's event consumer forwards `FrameSaved` and `FramePruned` events to a
+separate bounded 256-event index queue with non-blocking `try_send`; a dedicated
+`pharus-index` thread owns the SQLite connection. A full queue or disconnected
+worker counts drops instead of blocking cameras. With indexing enabled, counter
+mode adds sink completion messages, omits native `max-files` so supervisor
+pruning emits `FramePruned`, and removes the corresponding rows when caps or
+retention prune files. Label-filtered-out frames are not indexed. If
+`supervision.stats_interval_seconds = 0`, stats logs stay disabled while the
+detection collector and completion messages needed by the index remain active.
+An unusable path, a corrupt database, or an unsupported schema version fails
+startup with the path in the error. Query the index with any SQLite client:
+
+```bash
+sqlite3 pharus-index.sqlite3 \
+  "SELECT camera_id, filename, timestamp FROM frames ORDER BY timestamp_unix_ns DESC LIMIT 10;"
+sqlite3 pharus-index.sqlite3 \
+  "SELECT f.camera_id, f.filename, d.label, d.score FROM detections d JOIN frames f ON f.id = d.frame_id WHERE d.label = 'person' ORDER BY f.timestamp_unix_ns DESC LIMIT 10;"
+```
+
+See [ADR 0011](adr/0011-sqlite-index.md) for the schema and tradeoffs.
+
 ## 8. Verification
 
 Run these sequentially. Do not run the Pharus Coral tests and the NNStreamer
@@ -408,9 +450,9 @@ meson test -C /path/to/nnstreamer/build \
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
 the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
 The NNStreamer USB tests skip cleanly when no Coral is present. Statistics,
-events, and metrics integration tests use the same CPU model and NNStreamer skip
-guards; unit tests for config, events, and Prometheus formatting run without
-NNStreamer or hardware.
+events, metrics, and SQLite index integration tests use the same CPU model and
+NNStreamer skip guards; unit tests for config, events, Prometheus formatting,
+and SQLite storage/queue behavior run without NNStreamer or hardware.
 The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper
 build, and `cargo test` on Ubuntu. It downloads the public CPU model and
 generates small synthetic MP4 clips with `scripts/prepare-test-assets`, then
@@ -475,3 +517,10 @@ Coral tests stay disabled in CI.
   snapshots correct per-camera totals. Plain counter mode updates saved counts
   at the metrics sampling interval (~1 s). Counters reset when the daemon
   process restarts. See [ADR 0010](adr/0010-events-and-metrics.md).
+- **The SQLite index fails to start or has gaps.** The index is off unless
+  `[index] enabled = true`; an unusable path, a directory path, a corrupt
+  database, or an unsupported schema version fails startup with the path in the
+  error. The detector decoder mode must be supported. Index rows cover frames
+  saved while indexing was enabled (older sidecars are not backfilled), and
+  queue backpressure can drop index events rather than blocking cameras. See
+  [ADR 0011](adr/0011-sqlite-index.md).

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::metadata::Detection;
 use crate::stats::CameraStats;
 
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -41,6 +42,14 @@ pub enum DaemonEvent {
         camera_id: String,
         filename: String,
         raw_filename: Option<String>,
+        timestamp_unix_ns: u64,
+        width: u32,
+        height: u32,
+        detections: Vec<Detection>,
+    },
+    FramePruned {
+        camera_id: String,
+        filename: String,
     },
     FrameRejected {
         camera_id: String,
@@ -271,6 +280,14 @@ mod tests {
                 camera_id: "cam0".to_string(),
                 filename: "frame00000001.jpg".to_string(),
                 raw_filename: Some("frame00000001_raw.jpg".to_string()),
+                timestamp_unix_ns: 1_700_000_000_000_000_000,
+                width: 640,
+                height: 360,
+                detections: Vec::new(),
+            },
+            DaemonEvent::FramePruned {
+                camera_id: "cam0".to_string(),
+                filename: "frame00000001.jpg".to_string(),
             },
             DaemonEvent::FrameRejected {
                 camera_id: "cam0".to_string(),

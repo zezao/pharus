@@ -85,6 +85,24 @@ pub fn render_pipeline_with_stats(
     pipeline_config: &PipelineConfig,
     stats_enabled: bool,
 ) -> Result<String> {
+    render_pipeline_with_features(
+        detector,
+        camera,
+        output,
+        pipeline_config,
+        stats_enabled,
+        false,
+    )
+}
+
+pub fn render_pipeline_with_features(
+    detector: &ResolvedDetector,
+    camera: &CameraConfig,
+    output: &OutputSpec,
+    pipeline_config: &PipelineConfig,
+    stats_enabled: bool,
+    index_enabled: bool,
+) -> Result<String> {
     let uri = quote_gst(&camera.uri);
     let caps = quote_gst("video/x-raw");
     let model = quote_gst(&detector.model.to_string_lossy());
@@ -94,7 +112,8 @@ pub fn render_pipeline_with_stats(
     let camera_dir = output.root.join(&camera.id);
     let label_filter = !output.label_filter.is_empty();
     let stats_detections = stats_enabled && crate::metadata::supports_detection_decoder(detector);
-    let needs_detections = output.metadata || label_filter || stats_detections;
+    let index_detections = index_enabled && crate::metadata::supports_detection_decoder(detector);
+    let needs_detections = output.metadata || label_filter || stats_detections || index_detections;
     let latency = if stats_enabled { " latency=1" } else { "" };
     let sink_name = if stats_enabled {
         " name=frame_sink"
@@ -107,17 +126,21 @@ pub fn render_pipeline_with_stats(
         ""
     };
     let staging = output.naming == NamingMode::Timestamp || label_filter || output.raw_frames;
-    let max_files = output
-        .max_files
-        .map(|files| format!(" max-files={files}"))
-        .unwrap_or_default();
+    let max_files = if index_enabled {
+        String::new()
+    } else {
+        output
+            .max_files
+            .map(|files| format!(" max-files={files}"))
+            .unwrap_or_default()
+    };
     let (location, sink_options) = if staging {
         (
             quote_gst(&camera_dir.join("frame_pending%08d.jpg").to_string_lossy()),
             " index=1 post-messages=true".to_string(),
         )
     } else {
-        let post_messages = if output.metadata {
+        let post_messages = if output.metadata || index_enabled {
             " post-messages=true"
         } else {
             ""
@@ -892,13 +915,22 @@ pub fn prune_camera_dir(
     retention_days: Option<u32>,
     now: SystemTime,
 ) -> Result<usize> {
+    Ok(prune_camera_dir_collect(camera_dir, max_files, retention_days, now)?.len())
+}
+
+pub fn prune_camera_dir_collect(
+    camera_dir: &Path,
+    max_files: Option<u32>,
+    retention_days: Option<u32>,
+    now: SystemTime,
+) -> Result<Vec<PathBuf>> {
     if max_files.is_none() && retention_days.is_none() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let entries = match fs::read_dir(camera_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(error).with_context(|| format!("cannot read {}", camera_dir.display()))
         }
@@ -989,13 +1021,13 @@ pub fn prune_camera_dir(
         }
     }
 
-    let mut deleted = 0;
+    let mut removed = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
         if !remove[index] {
             continue;
         }
         match fs::remove_file(&frame.path) {
-            Ok(()) => deleted += 1,
+            Ok(()) => removed.push(frame.path.clone()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error)
@@ -1014,7 +1046,7 @@ pub fn prune_camera_dir(
             remove_sidecar_if_file(raw)?;
         }
     }
-    Ok(deleted)
+    Ok(removed)
 }
 
 fn remove_sidecar_if_file(frame: &Path) -> Result<()> {
@@ -1309,6 +1341,47 @@ mod tests {
         assert!(!pipeline.contains("post-messages"));
         assert!(!pipeline.contains("shared-tensor-filter-key=\"pharus-detector\" latency=1"));
         assert!(!pipeline.contains("frame_sink"));
+    }
+
+    #[test]
+    fn index_enables_detection_events_and_supervisor_pruning_without_changing_counter_output() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.max_files = Some(250);
+        let indexed = render_pipeline_with_features(
+            &detector,
+            &camera(),
+            &output,
+            &PipelineConfig::default(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(indexed.matches("appsink name=metadata_sink").count(), 1);
+        assert!(indexed.contains(
+            "location=\"/tmp/detections with space/cam0/frame%08d.jpg\" \
+             index=7 post-messages=true"
+        ));
+        assert!(!indexed.contains("max-files=250"));
+        assert!(!indexed.contains("frame_pending"));
+        assert!(!indexed.contains("shared-tensor-filter-key=\"pharus-detector\" latency=1"));
+        assert!(!indexed.contains("name=frame_sink"));
+
+        let background = render_pipeline_with_features(
+            &detector,
+            &camera(),
+            &output,
+            &PipelineConfig::default(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(background.matches("appsink metadata_sink").count(), 0);
+        assert_eq!(background.matches("appsink name=metadata_sink").count(), 1);
+        assert!(background.contains("shared-tensor-filter-key=\"pharus-detector\" latency=1"));
+        assert!(background.contains("name=frame_sink"));
+        assert!(background.contains("post-messages=true"));
+        assert!(!background.contains("max-files=250"));
     }
 
     #[test]

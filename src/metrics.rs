@@ -155,6 +155,7 @@ impl MetricsStore {
                 let camera = data.cameras.entry(camera_id).or_default();
                 camera.stats.saved = camera.stats.saved.saturating_add(1);
             }
+            DaemonEvent::FramePruned { .. } => {}
             DaemonEvent::FrameRejected { camera_id, .. } => {
                 let camera = data.cameras.entry(camera_id).or_default();
                 camera.stats.rejected = camera.stats.rejected.saturating_add(1);
@@ -890,6 +891,10 @@ mod tests {
             camera_id: "cam0".to_string(),
             filename: "frame00000001.jpg".to_string(),
             raw_filename: None,
+            timestamp_unix_ns: 1_700_000_000_000_000_000,
+            width: 640,
+            height: 360,
+            detections: Vec::new(),
         });
         store.apply(DaemonEvent::FrameRejected {
             camera_id: "cam0".to_string(),

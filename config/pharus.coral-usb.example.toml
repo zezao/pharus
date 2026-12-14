@@ -49,6 +49,10 @@ enabled = false               # optional Prometheus-style GET /metrics; no socke
 bind = "127.0.0.1:9100"       # loopback IP:PORT by default
 event_queue_capacity = 256    # bounded daemon event channel; drops are counted
 
+[index]
+enabled = false               # optional SQLite index of saved frames and detections
+path = "pharus-index.sqlite3" # database file; created only when enabled
+
 [pipeline]
 compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves
 

@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
-- Related ADRs: [ADR 0009](0009-camera-statistics.md), [ADR 0010](0010-events-and-metrics.md)
+- Related ADRs: [ADR 0009](0009-camera-statistics.md), [ADR 0010](0010-events-and-metrics.md), [ADR 0011](0011-sqlite-index.md)
 
 ## Context
 
@@ -55,6 +55,10 @@ nothing else.
   order and serves in-memory metrics state. The optional HTTP metrics listener
   uses its own thread and bounded per-connection workers, never the camera
   supervisor or a streaming callback ([ADR 0010](0010-events-and-metrics.md)).
+- The optional SQLite index forwards index-relevant events from the event
+  consumer through a second bounded non-blocking `sync_channel`; a dedicated
+  `pharus-index` thread owns the database and drains on shutdown. Camera
+  supervisors never touch SQLite ([ADR 0011](0011-sqlite-index.md)).
 - Logging uses the existing `pharus[<camera>]:` stderr lines for lifecycle and
   stats. Events do not add per-frame logging.
 - Startup failures that retrying cannot fix (for example the detector cannot be
@@ -117,5 +121,8 @@ Deferred. It adds IPC and deployment work that Phase 1 does not need.
 - Done: B3/B4 add a typed bounded non-blocking event channel and an optional
   Prometheus metrics endpoint while keeping media callbacks non-blocking
   ([ADR 0010](0010-events-and-metrics.md)).
+- Done: the optional SQLite index consumes the typed event stream on a
+  dedicated bounded writer thread without touching media callbacks
+  ([ADR 0011](0011-sqlite-index.md)).
 - Future application-layer consumers can reuse the event channel on separate
   threads; keep the supervisor's non-blocking rule for any new producer.

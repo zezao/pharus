@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 12)
+- Status: Accepted (revision 13)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -14,6 +14,7 @@
   - [ADR 0008](../adr/0008-raw-frames.md)
   - [ADR 0009](../adr/0009-camera-statistics.md)
   - [ADR 0010](../adr/0010-events-and-metrics.md)
+  - [ADR 0011](../adr/0011-sqlite-index.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -37,8 +38,9 @@ Three rules shape the design:
    [ADR 0007](../adr/0007-label-filters.md),
    [ADR 0009](../adr/0009-camera-statistics.md)). Optional observability
    outside the media path publishes typed events on a bounded non-blocking
-   channel and serves a small Prometheus endpoint
-   ([ADR 0010](../adr/0010-events-and-metrics.md)).
+   channel, serves a small Prometheus endpoint, and can consume those events in
+   an optional SQLite index ([ADR 0010](../adr/0010-events-and-metrics.md),
+   [ADR 0011](../adr/0011-sqlite-index.md)).
 2. **Finish a thin slice.** One camera end to end, then many. A demoable result
    beats an ambitious design.
 3. **Runnable by a stranger.** Someone with no camera and no Coral can run
@@ -69,8 +71,9 @@ Anything not in this document is in the [roadmap](../roadmap.md).
   saved/rejected frames, detections, inference latency, queue depth, and
   pruning, without per-frame logging.
 - Optionally publish typed daemon events through a bounded non-blocking channel
-  with explicit drop accounting, and optionally expose per-camera B2 counters
-  and health metrics in Prometheus text format.
+  with explicit drop accounting, optionally expose per-camera B2 counters
+  and health metrics in Prometheus text format, and optionally record saved
+  frames and their decoded detections in a SQLite index.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -81,11 +84,11 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 
 Everything below is deferred to the [roadmap](../roadmap.md):
 
-- Downstream application consumers (SQLite index, MQTT, HTTP API, web UI)
-  beyond the optional typed event channel and the read-only metrics endpoint.
+- Downstream application consumers beyond the optional typed event channel,
+  read-only metrics endpoint, and SQLite index: MQTT, HTTP query API, web UI,
+  Home Assistant.
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
-- MQTT, HTTP API, web UI, Home Assistant.
 - Multiple detectors, other accelerators, hardware decoding.
 - Custom GStreamer plugins.
 - Runtime add/remove of cameras and config reload.
@@ -96,9 +99,11 @@ available as settings. Counter names remain the default, and the cooldown, disk
 safeguards, metadata, label filtering, and raw frames stay off until configured.
 Periodic per-camera statistics logs are on by default every 60 seconds (and on
 stop/restart); `supervision.stats_interval_seconds = 0` disables them (B2). The
-optional metadata/label filter/statistics path is the one place Rust decodes
-detector tensors (C1/B1/A4/B2); the native chain still draws boxes, gates,
-encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
+optional metadata/label filter/statistics/index path is the one place Rust
+decodes detector tensors (C1/B1/A4/B2/E1); the native chain still draws boxes,
+gates, encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
+The optional SQLite index is off by default and consumes the typed event stream
+on a dedicated bounded writer thread.
 
 ## 3. Decisions at a Glance
 
@@ -111,6 +116,7 @@ encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
 | D8 | Optional raw frames saved next to annotated frames through native mux/demux branches and paired staging | [ADR 0008](../adr/0008-raw-frames.md) | Accepted |
 | D9 | Periodic and on-stop per-camera statistics from native counters plus supervisor event counts, reusing the detection appsink | [ADR 0009](../adr/0009-camera-statistics.md) | Accepted |
 | D10 | Typed daemon events on a bounded non-blocking channel plus an optional loopback-default Prometheus metrics endpoint | [ADR 0010](../adr/0010-events-and-metrics.md) | Accepted |
+| D11 | Optional SQLite index of saved frames and detections fed by the typed event stream through a bounded writer queue | [ADR 0011](../adr/0011-sqlite-index.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -138,6 +144,7 @@ encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
 | Optional raw frame branch and pair finalization | Native source branch, `tensor_mux`/`tensor_demux`, second `jpegenc`/`multifilesink`; Rust pairs PTS completion messages and renames/discards annotated+raw together |
 | Per-camera statistics | Native `videorate` in/out/drop, queue levels, `tensor_filter latency=1`, `multifilesink` stats; Rust supervisor samples properties, counts finalized/rejected/pruned frames, and reuses the appsink decoder for detection counts |
 | Daemon events and metrics | Camera supervisors call non-blocking `try_send` into a bounded `sync_channel`; a consumer thread updates in-memory metrics state; an optional `TcpListener` thread serves `GET /metrics` in Prometheus text format without touching camera pipelines |
+| Optional SQLite index | Event consumer forwards `FrameSaved`/`FramePruned` events with non-blocking `try_send` to a bounded queue; a dedicated `pharus-index` thread owns `rusqlite` and writes saved frames/detections/removals |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -169,10 +176,12 @@ encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
  │  │                          tensor_decoder ─► jpegenc ─► multifilesink  │
   │  │   det. ─► appsink metadata_sink (metadata, label filter, or stats)    │
   │  │   filtered modes stage frame_pending names; supervisor keeps/discards │
-  │  │   optional raw branch pairs <stem>_raw.jpg with annotated frames     │
-  │  │   supervisor logs periodic native+event per-camera stats             │
+ │  │   optional raw branch pairs <stem>_raw.jpg with annotated frames     │
+ │  │   supervisor logs periodic native+event per-camera stats             │
  │  └───────────────────────────────────────────────┘                      │
  │                                                                         │
+ │  bounded event channel ─► metrics consumer + optional bounded index     │
+ │                                              queue ─► SQLite writer thread│
  │  All tensor_filter elements target the same model and share the Coral.  │
  └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -371,9 +380,10 @@ in a path or URI.
   pending files and the supervisor pairs/finalizes or discards them together
   (section 7.3). See [ADR 0008](../adr/0008-raw-frames.md).
 - **Optional detection branch.** When `output.metadata = true`,
-  `output.label_filter` is non-empty, or statistics are enabled with a supported
-  Rust decoder mode, `det.` also feeds a leaky queue and
-  `appsink name=metadata_sink` (one branch even if several are enabled). The
+  `output.label_filter` is non-empty, statistics are enabled with a supported
+  Rust decoder mode, or `index.enabled = true` with a supported decoder, `det.`
+  also feeds a leaky queue and `appsink name=metadata_sink` (one branch even if
+  several are enabled). The
   camera supervisor drains samples from it without streaming-thread callbacks,
   copies the small detector output tensors into Rust (four float tensors for
   SSD, one for YOLO), and decodes labels/classes, scores, and boxes. Detection
@@ -382,18 +392,29 @@ in a path or URI.
   detections and either writes a JSON sidecar next to the final JPEG, keeps a
   label-matching staged frame and renames it, or removes a rejected staged
   frame. Statistics reuse the same decoded samples to count detections without
-  writing sidecars unless `output.metadata` is enabled; unsupported decoder
-  modes skip this branch and log `detections=n/a`. Un-filtered counter mode
-  enables `post-messages=true` only when metadata is enabled. See sections 7,
-  7.1, and 7.4, [ADR 0006](../adr/0006-structured-detection-metadata.md),
-  [ADR 0007](../adr/0007-label-filters.md), and
-  [ADR 0009](../adr/0009-camera-statistics.md).
+  writing sidecars unless `output.metadata` is enabled; the optional SQLite
+  index reuses them to record detections without requiring sidecars.
+  Unsupported decoder modes skip this branch and log `detections=n/a` (index
+  enabled rejects unsupported modes at startup). Un-filtered counter mode
+  enables `post-messages=true` only when metadata or indexing is enabled. See
+  sections 7, 7.1, 7.4, and 7.6,
+  [ADR 0006](../adr/0006-structured-detection-metadata.md),
+  [ADR 0007](../adr/0007-label-filters.md),
+  [ADR 0009](../adr/0009-camera-statistics.md), and
+  [ADR 0011](../adr/0011-sqlite-index.md).
 - **Statistics properties.** With statistics enabled, `tensor_filter` sets
   `latency=1` and exposes its recent-10-inference average in microseconds via
   the `latency` property. The supervisor samples `videorate` in/out/drop
   counters, queue `current-level-buffers`, and `multifilesink` sink `stats`
   without adding streaming callbacks. See section 7.4 and
   [ADR 0009](../adr/0009-camera-statistics.md).
+- **Optional index events.** With `index.enabled = true`, counter mode adds
+  `post-messages=true` and omits sink `max-files` so the supervisor sees every
+  saved frame and every pruned file. `FrameSaved` events include completion
+  time, dimensions, optional raw filename, and decoded detections;
+  `FramePruned` events remove matching index rows. The media pipeline still
+  writes JPEGs natively. See section 7.6 and
+  [ADR 0011](../adr/0011-sqlite-index.md).
 - **Leaky queues** between stages drop the oldest frames when something is
   slow, so a slow detector never stalls decoding. Queue sizes are the POC's
   values scaled down. Memory is bounded: 30 frames of 1280x720 video is about
@@ -411,7 +432,8 @@ in a path or URI.
 | `threshold_percent` | `round(score_threshold * 100)` (for example `60`) |
 | `scores_index` | third number of `output_order` (`0:1:2:3` gives `2`; `3:2:1:0` gives `1`) |
 | `jpeg_quality`, `output_root`, `naming`, `metadata`, `label_filter`, `raw_frames` | output config |
-| `stats_latency` | ` latency=1` when `supervision.stats_interval_seconds > 0`, else empty; sink names and the stats detection appsink branch follow the same flag and Rust decoder availability |
+| `stats_latency` | ` latency=1` when `supervision.stats_interval_seconds > 0` or metrics are enabled, else empty; sink names and the stats detection appsink branch follow the same flag and Rust decoder availability |
+| `index_events` | when `index.enabled = true`, counter sinks get `post-messages=true` and omit `max-files`; the detection appsink branch is added even when stats logging is disabled |
 | `start_index` | counter mode: one more than the highest existing counter file number or counter sidecar number in the camera's directory, or `1` if there is none; also the next counter index used by supervisor finalization for label-filtered staged frames |
 | `file_pacing` | `identity sync=true ! ` when `uri` starts with `file://`, else empty |
 
@@ -724,6 +746,51 @@ totals. Metrics never change saved names, sidecars, label filters, raw pairing,
 cooldowns, caps, retention, or restart safety. Details and alternatives are in
 [ADR 0010](../adr/0010-events-and-metrics.md).
 
+### 7.6 Optional SQLite index
+
+`[index]` defaults to disabled and writes nothing:
+
+```toml
+[index]
+enabled = false                    # optional SQLite index; default false
+path = "pharus-index.sqlite3"      # created only when enabled
+```
+
+- With the default `enabled = false`, no database file is created and output,
+  logs, events, metrics, and pruning are unchanged. When enabled, the detector
+  decoder mode must be one of the Rust-supported modes; otherwise startup fails
+  clearly. `index.path` must be non-empty and not a directory; missing parent
+  directories are created. Open/schema failures fail startup with the path.
+- The event consumer forwards `FrameSaved` and `FramePruned` events to a
+  bounded index queue (capacity 256) with non-blocking `try_send`. Full or
+  disconnected submissions increment counters instead of blocking. A dedicated
+  `pharus-index` thread owns the `rusqlite::Connection`, applies events in order,
+  logs runtime errors, and drains/checkpoints on shutdown. Camera supervisors
+  never touch SQLite.
+- `FrameSaved` carries `camera_id`, final `filename`, optional `raw_filename`,
+  `timestamp_unix_ns`, `width`, `height`, and decoded `detections`;
+  `FramePruned` carries `camera_id` and removed `filename`. Prune events are
+  emitted at startup, periodic pruning, and stop only when indexing is enabled.
+  With indexing enabled, native `multifilesink max-files` is omitted so the
+  supervisor scan handles caps and emits prune events for every removed frame.
+- Indexing works without `output.metadata = true` and never writes sidecars;
+  metadata sidecars remain opt-in. Label-filter rejected frames, discarded
+  pending pairs, and failed renames are not indexed. An annotated/raw pair is
+  one row with `raw_filename`; pruning removes the row and its detections.
+- The SQLite schema (`user_version = 1`, WAL, foreign keys) has `frames` rows
+  keyed by unique `(camera_id, filename)` with timestamp in UTC string and
+  nanoseconds, dimensions, and optional raw filename, and `detections` rows
+  with `frame_id`, `label`, `class_id`, `score`, pixel box, and normalized box.
+  Inserts are transactional and idempotent on duplicate frame names; deleting a
+  frame cascades its detections. Rows persist across daemon restarts; only
+  frames saved while indexing is enabled are added (no sidecar backfill).
+- Enabling the index while `supervision.stats_interval_seconds = 0` keeps stats
+  log lines off, while enabling the detection collector and completion messages
+  the index needs. B2 log format, intervals, metrics semantics, naming,
+  sidecars, filters, raw pairing, cooldowns, caps, retention, and restart
+  safety remain unchanged. Details and alternatives are in
+  [ADR 0011](../adr/0011-sqlite-index.md).
+
 ## 8. Camera Lifecycle and Supervision
 
 Each camera has one supervisor thread (standard library threads, no async
@@ -755,16 +822,21 @@ loop:
 - Every state change (starting, streaming, restarting with the reason, stopped)
   is logged with the camera ID and published as a typed lifecycle event with
   non-blocking `try_send`. Periodic and final per-camera statistics lines use
-  the same prefix and also publish stats update/summary events. Events are
-  best-effort under backpressure; drops are counted rather than blocking.
+  the same prefix and also publish stats update/summary events. Saved frames
+  publish `FrameSaved` with completion time, dimensions, optional raw sibling,
+  and decoded detections; when indexing is enabled, supervisor pruning publishes
+  `FramePruned`. Events are best-effort under backpressure; drops are counted
+  rather than blocking.
 - The only streaming-thread callback is the `pad-added` closure that links the
   video pad. It only links pads. No callback touches the disk or blocks. The
   metadata `appsink` has no signal callback; the supervisor pulls samples and
   writes sidecars while it polls the bus. Timestamp renames happen there too.
   Statistics sample element properties and count supervisor events in the same
   thread, and publish typed events with non-blocking `try_send`. The optional
-  metrics HTTP listener and event consumer are separate threads and never enter
-  a media callback or block a supervisor.
+  metrics HTTP listener, event consumer, and SQLite index writer are separate
+  threads with bounded queues and never enter a media callback or block a
+  supervisor. The optional SQLite index runs on its own thread so disk writes
+  cannot delay the event consumer or camera threads.
 - If the detector cannot be opened at startup (for example the Coral is not
   found), Pharus exits with a non-zero status and a clear message instead of
   retrying forever.
@@ -810,6 +882,10 @@ stats_interval_seconds = 60    # periodic per-camera stats logs; 0 disables
 enabled = false              # Prometheus-style GET /metrics; default false
 bind = "127.0.0.1:9100"      # loopback IP:PORT by default
 event_queue_capacity = 256   # bounded daemon event channel; must be positive
+
+[index]
+enabled = false              # optional SQLite index of saved frames; default false
+path = "pharus-index.sqlite3" # database file; created only when enabled
 
 [[cameras]]
 id = "cam0"
@@ -857,6 +933,11 @@ Validation:
   `metrics.event_queue_capacity` defaults to 256 and must be positive; an
   enabled listener that cannot bind fails startup with the address in the
   error;
+- `index.enabled` defaults to `false` and `index.path` defaults to
+  `pharus-index.sqlite3`; the path must be non-empty and not a directory, and
+  an enabled database that cannot be opened/initialized or has an unsupported
+  schema version fails startup with the path; when enabled the detector decoder
+  mode must have a Rust metadata decoder;
 - `loop` is only allowed for `file://` URIs;
 - every URI and path inserted into the pipeline template is parse-safe or
   passed through the tested quoting helper.
@@ -954,6 +1035,15 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   restart accumulation, event drop/request/process metrics, valid
   `GET /metrics`, 404/405/400/431 handling, slow-client isolation, clear bind
   failure, and graceful listener/worker shutdown.
+- Index config/storage/service: `[index]` defaults disabled with the default
+  path, rejects empty/directory paths and bad types, validates the detector
+  decoder mode; schema creation/version checks, directory/corrupt database
+  setup errors, transactional frame+detection round-trip, idempotent duplicate
+  inserts, deletion cascades and raw filename matching, typed-event
+  consumption, bounded queue non-blocking drops, and graceful drain/checkpoint.
+- Pipeline index rendering: disabled renders unchanged; enabled adds one
+  detection appsink branch, counter `post-messages=true`, and omits native
+  `max-files` without changing counter locations, staging, or stats hooks.
 - Backoff schedule and reset.
 
 ### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
@@ -997,6 +1087,12 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   and fails fast with a clear error if its configured bind address is occupied.
 - A metrics-disabled config with a configured bind address never binds it and
   keeps files/logs unchanged.
+- An index-enabled CPU daemon records saved frames (and raw siblings when
+  enabled) with timestamps/dimensions/detections in SQLite across restarts,
+  writes no sidecars when metadata is off, matches sidecar detections when
+  metadata is on, removes rows for pruned frames under caps, keeps stats logs
+  suppressed when `stats_interval_seconds = 0`, and leaves no database when
+  disabled. An unusable index path fails startup with a clear path error.
 - A camera supervisor publishes ordered typed lifecycle, saved-frame, detection,
   stats-update, and final-summary events through the bounded channel.
 - The tiled display stays alive before cameras start with two inter-video
@@ -1021,10 +1117,10 @@ instructions, final example configs, and README are in place. The demo media
 stays local because large assets are not committed. Optional structured
 detection metadata (roadmap C1/B1), label filters (roadmap A4), raw frames
 (roadmap A6), per-camera statistics (roadmap B2), typed events (roadmap B3),
-and the Prometheus metrics endpoint (roadmap B4) are implemented and
-documented; metadata, label filters, raw frames, and the metrics endpoint are
-opt-in output/observability features, while stats logs are on by default and
-can be disabled with `supervision.stats_interval_seconds = 0`.
+the Prometheus metrics endpoint (roadmap B4), and the SQLite index (roadmap E1)
+are implemented and documented; metadata, label filters, raw frames, metrics,
+and the SQLite index are opt-in features, while stats logs are on by default
+and can be disabled with `supervision.stats_interval_seconds = 0`.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -1116,6 +1212,15 @@ can be disabled with `supervision.stats_interval_seconds = 0`.
     (GET only, no TLS/auth/keep-alive) and isolates slow/malformed clients with
     per-connection timeouts and bounded workers. See
     [ADR 0010](../adr/0010-events-and-metrics.md).
+8g. **SQLite index scope and backpressure.** The optional index requires a
+    supported Rust decoder mode and emits per-frame events in plain counter
+    mode only while enabled. Forwarding uses a bounded queue and non-blocking
+    `try_send`; full/disconnected drops are counted, so long disk stalls can
+    leave index gaps. Rows cover frames saved while indexing is enabled (no
+    sidecar backfill), persist across restarts with idempotent duplicates, and
+    prune events remove rows for files deleted by caps/retention. Native
+    `max-files` is omitted while indexing so the supervisor tracks removals.
+    See [ADR 0011](../adr/0011-sqlite-index.md).
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.
@@ -1149,6 +1254,11 @@ can be disabled with `supervision.stats_interval_seconds = 0`.
 - **Fix the Python POC.** The smallest fix for the bug, but this project's goals
   include Rust, a clean architecture, and a portfolio-quality result.
 - **One pipeline for all cameras.** Kept as the fallback (D5b).
+- **SQLite index from sidecars on demand.** Scanning JSON sidecars for each
+  query requires `output.metadata = true` and does not cover frames saved
+  without sidecars or deleted by pruning. The adopted design consumes typed
+  events on a dedicated bounded writer thread and keeps metadata sidecars
+  opt-in ([ADR 0011](../adr/0011-sqlite-index.md)).
 - **Rust-native inference without NNStreamer** (TFLite bindings with the
   EdgeTPU delegate). A last resort if both topologies fail. Not planned.
 

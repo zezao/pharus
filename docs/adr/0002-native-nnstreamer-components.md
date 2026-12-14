@@ -51,6 +51,7 @@ frames, encodes, and writes the JPEG.
 | Optional structured metadata and label filters | `appsink` on `det.` + Rust tensor decoding; JPEGs stay native ([ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)) |
 | Optional raw frames | Source branch before overlay + `tensor_mux`/`tensor_demux` + second native `jpegenc`/`multifilesink` ([ADR 0008](0008-raw-frames.md)) |
 | Per-camera statistics | Native `videorate` counters, queue levels, `tensor_filter latency=1`, `multifilesink` stats; appsink tensor decoding only for detection counts ([ADR 0009](0009-camera-statistics.md)) |
+| Optional SQLite index | Off the media path: supervisor events carry finalized filenames and decoded detections to a bounded writer thread; pipelines only add completion messages and the existing detection appsink when enabled ([ADR 0011](0011-sqlite-index.md)) |
 
 The chain is taken from the Python POC, with these changes:
 
@@ -159,3 +160,5 @@ now implemented as a second native branch ([ADR 0008](0008-raw-frames.md)).
 - Done: typed events and the optional Prometheus endpoint observe supervisor and
   B2 counters off the media path without adding streaming callbacks
   ([ADR 0010](0010-events-and-metrics.md)).
+- Done: the optional SQLite index consumes the typed event stream off the media
+  path on a separate bounded writer thread ([ADR 0011](0011-sqlite-index.md)).

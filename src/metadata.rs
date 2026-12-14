@@ -218,6 +218,10 @@ pub fn validate_label_filter_detector(detector: &ResolvedDetector) -> Result<()>
     validate_detector_decoder_for(detector, "output.label_filter")
 }
 
+pub fn validate_index_detector(detector: &ResolvedDetector) -> Result<()> {
+    validate_detector_decoder_for(detector, "index.enabled")
+}
+
 #[derive(Debug, Clone)]
 pub struct LabelFilter {
     allowed_class_ids: HashSet<u32>,
@@ -1220,6 +1224,19 @@ mod tests {
         let error = LabelFilter::resolve(&detector, &["person".to_string()]).unwrap_err();
         assert!(
             error.to_string().contains("output.label_filter"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn index_validation_accepts_supported_decoders_and_rejects_others() {
+        let mut detector = detector("mobilenet-ssd-postprocess", "0:1:2:3,60", 0.6);
+        validate_index_detector(&detector).unwrap();
+        detector.decoder_mode = "image_labeling".to_string();
+        let error = validate_index_detector(&detector).unwrap_err();
+        assert!(error.to_string().contains("index.enabled"), "{error:#}");
+        assert!(
+            error.to_string().contains("mobilenet-ssd-postprocess"),
             "{error:#}"
         );
     }

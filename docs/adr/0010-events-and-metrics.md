@@ -60,7 +60,8 @@ event_queue_capacity = 256   # bounded daemon event channel
 |---|---|
 | `CameraState { camera_id, state, reason }` | Lifecycle transitions: `Starting`, `Streaming`, `Restarting`, `Stopped` |
 | `Error { camera_id, message }` | Camera or process errors |
-| `FrameSaved { camera_id, filename, raw_filename }` | A logical frame was finalized (raw sibling recorded when present) |
+| `FrameSaved { camera_id, filename, raw_filename, timestamp_unix_ns, width, height, detections }` | A logical frame was finalized (raw sibling, completion time, dimensions, and decoded detections recorded when available) |
+| `FramePruned { camera_id, filename }` | A frame was removed by caps or retention while indexing is enabled |
 | `FrameRejected { camera_id, reason }` | Label-filter rejection, discarded pending frame, or failed rename finalization |
 | `DetectionUpdate { camera_id, detections }` | Cumulative decoded detection count update |
 | `StatsUpdate { camera_id, stats }` | Cumulative B2 `CameraStats` snapshot |
@@ -222,7 +223,11 @@ binding another address is a deliberate config choice.
   with drop accounting, ordered consumer shutdown, Prometheus formatting and
   escaping, endpoint route/method/error handling, slow-client isolation, bind
   failure fail-fast, and shell-level daemon lifecycle coverage.
-- Future consumers (E1 SQLite index, E2 MQTT) can subscribe to the same
+- Done: the E1 SQLite index consumes `FrameSaved`/`FramePruned` events through
+  the bounded event stream into a separate bounded writer queue and thread
+  ([ADR 0011](0011-sqlite-index.md)); its default is off and existing event
+  drop/ordering semantics are unchanged.
+- Future consumers (E2 MQTT) can subscribe to the same
   `EventPublisher`/`EventReceiver` path; no media pipeline change is required.
 - Add new B2 fields to both `CameraStats::format_log` and
   `format_prometheus` when statistics expand, and keep optional series omitted

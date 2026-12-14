@@ -154,6 +154,43 @@ impl OutputConfig {
 pub const DEFAULT_STATS_INTERVAL_SECONDS: u64 = 60;
 pub const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9100";
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
+pub const DEFAULT_INDEX_PATH: &str = "pharus-index.sqlite3";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IndexConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_index_path")]
+    pub path: PathBuf,
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_index_path(),
+        }
+    }
+}
+
+impl IndexConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.path.as_os_str().is_empty() {
+            bail!("index.path must not be empty");
+        }
+        if self.enabled && self.path.is_dir() {
+            bail!(
+                "index.path must be a SQLite file path, got a directory: {}",
+                self.path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn default_index_path() -> PathBuf {
+    PathBuf::from(DEFAULT_INDEX_PATH)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MetricsConfig {
@@ -266,6 +303,8 @@ pub struct Config {
     pub pipeline: PipelineConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub index: IndexConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -283,6 +322,7 @@ impl Config {
         self.detector.validate()?;
         self.output.validate()?;
         self.metrics.validate()?;
+        self.index.validate()?;
         if self.cameras.is_empty() {
             bail!("at least one camera is required");
         }
@@ -569,7 +609,45 @@ mod tests {
     }
 
     #[test]
-    fn full_config_without_metrics_uses_defaults_and_validates_metrics_section() {
+    fn index_defaults_to_disabled_with_a_default_path() {
+        let index: IndexConfig = toml::from_str("").unwrap();
+        assert!(!index.enabled);
+        assert_eq!(index.path, PathBuf::from(DEFAULT_INDEX_PATH));
+        index.validate().unwrap();
+        let defaults = IndexConfig::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.path, PathBuf::from(DEFAULT_INDEX_PATH));
+        defaults.validate().unwrap();
+    }
+
+    #[test]
+    fn index_config_parses_and_validates_path_and_types() {
+        let custom: IndexConfig =
+            toml::from_str("enabled = true\npath = \"/tmp/state/pharus.db\"\n").unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.path, PathBuf::from("/tmp/state/pharus.db"));
+        custom.validate().unwrap();
+
+        let empty = IndexConfig {
+            enabled: true,
+            path: PathBuf::new(),
+        };
+        assert!(empty.validate().is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let directory_path = IndexConfig {
+            enabled: true,
+            path: directory.path().to_path_buf(),
+        };
+        let error = directory_path.validate().unwrap_err();
+        assert!(error.to_string().contains("directory"), "{error:#}");
+
+        let bad_type: Result<IndexConfig, _> = toml::from_str("enabled = \"yes\"\n");
+        assert!(bad_type.is_err());
+    }
+
+    #[test]
+    fn full_config_without_index_or_metrics_uses_defaults_and_validates_sections() {
         let directory = tempfile::tempdir().unwrap();
         let model = directory.path().join("model.tflite");
         let labels = directory.path().join("labels.txt");
@@ -605,7 +683,20 @@ height = 240
         assert!(!config.metrics.enabled);
         assert_eq!(config.metrics.bind, "127.0.0.1:9100");
         assert_eq!(config.metrics.event_queue_capacity, 256);
+        assert!(!config.index.enabled);
+        assert_eq!(config.index.path, PathBuf::from(DEFAULT_INDEX_PATH));
         config.validate().unwrap();
+
+        let indexed: Config = toml::from_str(&base(
+            "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n",
+        ))
+        .unwrap();
+        assert!(indexed.index.enabled);
+        assert_eq!(
+            indexed.index.path,
+            PathBuf::from("/tmp/pharus-test-index.sqlite3")
+        );
+        indexed.validate().unwrap();
 
         let enabled: Config = toml::from_str(&base(
             "[metrics]\nenabled = true\nbind = \"127.0.0.1:0\"\nevent_queue_capacity = 8\n",

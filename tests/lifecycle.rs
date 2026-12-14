@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use pharus::{
     metadata_sidecar_path, parse_frame_name, parse_raw_frame_name, parse_timestamped_frame_name,
-    quote_gst, spawn_camera_with_options, CameraRuntimeOptions, CameraState, Config, DaemonEvent,
-    EventConsumer, PipelineConfig, PipelineRunner,
+    quote_gst, spawn_camera_with_options, BoxMetadata, CameraRuntimeOptions, CameraState, Config,
+    DaemonEvent, Detection, EventConsumer, IndexedFrame, NormalizedBox, PipelineConfig,
+    PipelineRunner, SqliteIndex,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -2434,4 +2435,394 @@ height = 240
             .any(|event| matches!(event, DaemonEvent::Error { .. })),
         "unexpected Error event: {events:?}"
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_index_lifecycle_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    database: &Path,
+    enabled: bool,
+    extra_output: &str,
+    stats_interval: u64,
+) {
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-index-lifecycle"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+{extra_output}
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = {stats_interval}
+
+[index]
+enabled = {enabled}
+path = "{}"
+
+[[cameras]]
+id = "indexed"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            database.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn index_records_saved_frames_without_sidecars_and_survives_restarts() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("index.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("indexed");
+    let database = directory.path().join("state/pharus.sqlite3");
+    let config = directory.path().join("index.toml");
+    write_index_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        &database,
+        true,
+        "",
+        0,
+    );
+
+    let stderr = run_daemon_capture_stderr(&config);
+    assert!(
+        stats_lines(&stderr, "indexed").is_empty(),
+        "stats logs were written while stats_interval_seconds was 0: {stderr}"
+    );
+    let jpegs = managed_jpegs(&camera_directory);
+    assert!(!jpegs.is_empty(), "the first run saved no frames");
+    assert!(
+        managed_sidecars(&camera_directory).is_empty(),
+        "the index wrote metadata sidecars while output.metadata was false"
+    );
+
+    let index = SqliteIndex::open(&database).unwrap();
+    let first_frames = index.frames().unwrap();
+    assert_eq!(first_frames.len(), jpegs.len());
+    for frame in &first_frames {
+        assert_eq!(frame.camera_id, "indexed");
+        assert!(jpegs.contains(&frame.filename), "{}", frame.filename);
+        assert_eq!(frame.raw_filename, None);
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 240);
+        assert!(frame.timestamp.ends_with('Z'), "{}", frame.timestamp);
+        assert!(frame.timestamp_unix_ns > 0);
+        assert!(camera_directory.join(&frame.filename).exists());
+    }
+    let first_names: HashSet<String> = first_frames
+        .iter()
+        .map(|frame| frame.filename.clone())
+        .collect();
+    drop(index);
+
+    run_daemon_to_exit(&config);
+    let index = SqliteIndex::open(&database).unwrap();
+    let all_frames = index.frames().unwrap();
+    assert!(
+        all_frames.len() > first_frames.len(),
+        "the restart did not add frames to the index"
+    );
+    let all_names: HashSet<&String> = all_frames.iter().map(|frame| &frame.filename).collect();
+    assert_eq!(all_names.len(), all_frames.len(), "duplicate filenames");
+    for name in &first_names {
+        assert!(all_names.contains(name), "the restart lost {name}");
+        assert!(
+            camera_directory.join(name).exists(),
+            "the restart deleted {name}"
+        );
+    }
+    assert!(all_frames
+        .windows(2)
+        .all(|pair| pair[0].timestamp_unix_ns <= pair[1].timestamp_unix_ns));
+}
+
+#[test]
+fn disabled_index_writes_no_database_and_keeps_output() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("disabled-index.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let database = directory.path().join("disabled.sqlite3");
+    let config = directory.path().join("disabled-index.toml");
+    write_index_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        &database,
+        false,
+        "",
+        60,
+    );
+
+    run_daemon_to_exit(&config);
+    assert!(!database.exists(), "a disabled index created a database");
+    let camera_directory = output_root.join("indexed");
+    assert!(!managed_jpegs(&camera_directory).is_empty());
+    assert!(managed_sidecars(&camera_directory).is_empty());
+}
+
+#[test]
+fn index_removes_rows_for_frames_pruned_by_caps() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("prune-index.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("indexed");
+    let database = directory.path().join("prune.sqlite3");
+    fs::create_dir_all(&camera_directory).unwrap();
+    for number in 1..=3 {
+        write_frame(&camera_directory, number);
+    }
+
+    let mut index = SqliteIndex::open(&database).unwrap();
+    for number in 1..=3 {
+        let filename = format!("frame{number:08}.jpg");
+        let timestamp_unix_ns = 1_700_000_000_000_000_000 + number * 1_000_000_000;
+        index
+            .record_frame(&IndexedFrame {
+                camera_id: "indexed".to_string(),
+                filename,
+                raw_filename: None,
+                timestamp_unix_ns,
+                timestamp: pharus::format_utc_timestamp(
+                    std::time::UNIX_EPOCH + Duration::from_nanos(timestamp_unix_ns),
+                ),
+                width: 320,
+                height: 240,
+                detections: vec![Detection {
+                    label: "seeded-label".to_string(),
+                    class_id: 0,
+                    score: 0.9,
+                    box_: BoxMetadata {
+                        x: 1,
+                        y: 2,
+                        width: 3,
+                        height: 4,
+                    },
+                    normalized_box: NormalizedBox {
+                        xmin: 0.1,
+                        ymin: 0.2,
+                        xmax: 0.3,
+                        ymax: 0.4,
+                    },
+                }],
+            })
+            .unwrap();
+    }
+    drop(index);
+
+    let config = directory.path().join("prune-index.toml");
+    write_index_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        &database,
+        true,
+        "max_files_per_camera = 1\n",
+        60,
+    );
+    run_daemon_to_exit(&config);
+
+    let index = SqliteIndex::open(&database).unwrap();
+    let frames = index.frames().unwrap();
+    assert_eq!(frames.len(), 1, "the cap did not prune indexed frames");
+    assert_eq!(frames[0].camera_id, "indexed");
+    assert!(
+        camera_directory.join(&frames[0].filename).exists(),
+        "the indexed frame is missing from disk"
+    );
+    for number in 1..=3 {
+        let seeded = format!("frame{number:08}.jpg");
+        assert!(
+            frames.iter().all(|frame| frame.filename != seeded),
+            "pruned seeded frame {seeded} remains in the index"
+        );
+    }
+    assert!(
+        frames
+            .iter()
+            .flat_map(|frame| &frame.detections)
+            .all(|detection| detection.label != "seeded-label"),
+        "pruned seeded detections remain in the index"
+    );
+}
+
+#[test]
+fn index_setup_failure_exits_fast_with_a_clear_error() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let blocker = directory.path().join("blocked");
+    fs::write(&blocker, b"not a directory").unwrap();
+    let database = blocker.join("pharus.sqlite3");
+    let config = directory.path().join("bad-index.toml");
+    write_index_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &directory.path().join("detections"),
+        Path::new("/does/not/matter.mp4"),
+        &database,
+        true,
+        "",
+        60,
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(30))
+        .expect("pharus did not fail fast when the SQLite index could not be opened");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(!status.success(), "pharus accepted an unusable index path");
+    assert!(stderr.contains("SQLite index"), "{stderr}");
+    assert!(stderr.contains(&database.display().to_string()), "{stderr}");
+}
+
+#[test]
+fn index_matches_detection_sidecars_and_raw_frames() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("raw-index.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("indexed");
+    let database = directory.path().join("raw-index.sqlite3");
+    let config = directory.path().join("raw-index.toml");
+    write_index_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        &database,
+        true,
+        "metadata = true\nraw_frames = true\n",
+        0,
+    );
+
+    run_daemon_to_exit(&config);
+    let index = SqliteIndex::open(&database).unwrap();
+    let frames = index.frames().unwrap();
+    assert!(!frames.is_empty());
+    assert_eq!(index.frame_count().unwrap() as usize, frames.len());
+    let total_detections: u64 = frames
+        .iter()
+        .map(|frame| frame.detections.len() as u64)
+        .sum();
+    assert_eq!(index.detection_count().unwrap(), total_detections);
+
+    for frame in &frames {
+        assert!(camera_directory.join(&frame.filename).exists());
+        let raw_filename = frame.raw_filename.as_deref().expect("missing raw filename");
+        assert!(raw_filename.ends_with("_raw.jpg"), "{raw_filename}");
+        assert!(camera_directory.join(raw_filename).exists());
+        let sidecar_text = fs::read_to_string(metadata_sidecar_path(
+            &camera_directory.join(&frame.filename),
+        ))
+        .unwrap();
+        let sidecar: serde_json::Value = serde_json::from_str(&sidecar_text).unwrap();
+        assert_eq!(sidecar["timestamp"], frame.timestamp);
+        assert_eq!(sidecar["timestamp_unix_ns"], frame.timestamp_unix_ns);
+        assert_eq!(sidecar["width"], frame.width);
+        assert_eq!(sidecar["height"], frame.height);
+        let sidecar_detections = sidecar["detections"].as_array().unwrap();
+        assert_eq!(sidecar_detections.len(), frame.detections.len());
+        for (stored, json) in frame.detections.iter().zip(sidecar_detections) {
+            assert_eq!(json["label"], stored.label);
+            assert_eq!(json["class_id"], stored.class_id);
+            assert_eq!(json["box"]["x"], stored.box_.x);
+            assert_eq!(json["box"]["y"], stored.box_.y);
+            assert_eq!(json["box"]["width"], stored.box_.width);
+            assert_eq!(json["box"]["height"], stored.box_.height);
+        }
+    }
 }

@@ -9,8 +9,9 @@ use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 
 use pharus::{
-    event_channel, spawn_camera_with_options, CameraRuntimeOptions, Config, DaemonEvent,
-    DisplayMode, DisplayPipeline, EventConsumer, MetricsServer, MetricsStore, PipelineEvent,
+    event_channel, spawn_camera_with_options_and_index, CameraRuntimeOptions, Config, DaemonEvent,
+    DisplayMode, DisplayPipeline, EventConsumer, IndexService, MetricsServer, MetricsStore,
+    PipelineEvent,
 };
 
 fn main() -> Result<()> {
@@ -44,9 +45,22 @@ fn main() -> Result<()> {
     if config.output.metadata {
         pharus::validate_metadata_detector(&detector)?;
     }
+    if config.index.enabled {
+        pharus::validate_index_detector(&detector)?;
+    }
     pharus::LabelFilter::resolve(&detector, &config.output.label_filter)?;
     fs::create_dir_all(&config.output.root)
         .with_context(|| format!("cannot create {}", config.output.root.display()))?;
+    let index_service = if config.index.enabled {
+        Some(IndexService::start(&config.index.path).with_context(|| {
+            format!(
+                "cannot start the SQLite index at {}",
+                config.index.path.display()
+            )
+        })?)
+    } else {
+        None
+    };
 
     let (events, receiver) = event_channel(config.metrics.event_queue_capacity);
     let metrics_store = MetricsStore::from_publisher(
@@ -67,7 +81,13 @@ fn main() -> Result<()> {
         None
     };
     let consumer_store = metrics_store.clone();
-    let event_consumer = EventConsumer::spawn(receiver, move |event| consumer_store.apply(event));
+    let consumer_index = index_service.as_ref().map(IndexService::handle);
+    let event_consumer = EventConsumer::spawn(receiver, move |event| {
+        if let Some(index) = consumer_index.as_ref() {
+            index.submit(&event);
+        }
+        consumer_store.apply(event);
+    });
 
     let mut output = config.output.clone();
     let mut display = if output.display {
@@ -100,7 +120,7 @@ fn main() -> Result<()> {
         .then(|| Duration::from_secs(config.supervision.stats_interval_seconds));
     let mut tasks = Vec::new();
     for camera in config.cameras.clone() {
-        tasks.push(spawn_camera_with_options(
+        tasks.push(spawn_camera_with_options_and_index(
             camera,
             Arc::clone(&detector),
             output.clone(),
@@ -112,6 +132,7 @@ fn main() -> Result<()> {
                 events: Some(events.clone()),
                 metrics_enabled: config.metrics.enabled,
             },
+            config.index.enabled,
         ));
     }
 
@@ -175,6 +196,9 @@ fn main() -> Result<()> {
         }
     }
     event_consumer.stop();
+    if let Some(index) = index_service {
+        index.stop();
+    }
     if let Some(display) = display.take() {
         display.stop();
     }

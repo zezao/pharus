@@ -21,9 +21,10 @@ use crate::metadata::{
 };
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
-    next_free_index, prune_camera_dir, remove_pending_frames, rename_to_counter,
+    next_free_index, prune_camera_dir_collect, remove_pending_frames, rename_to_counter,
     rename_to_counter_pair, rename_to_timestamped, rename_to_timestamped_pair,
-    render_pipeline_with_stats, saved_frame, DisplayTarget, OutputSpec, PipelineRunner,
+    render_pipeline_with_features, saved_frame, unix_time_ns, DisplayTarget, OutputSpec,
+    PipelineRunner,
 };
 use crate::stats::{CameraStats, StatsSample, StatsTracker};
 
@@ -102,6 +103,29 @@ pub fn spawn_camera_with_options(
     shutdown: Arc<AtomicBool>,
     options: CameraRuntimeOptions,
 ) -> CameraTask {
+    spawn_camera_with_options_and_index(
+        camera,
+        detector,
+        output,
+        pipeline_config,
+        stall_timeout,
+        shutdown,
+        options,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_camera_with_options_and_index(
+    camera: CameraConfig,
+    detector: Arc<ResolvedDetector>,
+    output: OutputConfig,
+    pipeline_config: PipelineConfig,
+    stall_timeout: Duration,
+    shutdown: Arc<AtomicBool>,
+    options: CameraRuntimeOptions,
+    index_enabled: bool,
+) -> CameraTask {
     let id = camera.id.clone();
     let handle = thread::Builder::new()
         .name(format!("pharus-{id}"))
@@ -115,6 +139,7 @@ pub fn spawn_camera_with_options(
                 &pipeline_config,
                 stall_timeout,
                 &options,
+                index_enabled,
                 &shutdown,
             ) {
                 let message = format!("{error:#}");
@@ -146,6 +171,7 @@ fn run_camera(
     pipeline_config: &PipelineConfig,
     stall_timeout: Duration,
     options: &CameraRuntimeOptions,
+    index_enabled: bool,
     shutdown: &AtomicBool,
 ) -> Result<()> {
     let mut backoff = INITIAL_BACKOFF;
@@ -181,18 +207,12 @@ fn run_camera(
                 );
             }
         }
-        let removed = prune_camera_dir(
-            &camera_dir,
-            output.max_files_per_camera,
-            output.retention_days,
-            SystemTime::now(),
-        )?;
+        let removed = prune_frames(camera, &camera_dir, output, events, index_enabled)?;
         if removed > 0 {
             stats.record_pruned(removed);
             if collect_stats {
                 publish_stats_update(events, &camera.id, stats.totals());
             }
-            eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id);
         }
         let start_index = next_free_index(&camera_dir)?;
         let display = if output.display {
@@ -215,12 +235,13 @@ fn run_camera(
             label_filter: output.label_filter.clone(),
             raw_frames: output.raw_frames,
         };
-        let description = render_pipeline_with_stats(
+        let description = render_pipeline_with_features(
             detector,
             camera,
             &output_spec,
             pipeline_config,
             collect_stats,
+            index_enabled,
         )?;
 
         match output.naming {
@@ -268,7 +289,7 @@ fn run_camera(
             }
         };
 
-        let needs_detections = output.metadata || label_filter.is_some();
+        let needs_detections = output.metadata || label_filter.is_some() || index_enabled;
         let collect_detections = needs_detections || (collect_stats && stats_detector_supported);
         let mut metadata = if collect_detections {
             match MetadataCollector::new(&runner, detector, camera) {
@@ -278,6 +299,12 @@ fn run_camera(
                         runner.stop();
                         return Err(error).with_context(|| {
                             format!("cannot prepare label filter for camera {}", camera.id)
+                        });
+                    }
+                    if index_enabled {
+                        runner.stop();
+                        return Err(error).with_context(|| {
+                            format!("cannot prepare index collector for camera {}", camera.id)
                         });
                     }
                     eprintln!(
@@ -328,6 +355,7 @@ fn run_camera(
             output,
             camera_dir: &camera_dir,
             label_filter: label_filter.as_ref(),
+            index_enabled,
             next_counter: start_index,
             pending: BTreeMap::new(),
             saved: 0,
@@ -355,7 +383,7 @@ fn run_camera(
         }
         runner.stop();
         drain_saved_frames(&runner, &mut handler, metadata.as_mut());
-        let pruned = prune_frames(camera, &camera_dir, output);
+        let pruned = prune_frames_best_effort(camera, &camera_dir, output, events, index_enabled);
         stats.record_pruned(pruned);
         if collect_stats {
             observe_stats(&runner, &handler, metadata.as_ref(), &mut stats);
@@ -413,18 +441,48 @@ fn run_camera(
     }
 }
 
-fn prune_frames(camera: &CameraConfig, camera_dir: &Path, output: &OutputConfig) -> usize {
-    match prune_camera_dir(
+fn prune_frames(
+    camera: &CameraConfig,
+    camera_dir: &Path,
+    output: &OutputConfig,
+    events: Option<&EventPublisher>,
+    index_enabled: bool,
+) -> Result<usize> {
+    let removed = prune_camera_dir_collect(
         camera_dir,
         output.max_files_per_camera,
         output.retention_days,
         SystemTime::now(),
-    ) {
-        Ok(0) => 0,
-        Ok(removed) => {
-            eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id);
-            removed
+    )?;
+    let count = removed.len();
+    if count > 0 {
+        eprintln!("pharus[{}]: removed {count} old frame(s)", camera.id);
+        if index_enabled {
+            for path in &removed {
+                if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
+                    emit(
+                        events,
+                        DaemonEvent::FramePruned {
+                            camera_id: camera.id.clone(),
+                            filename: filename.to_string(),
+                        },
+                    );
+                }
+            }
         }
+    }
+    Ok(count)
+}
+
+fn prune_frames_best_effort(
+    camera: &CameraConfig,
+    camera_dir: &Path,
+    output: &OutputConfig,
+    events: Option<&EventPublisher>,
+    index_enabled: bool,
+) -> usize {
+    match prune_frames(camera, camera_dir, output, events, index_enabled) {
+        Ok(count) => count,
         Err(error) => {
             eprintln!("pharus[{}]: cleanup failed: {error:#}", camera.id);
             0
@@ -442,6 +500,7 @@ struct SavedFrameHandler<'a> {
     output: &'a OutputConfig,
     camera_dir: &'a Path,
     label_filter: Option<&'a LabelFilter>,
+    index_enabled: bool,
     next_counter: u64,
     pending: BTreeMap<u64, PendingFrame>,
     saved: u64,
@@ -455,6 +514,7 @@ impl SavedFrameHandler<'_> {
             || self.output.metadata
             || self.label_filter.is_some()
             || self.output.raw_frames
+            || self.index_enabled
     }
 
     fn discard_file(&self, path: &Path) {
@@ -574,7 +634,8 @@ impl SavedFrameHandler<'_> {
         mut metadata: Option<&mut MetadataCollector>,
     ) {
         let now = SystemTime::now();
-        let needs_detections = self.output.metadata || self.label_filter.is_some();
+        let needs_detections =
+            self.output.metadata || self.label_filter.is_some() || self.index_enabled;
         let detections = if needs_detections {
             match metadata
                 .as_mut()
@@ -663,6 +724,7 @@ impl SavedFrameHandler<'_> {
         };
 
         self.saved = self.saved.saturating_add(1);
+        let event_detections = detections.clone();
         if self.output.metadata {
             let raw_sidecar_detections = raw_path.as_ref().map(|_| detections.clone());
             self.write_sidecar(&jpeg_path, now, detections);
@@ -688,6 +750,10 @@ impl SavedFrameHandler<'_> {
                 camera_id: self.camera.id.clone(),
                 filename,
                 raw_filename,
+                timestamp_unix_ns: unix_time_ns(now),
+                width: self.camera.width,
+                height: self.camera.height,
+                detections: event_detections,
             },
         );
     }
@@ -816,7 +882,13 @@ fn stream_until_stopped(
         }
 
         if last_prune.elapsed() >= prune_interval {
-            let removed = prune_frames(handler.camera, handler.camera_dir, handler.output);
+            let removed = prune_frames_best_effort(
+                handler.camera,
+                handler.camera_dir,
+                handler.output,
+                handler.events.as_ref(),
+                handler.index_enabled,
+            );
             stats.record_pruned(removed);
             if removed > 0 && collect_stats {
                 publish_stats_update(events, &handler.camera.id, stats.totals());

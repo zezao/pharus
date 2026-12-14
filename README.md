@@ -27,8 +27,10 @@ an unannotated `<stem>_raw.jpg` alongside each annotated frame. Per-camera
 statistics are logged periodically and on stop, covering frames in, dropped,
 saved/rejected, detections, inference latency, queue depth, and pruned frames.
 An optional Prometheus-style `GET /metrics` endpoint exposes those counters plus
-camera health and event-channel drop accounting; it is disabled by default.
-The CPU backend and the single-pipeline fallback remain available.
+camera health and event-channel drop accounting; it is disabled by default. An
+optional `[index] enabled = true` SQLite index records saved frames, optional
+raw siblings, and decoded detections from the typed event stream, also disabled
+by default. The CPU backend and the single-pipeline fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -178,6 +180,19 @@ RTSP camera or video file
   collection hooks needed for metrics. The setup guide includes an optional
   Docker Compose stack with Prometheus and Grafana (with a provisioned Pharus
   dashboard). See [ADR 0010](docs/adr/0010-events-and-metrics.md).
+- Optional SQLite index: set `[index] enabled = true` to persist saved frames
+  and decoded detections in SQLite (`path` defaults to
+  `pharus-index.sqlite3`). The event consumer forwards `FrameSaved` and
+  `FramePruned` events through a second bounded non-blocking queue to a
+  dedicated writer thread; camera supervisors never touch SQLite. Frames are
+  stored with camera ID, filename, optional raw sibling, UTC timestamp,
+  dimensions, and per-detection label/class/score/boxes, keyed uniquely by
+  camera and filename so restarts are idempotent. Indexing does not require or
+  write metadata sidecars, works with `stats_interval_seconds = 0`, and removes
+  rows when caps/retention prune frames (native `max-files` is omitted while
+  indexing so pruning emits events). The index is off by default; enabling it
+  requires a supported Rust detector decoder mode and fails startup clearly on
+  an unusable path or schema. See [ADR 0011](docs/adr/0011-sqlite-index.md).
 
 ## Layout
 
@@ -194,6 +209,7 @@ src/
   stats.rs        # per-camera counters, snapshots, restart deltas, log formatting
   events.rs       # typed daemon events, bounded non-blocking channel, consumer
   metrics.rs      # Prometheus text formatting, metrics store, HTTP endpoint
+  index.rs        # optional SQLite index, event forwarding, bounded writer
   display.rs      # one tiled display pipeline over inter-video channels
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
@@ -258,6 +274,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0008: Raw Frames](docs/adr/0008-raw-frames.md)
 - [ADR 0009: Per-Camera Statistics](docs/adr/0009-camera-statistics.md)
 - [ADR 0010: Structured Events and a Prometheus Metrics Endpoint](docs/adr/0010-events-and-metrics.md)
+- [ADR 0011: Optional SQLite Index](docs/adr/0011-sqlite-index.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -321,6 +338,12 @@ Package names and versions are in the [setup guide](docs/setup.md).
   counters, and a daemon restart resets in-memory counters. See
   [ADR 0009](docs/adr/0009-camera-statistics.md) and
   [ADR 0010](docs/adr/0010-events-and-metrics.md).
+- The SQLite index is opt-in and requires a supported Rust detector decoder
+  mode. It records frames saved while enabled (no sidecar backfill), is
+  best-effort under index queue backpressure (drops are counted), and removes
+  rows when caps/retention prune files. With indexing enabled, pruning uses the
+  supervisor scan instead of native `multifilesink max-files`. See
+  [ADR 0011](docs/adr/0011-sqlite-index.md).
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -341,7 +364,9 @@ when `output.metadata = true`. `output.raw_frames = true` writes a second JPEG
 and optional sidecar for every kept frame, doubling disk use; caps count
 annotated/raw pairs as one frame. Label filters can cut the number of saved
 frames, but rejected frames still pass through the native staging writer before
-removal.
+removal. When the optional SQLite index is enabled, its database file also
+grows with saved frames; prune events remove index rows for files deleted by
+caps or retention, but rows for frames saved without limits remain.
 Without limits, watch the disk and delete old folders by hand.
 
 ## Immediate next steps
@@ -351,7 +376,8 @@ Without limits, watch the disk and delete old folders by hand.
 2. Extend `src/metadata.rs` when adding a new detector decoder mode, and add a
    synthetic tensor test for it (roadmap C1/B1; metadata and label filters share
    the decoder).
-3. Future application-layer consumers (SQLite index, MQTT) can subscribe to the
-   existing typed event channel without changing the media pipelines.
+3. The SQLite index (E1) is implemented as an optional bounded event-stream
+   consumer; future application-layer consumers (MQTT, HTTP API) can follow the
+   same pattern without changing the media pipelines.
 4. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
    upgrades, and retest the tiled display on WSLg.
