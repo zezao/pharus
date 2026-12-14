@@ -320,6 +320,77 @@ stats_interval_seconds = 60    # periodic per-camera stats logs; 0 disables
 The default is 60 seconds. The final summary is also emitted when a camera
 reaches EOS, stops, or restarts, so short runs still produce one stats line.
 
+### Events and metrics endpoint
+
+Camera supervisors publish typed events through a bounded non-blocking channel.
+The default capacity is 256 events; when the queue is full or the consumer is
+disconnected, events are dropped and counted instead of blocking pipelines.
+The daemon's consumer updates in-memory metrics state in order. Event logs stay
+quiet; existing `pharus[camera]: stats:` lines are unchanged.
+
+Enable the optional Prometheus-style endpoint explicitly:
+
+```toml
+[metrics]
+enabled = true                # default false; no socket is bound when false
+bind = "127.0.0.1:9100"      # loopback IP:PORT by default
+event_queue_capacity = 256    # bounded event queue; positive
+```
+
+With metrics enabled, scrape it from another terminal:
+
+```bash
+curl http://127.0.0.1:9100/metrics
+```
+
+`GET /metrics` returns Prometheus text format with per-camera B2 counters
+(`pharus_camera_frames_in_total`, `pharus_camera_saved_total`,
+`pharus_camera_dropped_total`, detections when available, inference latency,
+queue peak, pruned frames, and so on), camera health (`pharus_camera_up`,
+`pharus_camera_restarts_total`, `pharus_camera_errors_total`), event queue
+published/dropped counters, and process uptime/RSS/build metrics. Unknown
+routes return 404, non-GET methods return 405, and malformed or slow clients
+are timed out per connection without touching camera pipelines. An invalid
+`bind` fails config validation; an enabled listener that cannot bind exits at
+startup with the address in the error.
+
+Metrics are cumulative since each camera supervisor started and survive
+pipeline restarts; a daemon restart resets them. Enabling metrics samples B2
+stats about once per second, so the endpoint has useful values even if
+`stats_interval_seconds = 60`. If `supervision.stats_interval_seconds = 0`,
+stats log lines stay disabled, but enabling metrics turns on the stats
+collection hooks (`tensor_filter latency=1`, sink names, and the detection
+appsink when supported) needed for the counters. With metrics off (the
+default), the pipeline, output, and logs are unchanged. See
+[ADR 0010](adr/0010-events-and-metrics.md) for the metric/event schema and
+tradeoffs.
+
+#### Viewing metrics with Prometheus and Grafana
+
+For a local Prometheus and Grafana stack, start Pharus with `[metrics] enabled =
+true` (default `bind = "127.0.0.1:9100"`), then run the optional compose file
+from the repository root:
+
+```bash
+docker compose -f docker-compose.observability.yml up -d
+```
+
+- Prometheus UI: `http://127.0.0.1:9090` (the `pharus` scrape target is
+  `127.0.0.1:9100` every 15 seconds).
+- Grafana UI: `http://127.0.0.1:3000` (initial login `admin` / `admin`). The
+  Prometheus datasource and a `Pharus` overview dashboard are provisioned
+  automatically.
+
+Both containers use `network_mode: host` and bind their UIs to loopback so they
+can reach Pharus's default loopback metrics port on Linux/WSL2 without exposing
+the endpoint on a public interface. If Docker host networking is not available
+(for example Docker Desktop on macOS), run Prometheus natively instead. Stop
+the stack with:
+
+```bash
+docker compose -f docker-compose.observability.yml down
+```
+
 ## 8. Verification
 
 Run these sequentially. Do not run the Pharus Coral tests and the NNStreamer
@@ -336,8 +407,10 @@ meson test -C /path/to/nnstreamer/build \
 
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
 the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
-The NNStreamer USB tests skip cleanly when no Coral is present. Statistics
-integration tests use the same CPU model and NNStreamer skip guards.
+The NNStreamer USB tests skip cleanly when no Coral is present. Statistics,
+events, and metrics integration tests use the same CPU model and NNStreamer skip
+guards; unit tests for config, events, and Prometheus formatting run without
+NNStreamer or hardware.
 The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper
 build, and `cargo test` on Ubuntu. It downloads the public CPU model and
 generates small synthetic MP4 clips with `scripts/prepare-test-assets`, then
@@ -391,3 +464,14 @@ Coral tests stay disabled in CI.
   latency. `dropped` counts rate-limiter and cooldown drops plus label-filter
   rejections; score-gated frames are not counted because `tensor_if` has no
   counter. See [ADR 0009](adr/0009-camera-statistics.md).
+- **The metrics endpoint refuses to start or is unreachable.** Metrics are off
+  unless `[metrics] enabled = true`. The default bind is loopback
+  `127.0.0.1:9100`; another process using the address causes a clear startup
+  error. Check `metrics.bind` is `IP:PORT` (IPv6 in brackets). See
+  [ADR 0010](adr/0010-events-and-metrics.md).
+- **Metrics lag or event drops increase.** Events are best-effort under
+  backpressure. A slow consumer can fill `metrics.event_queue_capacity` (default
+  256) and increments `pharus_events_dropped_total`; periodic cumulative stats
+  snapshots correct per-camera totals. Plain counter mode updates saved counts
+  at the metrics sampling interval (~1 s). Counters reset when the daemon
+  process restarts. See [ADR 0010](adr/0010-events-and-metrics.md).

@@ -11,6 +11,7 @@
   - [ADR 0006](0006-structured-detection-metadata.md)
   - [ADR 0007](0007-label-filters.md)
   - [ADR 0008](0008-raw-frames.md)
+  - [ADR 0010](0010-events-and-metrics.md)
 
 ## Context
 
@@ -151,8 +152,10 @@ Negative:
   sensor-to-disk latency. Queue depth is sampled, so brief peaks can be missed.
 - The native gate and leaky queues do not expose drop counters, so `dropped`
   covers rate/cooldown/filter drops rather than every possible skipped frame.
-- Statistics are logs, not a durable metrics store; a metrics endpoint remains
-  roadmap item B4.
+- Statistics are in-memory cumulative counters, not a durable metrics store.
+  The optional Prometheus endpoint (B4) builds on these counters
+  ([ADR 0010](0010-events-and-metrics.md)) and resets them when the daemon
+  process restarts.
 
 ## Alternatives Considered
 
@@ -177,9 +180,11 @@ status without per-frame logging.
 
 ### A Prometheus endpoint now
 
-Metrics export is roadmap item B4 and needs a consumer and dependency choice.
-Phase 1 only needs clear logging; the counters are structured so a later HTTP
-listener can expose them without changing the pipelines.
+Originally deferred as roadmap item B4 pending a consumer and dependency
+choice. It is now implemented as an opt-in, dependency-free loopback-default
+HTTP endpoint over these same B2 counters, fed by the bounded event channel and
+in-memory metrics store without changing pipelines or log semantics
+([ADR 0010](0010-events-and-metrics.md)).
 
 ## Follow-up
 
@@ -188,4 +193,5 @@ listener can expose them without changing the pipelines.
   pruning accounting, and CPU integration coverage with NNStreamer/asset skips.
 - Re-run the latency and throughput figures if NNStreamer changes the
   `tensor_filter` `latency` property or its recent-sample window.
-- B3 (event channel) and B4 (metrics endpoint) can build on these counters.
+- Done: B3/B4 build on these counters with typed non-blocking events and the
+  optional Prometheus metrics endpoint ([ADR 0010](0010-events-and-metrics.md)).

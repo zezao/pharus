@@ -1,14 +1,18 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use pharus::{
     metadata_sidecar_path, parse_frame_name, parse_raw_frame_name, parse_timestamped_frame_name,
-    quote_gst, PipelineRunner,
+    quote_gst, spawn_camera_with_options, CameraRuntimeOptions, CameraState, Config, DaemonEvent,
+    EventConsumer, PipelineConfig, PipelineRunner,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -1993,4 +1997,441 @@ fn raw_frames_respect_retention_and_caps_with_sidecars() {
         assert!(camera_directory.join(format!("{raw_stem}.json")).exists());
     }
     assert!(!has_pending_files(&camera_directory));
+}
+
+fn free_loopback_address() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn metrics_http_get(address: SocketAddr) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+fn metric_camera_value(body: &str, metric: &str, camera: &str) -> Option<u64> {
+    let needle = format!("{metric}{{camera=\"{camera}\"}} ");
+    body.lines()
+        .find_map(|line| line.strip_prefix(&needle))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_metrics_lifecycle_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    enabled: bool,
+    bind: SocketAddr,
+    loop_camera: bool,
+    stats_interval: u64,
+) {
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-metrics-lifecycle"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = {stats_interval}
+
+[metrics]
+enabled = {enabled}
+bind = "{bind}"
+event_queue_capacity = 64
+
+[[cameras]]
+id = "metrics"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+loop = {loop_camera}
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn metrics_endpoint_exposes_camera_stats_and_stops_with_the_daemon() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("metrics.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let config = directory.path().join("metrics.toml");
+    let address = free_loopback_address();
+    write_metrics_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        true,
+        address,
+        true,
+        0,
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut body = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("pharus exited before serving metrics: {status}\n{stderr}");
+        }
+        if let Ok(response) = metrics_http_get(address) {
+            if response.starts_with("HTTP/1.1 200 OK\r\n")
+                && response.contains("pharus_camera_up{camera=\"metrics\"} 1")
+                && metric_camera_value(&response, "pharus_camera_saved_total", "metrics")
+                    .is_some_and(|value| value > 0)
+            {
+                body = Some(response);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let body = body.expect("metrics endpoint did not report a streaming camera with saved frames");
+    assert!(body.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+    assert!(body.contains("pharus_camera_frames_in_total{camera=\"metrics\"}"));
+    assert!(body.contains("pharus_camera_detections_total{camera=\"metrics\"}"));
+    assert!(body.contains("pharus_events_published_total"));
+    assert!(body.contains("pharus_event_queue_capacity 64"));
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let status = wait_for_exit(&mut child, Duration::from_secs(20))
+        .expect("pharus did not stop after SIGINT");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        status.success(),
+        "pharus failed on SIGINT: {status}\n{stderr}"
+    );
+    assert!(
+        stats_lines(&stderr, "metrics").is_empty(),
+        "stats logs were written while stats_interval_seconds was 0: {stderr}"
+    );
+    assert!(
+        TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err(),
+        "the metrics listener was still running after shutdown"
+    );
+    assert!(has_jpeg(&output_root.join("metrics")));
+}
+
+#[test]
+fn disabled_metrics_does_not_bind_the_configured_address() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("disabled-metrics.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let config = directory.path().join("metrics-disabled.toml");
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap();
+    write_metrics_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        false,
+        address,
+        false,
+        60,
+    );
+    run_daemon_to_exit(&config);
+    assert_eq!(occupied.local_addr().unwrap(), address);
+    assert!(has_jpeg(&output_root.join("metrics")));
+}
+
+#[test]
+fn metrics_bind_failure_exits_fast_with_a_clear_error() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap();
+    let config = directory.path().join("metrics-bind-failure.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-metrics-bind-failure"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[metrics]
+enabled = true
+bind = "{address}"
+
+[[cameras]]
+id = "unused"
+uri = "file:///does/not/matter.mp4"
+detect_fps = 2
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            directory.path().join("detections").display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(30))
+        .expect("pharus did not fail fast when the metrics listener could not bind");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success(),
+        "pharus started despite a metrics bind failure"
+    );
+    assert!(stderr.contains("metrics"), "{stderr}");
+    assert!(stderr.contains(&address.to_string()), "{stderr}");
+    drop(occupied);
+}
+
+#[test]
+fn camera_supervisor_emits_ordered_typed_events_and_stats_summaries() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("events.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let config_path = directory.path().join("events.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-events-test"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+metadata = true
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60
+
+[[cameras]]
+id = "events"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    let detector = Arc::new(pharus::resolve_detector(&config.detector).unwrap());
+    let (publisher, receiver) = pharus::event_channel(256);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_consumer = Arc::clone(&seen);
+    let consumer = EventConsumer::spawn(receiver, move |event| {
+        seen_consumer.lock().unwrap().push(event);
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let camera = config.cameras[0].clone();
+    let task = spawn_camera_with_options(
+        camera,
+        detector,
+        config.output.clone(),
+        PipelineConfig::default(),
+        Duration::from_secs(15),
+        Arc::clone(&shutdown),
+        CameraRuntimeOptions {
+            stats_interval: Some(Duration::from_secs(60)),
+            events: Some(publisher),
+            metrics_enabled: false,
+        },
+    );
+    task.handle.join().unwrap();
+    consumer.stop();
+    let events = seen.lock().unwrap().clone();
+
+    let starting = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                DaemonEvent::CameraState {
+                    camera_id,
+                    state: CameraState::Starting,
+                    ..
+                } if camera_id == "events"
+            )
+        })
+        .expect("no Starting event");
+    let streaming = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                DaemonEvent::CameraState {
+                    camera_id,
+                    state: CameraState::Streaming,
+                    ..
+                } if camera_id == "events"
+            )
+        })
+        .expect("no Streaming event");
+    let stopped = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                DaemonEvent::CameraState {
+                    camera_id,
+                    state: CameraState::Stopped,
+                    ..
+                } if camera_id == "events"
+            )
+        })
+        .expect("no Stopped event");
+    assert!(starting < streaming && streaming < stopped, "{events:?}");
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonEvent::FrameSaved { camera_id, filename, .. }
+                if camera_id == "events" && filename.starts_with("frame") && filename.ends_with(".jpg")
+        )),
+        "no FrameSaved event: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonEvent::StatsSummary {
+                camera_id,
+                final_update: true,
+                stats,
+                ..
+            } if camera_id == "events" && stats.saved > 0
+        )),
+        "no final StatsSummary event: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonEvent::DetectionUpdate { camera_id, detections }
+                if camera_id == "events" && *detections > 0
+        )),
+        "no DetectionUpdate event: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::Error { .. })),
+        "unexpected Error event: {events:?}"
+    );
 }

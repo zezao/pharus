@@ -1,22 +1,33 @@
 pub mod camera;
 pub mod config;
 pub mod display;
+pub mod events;
 pub mod metadata;
+pub mod metrics;
 pub mod model;
 pub mod pipeline;
 pub mod stats;
 
-pub use camera::{spawn_camera, spawn_camera_with_stats, CameraTask, DEFAULT_STATS_INTERVAL};
+pub use camera::{
+    spawn_camera, spawn_camera_with_options, spawn_camera_with_stats, CameraRuntimeOptions,
+    CameraTask, DEFAULT_STATS_INTERVAL, METRICS_SAMPLE_INTERVAL,
+};
 pub use config::{
-    Backend, CameraConfig, Config, DetectorConfig, Device, DisplayMode, NamingMode, OutputConfig,
-    PipelineConfig, SupervisionConfig, DEFAULT_STATS_INTERVAL_SECONDS,
+    Backend, CameraConfig, Config, DetectorConfig, Device, DisplayMode, MetricsConfig, NamingMode,
+    OutputConfig, PipelineConfig, SupervisionConfig, DEFAULT_EVENT_QUEUE_CAPACITY,
+    DEFAULT_METRICS_BIND, DEFAULT_STATS_INTERVAL_SECONDS,
 };
 pub use display::{render_display_pipeline, DisplayPipeline, TileLayout};
+pub use events::{
+    event_channel, CameraState, DaemonEvent, EventConsumer, EventCounterHandle,
+    EventCountersSnapshot, EventPublisher, EventReceiver, EventSendError, FrameRejectReason,
+};
 pub use metadata::{
     supports_detection_decoder, validate_label_filter_detector, validate_metadata_detector,
     write_metadata_sidecar, BoxMetadata, Detection, DetectionQueue, FrameMetadata, LabelFilter,
     MetadataCollector, MetadataDecoder, NormalizedBox,
 };
+pub use metrics::{format_prometheus, CameraMetrics, MetricsServer, MetricsSnapshot, MetricsStore};
 pub use model::{resolve_detector, Dequantization, ResolvedDetector, TensorType, TfLiteModelInfo};
 pub use pipeline::{
     format_utc_timestamp, metadata_sidecar_path, next_free_index, nnstreamer_available,

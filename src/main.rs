@@ -8,7 +8,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 
-use pharus::{spawn_camera_with_stats, Config, DisplayMode, DisplayPipeline, PipelineEvent};
+use pharus::{
+    event_channel, spawn_camera_with_options, CameraRuntimeOptions, Config, DaemonEvent,
+    DisplayMode, DisplayPipeline, EventConsumer, MetricsServer, MetricsStore, PipelineEvent,
+};
 
 fn main() -> Result<()> {
     let mut config_path = None;
@@ -45,6 +48,27 @@ fn main() -> Result<()> {
     fs::create_dir_all(&config.output.root)
         .with_context(|| format!("cannot create {}", config.output.root.display()))?;
 
+    let (events, receiver) = event_channel(config.metrics.event_queue_capacity);
+    let metrics_store = MetricsStore::from_publisher(
+        config.cameras.iter().map(|camera| camera.id.clone()),
+        &events,
+    );
+    let metrics_server = if config.metrics.enabled {
+        let address = config.metrics.bind_addr()?;
+        Some(
+            MetricsServer::start(metrics_store.clone(), address).with_context(|| {
+                format!(
+                    "cannot start the metrics endpoint on {}",
+                    config.metrics.bind
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let consumer_store = metrics_store.clone();
+    let event_consumer = EventConsumer::spawn(receiver, move |event| consumer_store.apply(event));
+
     let mut output = config.output.clone();
     let mut display = if output.display {
         match output.display_mode {
@@ -76,14 +100,18 @@ fn main() -> Result<()> {
         .then(|| Duration::from_secs(config.supervision.stats_interval_seconds));
     let mut tasks = Vec::new();
     for camera in config.cameras.clone() {
-        tasks.push(spawn_camera_with_stats(
+        tasks.push(spawn_camera_with_options(
             camera,
             Arc::clone(&detector),
             output.clone(),
             config.pipeline.clone(),
             Duration::from_secs(config.supervision.stall_timeout_seconds),
-            stats_interval,
             Arc::clone(&shutdown),
+            CameraRuntimeOptions {
+                stats_interval,
+                events: Some(events.clone()),
+                metrics_enabled: config.metrics.enabled,
+            },
         ));
     }
 
@@ -99,15 +127,27 @@ fn main() -> Result<()> {
                     match active.poll_event(Duration::from_millis(1)) {
                         Ok(Some(PipelineEvent::Error(error))) => {
                             eprintln!("pharus: display stopped: {error}");
+                            let _ = events.try_send(DaemonEvent::Error {
+                                camera_id: None,
+                                message: format!("display stopped: {error}"),
+                            });
                             display_failed = true;
                         }
                         Ok(Some(PipelineEvent::Eos)) => {
                             eprintln!("pharus: display stopped at end of stream");
+                            let _ = events.try_send(DaemonEvent::Error {
+                                camera_id: None,
+                                message: "display stopped at end of stream".to_string(),
+                            });
                             display_failed = true;
                         }
                         Ok(None) => {}
                         Err(error) => {
                             eprintln!("pharus: display supervision failed: {error:#}");
+                            let _ = events.try_send(DaemonEvent::Error {
+                                camera_id: None,
+                                message: format!("display supervision failed: {error:#}"),
+                            });
                             display_failed = true;
                         }
                     }
@@ -126,11 +166,15 @@ fn main() -> Result<()> {
     }
 
     shutdown.store(true, Ordering::SeqCst);
+    if let Some(server) = metrics_server {
+        server.stop();
+    }
     for task in tasks {
         if let Err(error) = task.handle.join() {
             eprintln!("pharus[{}]: supervisor thread panicked: {error:?}", task.id);
         }
     }
+    event_consumer.stop();
     if let Some(display) = display.take() {
         display.stop();
     }

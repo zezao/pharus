@@ -1,8 +1,9 @@
 # ADR 0003: A Thin Rust Supervisor
 
 - Status: Accepted
-- Date: 2026-12-11
+- Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
+- Related ADRs: [ADR 0009](0009-camera-statistics.md), [ADR 0010](0010-events-and-metrics.md)
 
 ## Context
 
@@ -36,8 +37,9 @@ nothing else.
   That exception must be designed and tested separately; it does not change the
   “no blocking media callbacks” rule.
 - Each camera has one supervisor thread (standard library threads). It owns its
-  pipeline, waits on its bus, and runs the restart loop. Phase 1 has no async
-  runtime and no event channel.
+  pipeline, waits on its bus, and runs the restart loop. There is no async
+  runtime. A bounded standard-library event channel carries typed supervisor
+  events to a consumer with non-blocking `try_send` ([ADR 0010](0010-events-and-metrics.md)).
 - A pipeline is fully built before it is set to PLAYING. Closures capture their
   own camera's elements. No callback reads a "current camera".
 - Disk work happens only when a pipeline is built (create the directory, scan
@@ -47,7 +49,14 @@ nothing else.
 - Per-camera statistics sample native `videorate`, queue, `tensor_filter`, and
   `multifilesink` properties from the supervisor thread and add supervisor
   event counts; no streaming callback is added ([ADR 0009](0009-camera-statistics.md)).
-- Logging goes through `tracing` or `log`. Phase 1 has no structured events.
+- Structured daemon events are published with non-blocking `try_send` into a
+  bounded `std::sync::mpsc::sync_channel`; full or disconnected sends increment
+  drop counters instead of blocking. A consumer thread drains the channel in
+  order and serves in-memory metrics state. The optional HTTP metrics listener
+  uses its own thread and bounded per-connection workers, never the camera
+  supervisor or a streaming callback ([ADR 0010](0010-events-and-metrics.md)).
+- Logging uses the existing `pharus[<camera>]:` stderr lines for lifecycle and
+  stats. Events do not add per-frame logging.
 - Startup failures that retrying cannot fix (for example the detector cannot be
   opened) exit with a non-zero status and a clear message.
 
@@ -70,9 +79,11 @@ Positive:
 
 Negative:
 
-- Without events or metrics, observing a running system means reading logs.
+- Observability beyond the optional read-only metrics endpoint is still small:
+  there is no durable event history, and events are best-effort under
+  backpressure with counted drops.
 - Standard threads do not scale to many API or database tasks. That is a
-  problem for the roadmap's application layer, not for Phase 1.
+  problem for the roadmap's application layer, not for the supervisor.
 
 ## Alternatives Considered
 
@@ -83,9 +94,12 @@ instance, and there is no reconnect or stall handling.
 
 ### Async runtime (Tokio) and a typed event channel from the start
 
-Rejected for Phase 1 because there is no consumer for events. The design is
-recorded in the roadmap (B3): bounded channel, non-blocking `try_send` from
-callbacks, drops counted instead of blocking.
+An async runtime was rejected for the supervisor: the workload is a handful of
+standard camera threads, and blocking operations are isolated to supervisor or
+dedicated consumer/listener threads. B3 now uses a bounded
+`std::sync::mpsc::sync_channel` with non-blocking `try_send`, typed
+`DaemonEvent` values, explicit drop accounting, and an ordered consumer thread
+without adding Tokio ([ADR 0010](0010-events-and-metrics.md)).
 
 ### GLib main loop
 
@@ -100,4 +114,8 @@ Deferred. It adds IPC and deployment work that Phase 1 does not need.
 ## Follow-up
 
 - Keep the callback rule as a code-review item.
-- Revisit when the first roadmap item that needs structured data is picked up.
+- Done: B3/B4 add a typed bounded non-blocking event channel and an optional
+  Prometheus metrics endpoint while keeping media callbacks non-blocking
+  ([ADR 0010](0010-events-and-metrics.md)).
+- Future application-layer consumers can reuse the event channel on separate
+  threads; keep the supervisor's non-blocking rule for any new producer.

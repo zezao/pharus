@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -151,6 +152,55 @@ impl OutputConfig {
 }
 
 pub const DEFAULT_STATS_INTERVAL_SECONDS: u64 = 60;
+pub const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9100";
+pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MetricsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_metrics_bind")]
+    pub bind: String,
+    #[serde(default = "default_event_queue_capacity")]
+    pub event_queue_capacity: usize,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_metrics_bind(),
+            event_queue_capacity: default_event_queue_capacity(),
+        }
+    }
+}
+
+impl MetricsConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.event_queue_capacity == 0 {
+            bail!("metrics.event_queue_capacity must be positive");
+        }
+        self.bind_addr()?;
+        Ok(())
+    }
+
+    pub fn bind_addr(&self) -> Result<SocketAddr> {
+        self.bind.parse::<SocketAddr>().with_context(|| {
+            format!(
+                "metrics.bind must be an IP:PORT socket address, got {:?}",
+                self.bind
+            )
+        })
+    }
+}
+
+fn default_metrics_bind() -> String {
+    DEFAULT_METRICS_BIND.to_string()
+}
+
+fn default_event_queue_capacity() -> usize {
+    DEFAULT_EVENT_QUEUE_CAPACITY
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SupervisionConfig {
@@ -214,6 +264,8 @@ pub struct Config {
     pub supervision: SupervisionConfig,
     #[serde(default)]
     pub pipeline: PipelineConfig,
+    #[serde(default)]
+    pub metrics: MetricsConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -230,6 +282,7 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.detector.validate()?;
         self.output.validate()?;
+        self.metrics.validate()?;
         if self.cameras.is_empty() {
             bail!("at least one camera is required");
         }
@@ -476,5 +529,94 @@ mod tests {
         let negative: Result<SupervisionConfig, _> =
             toml::from_str("stats_interval_seconds = -1\n");
         assert!(negative.is_err());
+    }
+
+    #[test]
+    fn metrics_defaults_to_disabled_loopback_with_a_bounded_queue() {
+        let metrics: MetricsConfig = toml::from_str("").unwrap();
+        assert!(!metrics.enabled);
+        assert_eq!(metrics.bind, "127.0.0.1:9100");
+        assert_eq!(metrics.event_queue_capacity, 256);
+        assert_eq!(metrics.bind_addr().unwrap().to_string(), "127.0.0.1:9100");
+        let defaults = MetricsConfig::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.bind, "127.0.0.1:9100");
+        assert_eq!(defaults.event_queue_capacity, 256);
+        defaults.validate().unwrap();
+    }
+
+    #[test]
+    fn metrics_config_parses_and_validates_bind_and_capacity() {
+        let custom: MetricsConfig =
+            toml::from_str("enabled = true\nbind = \"0.0.0.0:9200\"\nevent_queue_capacity = 32\n")
+                .unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.bind, "0.0.0.0:9200");
+        assert_eq!(custom.event_queue_capacity, 32);
+        custom.validate().unwrap();
+
+        let zero_capacity: MetricsConfig = toml::from_str("event_queue_capacity = 0\n").unwrap();
+        assert!(zero_capacity.validate().is_err());
+
+        let bad_bind: MetricsConfig = toml::from_str("bind = \"not-an-address\"\n").unwrap();
+        assert!(bad_bind.validate().is_err());
+
+        let bad_type: Result<MetricsConfig, _> = toml::from_str("enabled = \"yes\"\n");
+        assert!(bad_type.is_err());
+
+        let negative: Result<MetricsConfig, _> = toml::from_str("event_queue_capacity = -1\n");
+        assert!(negative.is_err());
+    }
+
+    #[test]
+    fn full_config_without_metrics_uses_defaults_and_validates_metrics_section() {
+        let directory = tempfile::tempdir().unwrap();
+        let model = directory.path().join("model.tflite");
+        let labels = directory.path().join("labels.txt");
+        fs::write(&model, b"model").unwrap();
+        fs::write(&labels, b"person\n").unwrap();
+        let base = |extra: &str| {
+            format!(
+                r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.5
+
+[output]
+root = "{}"
+jpeg_quality = 85
+{extra}
+
+[[cameras]]
+id = "cam0"
+uri = "file:///tmp/clip.mp4"
+detect_fps = 2
+width = 320
+height = 240
+"#,
+                model.display(),
+                labels.display(),
+                directory.path().join("out").display()
+            )
+        };
+        let config: Config = toml::from_str(&base("")).unwrap();
+        assert!(!config.metrics.enabled);
+        assert_eq!(config.metrics.bind, "127.0.0.1:9100");
+        assert_eq!(config.metrics.event_queue_capacity, 256);
+        config.validate().unwrap();
+
+        let enabled: Config = toml::from_str(&base(
+            "[metrics]\nenabled = true\nbind = \"127.0.0.1:0\"\nevent_queue_capacity = 8\n",
+        ))
+        .unwrap();
+        assert!(enabled.metrics.enabled);
+        assert_eq!(enabled.metrics.event_queue_capacity, 8);
+        enabled.validate().unwrap();
+
+        let bad_bind: Config =
+            toml::from_str(&base("[metrics]\nenabled = true\nbind = \"localhost\"\n")).unwrap();
+        assert!(bad_bind.validate().is_err());
     }
 }

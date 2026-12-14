@@ -26,6 +26,8 @@ detections contain an allowed label. Optional `output.raw_frames = true` saves
 an unannotated `<stem>_raw.jpg` alongside each annotated frame. Per-camera
 statistics are logged periodically and on stop, covering frames in, dropped,
 saved/rejected, detections, inference latency, queue depth, and pruned frames.
+An optional Prometheus-style `GET /metrics` endpoint exposes those counters plus
+camera health and event-channel drop accounting; it is disabled by default.
 The CPU backend and the single-pipeline fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
@@ -147,11 +149,35 @@ RTSP camera or video file
   `output.metadata = true`. Counters are cumulative since the camera supervisor
   started and survive pipeline restarts; per-run native baselines reset on
   restart. `stats_interval_seconds = 0` disables stats logging and its extra
-  detection branch. Detection counts are `n/a` for decoder modes without a Rust
-  decoder. `dropped` is detect-rate drops plus save-rate/cooldown drops plus
+  detection branch; enabling metrics keeps logs off but turns on the stats
+  collection hooks needed for the endpoint. Detection counts are `n/a` for
+  decoder modes without a Rust decoder. `dropped` is detect-rate drops plus save-rate/cooldown drops plus
   label-filter rejections; score-gated frames have no native counter and are
   not in `dropped`. Saved frames count annotated/raw pairs once, and `pruned`
   counts files removed by caps or retention without reducing `saved`.
+- Typed daemon events (camera lifecycle, saved/rejected frames, detections,
+  stats updates/summaries, and errors) are published through a bounded
+  non-blocking `std::sync::mpsc::sync_channel` (`src/events.rs`). Producers use
+  `try_send`; a full queue or disconnected consumer increments explicit drop
+  counters instead of blocking or growing without bound. A consumer thread
+  updates the in-memory metrics state in order and drains queued events on
+  shutdown.
+- Optional metrics endpoint: set `[metrics] enabled = true` to serve Prometheus
+  text format at `GET /metrics` on `bind` (default `127.0.0.1:9100`, loopback
+  only). It exposes per-camera B2 counters, `pharus_camera_up`,
+  `pharus_camera_restarts_total`, `pharus_camera_errors_total`, process
+  start/uptime/RSS/build info, `pharus_metrics_requests_total`, and event
+  published/drop counters. `event_queue_capacity` defaults to 256. Metrics are
+  off by default; no socket is bound unless enabled, and an explicitly enabled
+  listener fails startup clearly if it cannot bind. Enabling metrics collects
+  B2 samples about once per second; it does not change saved files, names,
+  sidecars, filters, raw pairing, cooldowns, caps, or retention. Counters are
+  cumulative since each camera supervisor started and survive pipeline restarts;
+  a daemon restart resets them. Enabling metrics with
+  `stats_interval_seconds = 0` keeps logs disabled but enables the stats
+  collection hooks needed for metrics. The setup guide includes an optional
+  Docker Compose stack with Prometheus and Grafana (with a provisioned Pharus
+  dashboard). See [ADR 0010](docs/adr/0010-events-and-metrics.md).
 
 ## Layout
 
@@ -166,6 +192,8 @@ src/
   camera.rs       # one supervisor thread per camera
   metadata.rs     # optional sidecar decoding, label filters, PTS pairing, JSON writing
   stats.rs        # per-camera counters, snapshots, restart deltas, log formatting
+  events.rs       # typed daemon events, bounded non-blocking channel, consumer
+  metrics.rs      # Prometheus text formatting, metrics store, HTTP endpoint
   display.rs      # one tiled display pipeline over inter-video channels
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
@@ -229,6 +257,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0007: Label Filters](docs/adr/0007-label-filters.md)
 - [ADR 0008: Raw Frames](docs/adr/0008-raw-frames.md)
 - [ADR 0009: Per-Camera Statistics](docs/adr/0009-camera-statistics.md)
+- [ADR 0010: Structured Events and a Prometheus Metrics Endpoint](docs/adr/0010-events-and-metrics.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -282,12 +311,16 @@ Package names and versions are in the [setup guide](docs/setup.md).
   pairs as one logical frame, so bytes per logical frame can be about twice the
   cap before sidecars. See
   [ADR 0008](docs/adr/0008-raw-frames.md).
-- Statistics logs are periodic counters, not a metrics endpoint. Latency is the
+- Statistics logs are periodic counters; the optional Prometheus endpoint is
+  off by default and reports the same cumulative B2 counters. Latency is the
   native `tensor_filter` inference average, not end-to-end capture-to-disk
-  latency; queue depth is sampled at log time and `queue_max` is the peak seen.
-  The stats detection branch is skipped and `detections=n/a` is logged for
-  decoder modes without a Rust decoder. See
-  [ADR 0009](docs/adr/0009-camera-statistics.md).
+  latency; queue depth is sampled and `queue_max` is the peak seen. The stats
+  detection branch is skipped and `detections=n/a` is logged for decoder modes
+  without a Rust decoder; the metrics endpoint omits the detections series until
+  available. Event channel backpressure drops events and increments drop
+  counters, and a daemon restart resets in-memory counters. See
+  [ADR 0009](docs/adr/0009-camera-statistics.md) and
+  [ADR 0010](docs/adr/0010-events-and-metrics.md).
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -318,5 +351,7 @@ Without limits, watch the disk and delete old folders by hand.
 2. Extend `src/metadata.rs` when adding a new detector decoder mode, and add a
    synthetic tensor test for it (roadmap C1/B1; metadata and label filters share
    the decoder).
-3. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
+3. Future application-layer consumers (SQLite index, MQTT) can subscribe to the
+   existing typed event channel without changing the media pipelines.
+4. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
    upgrades, and retest the tiled display on WSLg.

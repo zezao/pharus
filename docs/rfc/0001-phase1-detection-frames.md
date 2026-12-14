@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 11)
+- Status: Accepted (revision 12)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -13,6 +13,7 @@
   - [ADR 0007](../adr/0007-label-filters.md)
   - [ADR 0008](../adr/0008-raw-frames.md)
   - [ADR 0009](../adr/0009-camera-statistics.md)
+  - [ADR 0010](../adr/0010-events-and-metrics.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -34,7 +35,10 @@ Three rules shape the design:
    statistics decode only the detector's output tensors through an `appsink`
    branch ([ADR 0006](../adr/0006-structured-detection-metadata.md),
    [ADR 0007](../adr/0007-label-filters.md),
-   [ADR 0009](../adr/0009-camera-statistics.md)).
+   [ADR 0009](../adr/0009-camera-statistics.md)). Optional observability
+   outside the media path publishes typed events on a bounded non-blocking
+   channel and serves a small Prometheus endpoint
+   ([ADR 0010](../adr/0010-events-and-metrics.md)).
 2. **Finish a thin slice.** One camera end to end, then many. A demoable result
    beats an ambitious design.
 3. **Runnable by a stranger.** Someone with no camera and no Coral can run
@@ -64,6 +68,9 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 - Log clear periodic and on-stop per-camera statistics for frames in, dropped,
   saved/rejected frames, detections, inference latency, queue depth, and
   pruning, without per-frame logging.
+- Optionally publish typed daemon events through a bounded non-blocking channel
+  with explicit drop accounting, and optionally expose per-camera B2 counters
+  and health metrics in Prometheus text format.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -74,8 +81,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 
 Everything below is deferred to the [roadmap](../roadmap.md):
 
-- Structured events, metrics endpoints, and downstream consumers (periodic log
-  statistics are included).
+- Downstream application consumers (SQLite index, MQTT, HTTP API, web UI)
+  beyond the optional typed event channel and the read-only metrics endpoint.
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
 - MQTT, HTTP API, web UI, Home Assistant.
@@ -103,6 +110,7 @@ encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
 | D7 | Optional label filter from the same decoded detections; native drawing/gating/saving stay, staging is finalized or discarded by the supervisor | [ADR 0007](../adr/0007-label-filters.md) | Accepted |
 | D8 | Optional raw frames saved next to annotated frames through native mux/demux branches and paired staging | [ADR 0008](../adr/0008-raw-frames.md) | Accepted |
 | D9 | Periodic and on-stop per-camera statistics from native counters plus supervisor event counts, reusing the detection appsink | [ADR 0009](../adr/0009-camera-statistics.md) | Accepted |
+| D10 | Typed daemon events on a bounded non-blocking channel plus an optional loopback-default Prometheus metrics endpoint | [ADR 0010](../adr/0010-events-and-metrics.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -129,6 +137,7 @@ encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
 | Optional label filter decision and staging finalize/discard | Rust via the same `appsink` detections; native pipeline still draws, gates, encodes, and writes staging JPEGs |
 | Optional raw frame branch and pair finalization | Native source branch, `tensor_mux`/`tensor_demux`, second `jpegenc`/`multifilesink`; Rust pairs PTS completion messages and renames/discards annotated+raw together |
 | Per-camera statistics | Native `videorate` in/out/drop, queue levels, `tensor_filter latency=1`, `multifilesink` stats; Rust supervisor samples properties, counts finalized/rejected/pruned frames, and reuses the appsink decoder for detection counts |
+| Daemon events and metrics | Camera supervisors call non-blocking `try_send` into a bounded `sync_channel`; a consumer thread updates in-memory metrics state; an optional `TcpListener` thread serves `GET /metrics` in Prometheus text format without touching camera pipelines |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -661,6 +670,60 @@ pharus[cam0]: stats: frames_in=120 frames_out=10 dropped=110 detect_dropped=108 
 - The design and alternatives are in
   [ADR 0009](../adr/0009-camera-statistics.md).
 
+### 7.5 Optional events and metrics endpoint
+
+Camera supervisors publish typed `DaemonEvent` values (camera lifecycle
+transitions, errors, saved/rejected frames, detection updates, stats updates,
+and periodic/final stats summaries) through a bounded
+`std::sync::mpsc::sync_channel` (`src/events.rs`). `EventPublisher::try_send`
+never blocks: a full queue or disconnected consumer returns `Full` or
+`Disconnected` and increments explicit published/dropped counters. An
+`EventConsumer` thread preserves order, applies events to in-memory metrics
+state, and drains queued events on shutdown. The event channel is internal and
+always present; there is no async runtime and no new streaming callback.
+
+`[metrics]` defaults to disabled and binds nothing:
+
+```toml
+[metrics]
+enabled = false              # Prometheus-style GET /metrics; default false
+bind = "127.0.0.1:9100"      # loopback IP:PORT by default
+event_queue_capacity = 256   # bounded event queue; must be positive
+```
+
+When enabled, the daemon binds the listener before camera supervisors start and
+fails clearly if the address cannot bind. `GET /metrics` returns Prometheus text
+format with per-camera B2 counters (`pharus_camera_frames_in_total`,
+`frames_out`, `detect_dropped`, `save_dropped`, `dropped`, `saved`, `rejected`,
+optional `detections`, optional `inference_latency_milliseconds`, `queue_max`,
+`pruned`), camera health (`pharus_camera_up`, `pharus_camera_restarts_total`,
+`pharus_camera_errors_total`), event channel capacity/published/dropped
+counters, metrics request count, and process start/uptime/RSS/build info.
+Unknown routes return 404, non-GET methods return 405, malformed requests return
+400, and oversized headers return 431. Each connection runs in a bounded worker
+with short socket timeouts and a deadline, so slow or malformed clients cannot
+block cameras or other scrapes. Shutdown stops and joins the listener and
+workers promptly.
+
+B2 `StatsTracker` remains the source of truth. With metrics enabled, the
+supervisor samples stats about once per second for the endpoint even between
+long log intervals. Periodic/final log format and `stats_interval_seconds`
+cadence are unchanged. Enabling metrics while `stats_interval_seconds = 0`
+keeps log lines disabled but enables the B2 stats collection hooks needed for
+counters. With metrics disabled (the default), pipeline rendering, saved files,
+logs, and B2 behavior are unchanged.
+
+Counters are cumulative since each camera supervisor started and survive
+pipeline restarts; a daemon process restart resets per-camera, event, request,
+and process counters. `pharus_camera_dropped_total` uses the B2 definition
+(`detect_dropped + save_dropped + rejected`), saved annotated/raw pairs count
+once, and pruning increments `pruned` without reducing `saved`. Optional
+detection/latency series are omitted until available. Event drops are best-effort
+backpressure accounting; periodic cumulative snapshots re-establish exact B2
+totals. Metrics never change saved names, sidecars, label filters, raw pairing,
+cooldowns, caps, retention, or restart safety. Details and alternatives are in
+[ADR 0010](../adr/0010-events-and-metrics.md).
+
 ## 8. Camera Lifecycle and Supervision
 
 Each camera has one supervisor thread (standard library threads, no async
@@ -690,14 +753,18 @@ loop:
 ```
 
 - Every state change (starting, streaming, restarting with the reason, stopped)
-  is logged with the camera ID. Periodic and final per-camera statistics lines
-  use the same prefix. No event system exists in Phase 1.
+  is logged with the camera ID and published as a typed lifecycle event with
+  non-blocking `try_send`. Periodic and final per-camera statistics lines use
+  the same prefix and also publish stats update/summary events. Events are
+  best-effort under backpressure; drops are counted rather than blocking.
 - The only streaming-thread callback is the `pad-added` closure that links the
   video pad. It only links pads. No callback touches the disk or blocks. The
   metadata `appsink` has no signal callback; the supervisor pulls samples and
   writes sidecars while it polls the bus. Timestamp renames happen there too.
   Statistics sample element properties and count supervisor events in the same
-  thread.
+  thread, and publish typed events with non-blocking `try_send`. The optional
+  metrics HTTP listener and event consumer are separate threads and never enter
+  a media callback or block a supervisor.
 - If the detector cannot be opened at startup (for example the Coral is not
   found), Pharus exits with a non-zero status and a clear message instead of
   retrying forever.
@@ -738,6 +805,11 @@ display_sink = "ximagesink"
 [supervision]
 stall_timeout_seconds = 15
 stats_interval_seconds = 60    # periodic per-camera stats logs; 0 disables
+
+[metrics]
+enabled = false              # Prometheus-style GET /metrics; default false
+bind = "127.0.0.1:9100"      # loopback IP:PORT by default
+event_queue_capacity = 256   # bounded daemon event channel; must be positive
 
 [[cameras]]
 id = "cam0"
@@ -780,6 +852,11 @@ Validation:
   when set;
 - `supervision.stats_interval_seconds` defaults to 60 and accepts a
   non-negative integer; `0` disables stats logging and its detection branch;
+- `metrics.enabled` defaults to `false`; `metrics.bind` defaults to
+  `127.0.0.1:9100` and must parse as an `IP:PORT` `SocketAddr`;
+  `metrics.event_queue_capacity` defaults to 256 and must be positive; an
+  enabled listener that cannot bind fails startup with the address in the
+  error;
 - `loop` is only allowed for `file://` URIs;
 - every URI and path inserted into the pipeline template is parse-safe or
   passed through the tested quoting helper.
@@ -866,6 +943,17 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   saved/rejected counts, detection totals, latency microseconds to
   milliseconds, queue peak, pruning accounting, counter resets, cumulative
   totals across pipeline restarts, required log fields, and `n/a` formatting.
+- Events and metrics config/rendering: `[metrics]` defaults disabled, loopback
+  bind, positive bounded capacity, invalid bind/capacity/type rejection, and
+  unchanged pipeline/file/log behavior at defaults.
+- Event model/channel: typed daemon events, bounded queue, non-blocking
+  `try_send`, full and disconnected drop counting, slow-consumer non-blocking
+  behavior, ordered consumer processing, and prompt/draining shutdown.
+- Metrics formatting/endpoint: Prometheus text headers/counters per camera,
+  camera label escaping, optional detection/latency omission, cumulative
+  restart accumulation, event drop/request/process metrics, valid
+  `GET /metrics`, 404/405/400/431 handling, slow-client isolation, clear bind
+  failure, and graceful listener/worker shutdown.
 - Backoff schedule and reset.
 
 ### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
@@ -903,7 +991,15 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   configured interval plus a final line, keeps metadata sidecars off when
   metadata is false, and reports pruned frames separately without reducing
   saved counts.
-- The tiled display stays alive before cameras start and with two inter-video
+- A metrics-enabled CPU daemon serves `GET /metrics` with cumulative per-camera
+  B2 counters and `pharus_camera_up`, isolates slow clients, keeps stats logs
+  suppressed when `stats_interval_seconds = 0`, stops the listener on SIGINT,
+  and fails fast with a clear error if its configured bind address is occupied.
+- A metrics-disabled config with a configured bind address never binds it and
+  keeps files/logs unchanged.
+- A camera supervisor publishes ordered typed lifecycle, saved-frame, detection,
+  stats-update, and final-summary events through the bounded channel.
+- The tiled display stays alive before cameras start with two inter-video
   channels; it skips when the `inter` plugin is unavailable.
 
 ### 12.3 Hardware validation (manual, USB Coral)
@@ -924,10 +1020,11 @@ is complete except a redistributable demo clip: the setup guide, sample
 instructions, final example configs, and README are in place. The demo media
 stays local because large assets are not committed. Optional structured
 detection metadata (roadmap C1/B1), label filters (roadmap A4), raw frames
-(roadmap A6), and per-camera statistics (roadmap B2) are implemented and
-documented; metadata, label filters, and raw frames are opt-in output features,
-while stats logs are on by default and can be disabled with
-`supervision.stats_interval_seconds = 0`.
+(roadmap A6), per-camera statistics (roadmap B2), typed events (roadmap B3),
+and the Prometheus metrics endpoint (roadmap B4) are implemented and
+documented; metadata, label filters, raw frames, and the metrics endpoint are
+opt-in output/observability features, while stats logs are on by default and
+can be disabled with `supervision.stats_interval_seconds = 0`.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -1000,14 +1097,25 @@ while stats logs are on by default and can be disabled with
     doubles JPEG encode/write work and disk bytes while enabled; caps and
     retention count annotated/raw pairs as one logical frame. An incomplete pair
     left by an abrupt exit is cleaned up as pending on the next start.
-8e. **Statistics accuracy and coverage.** Stats logs are periodic counters, not
-    a metrics endpoint. Inference latency comes from `tensor_filter`'s recent-10
-    average, queue depth is sampled, and native counters reset on pipeline
-    rebuild so the supervisor accumulates deltas. Score-gated frames are not in
-    `dropped` because `tensor_if` has no counter. Detection counts reuse the
-    Rust decoder, require a supported decoder mode, and report `detections=n/a`
-    otherwise; enabling stats adds one small tensor decode path per detect frame
-    when supported. See [ADR 0009](../adr/0009-camera-statistics.md).
+8e. **Statistics accuracy and coverage.** Stats logs are periodic counters;
+    the optional metrics endpoint exposes the same cumulative B2 data. Inference
+    latency comes from `tensor_filter`'s recent-10 average, queue depth is
+    sampled, and native counters reset on pipeline rebuild so the supervisor
+    accumulates deltas. Score-gated frames are not in `dropped` because
+    `tensor_if` has no counter. Detection counts reuse the Rust decoder, require
+    a supported decoder mode, and report `detections=n/a` (and omit the metrics
+    series) otherwise; enabling stats adds one small tensor decode path per
+    detect frame when supported. See
+    [ADR 0009](../adr/0009-camera-statistics.md).
+8f. **Event backpressure and metrics scope.** Events use a bounded
+    `std::sync::mpsc::sync_channel` with non-blocking `try_send`; drops under a
+    full queue or disconnected consumer are counted and exposed, never blocking
+    supervisors. Metrics default off and loopback-only; bind failures fail
+    startup. Metrics are in-memory cumulative per supervisor since process
+    start and reset on daemon restart. The HTTP listener is intentionally small
+    (GET only, no TLS/auth/keep-alive) and isolates slow/malformed clients with
+    per-connection timeouts and bounded workers. See
+    [ADR 0010](../adr/0010-events-and-metrics.md).
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.

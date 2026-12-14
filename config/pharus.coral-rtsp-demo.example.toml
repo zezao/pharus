@@ -43,6 +43,11 @@ display_mode = "tiled"         # one tiled window; "windows" uses display_sink p
 stall_timeout_seconds = 15
 stats_interval_seconds = 60    # periodic per-camera stats logs; 0 disables
 
+[metrics]
+enabled = false               # optional Prometheus-style GET /metrics; no socket when false
+bind = "127.0.0.1:9100"       # loopback IP:PORT by default
+event_queue_capacity = 256    # bounded daemon event channel; drops are counted
+
 [pipeline]
 compositor_latency_ms = 100
 

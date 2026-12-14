@@ -14,6 +14,7 @@ use crate::config::{
     CameraConfig, DisplayMode, NamingMode, OutputConfig, PipelineConfig,
     DEFAULT_STATS_INTERVAL_SECONDS,
 };
+use crate::events::{CameraState, DaemonEvent, EventPublisher, FrameRejectReason};
 use crate::metadata::{
     supports_detection_decoder, write_metadata_sidecar, Detection, FrameMetadata, LabelFilter,
     MetadataCollector,
@@ -24,7 +25,7 @@ use crate::pipeline::{
     rename_to_counter_pair, rename_to_timestamped, rename_to_timestamped_pair,
     render_pipeline_with_stats, saved_frame, DisplayTarget, OutputSpec, PipelineRunner,
 };
-use crate::stats::{StatsSample, StatsTracker};
+use crate::stats::{CameraStats, StatsSample, StatsTracker};
 
 const MAX_PENDING_PAIRS: usize = 256;
 
@@ -34,10 +35,18 @@ pub const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
 pub const CAP_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 pub const RETENTION_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_STATS_INTERVAL: Duration = Duration::from_secs(DEFAULT_STATS_INTERVAL_SECONDS);
+pub const METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct CameraTask {
     pub id: String,
     pub handle: JoinHandle<()>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CameraRuntimeOptions {
+    pub stats_interval: Option<Duration>,
+    pub events: Option<EventPublisher>,
+    pub metrics_enabled: bool,
 }
 
 pub fn spawn_camera(
@@ -68,20 +77,60 @@ pub fn spawn_camera_with_stats(
     stats_interval: Option<Duration>,
     shutdown: Arc<AtomicBool>,
 ) -> CameraTask {
+    spawn_camera_with_options(
+        camera,
+        detector,
+        output,
+        pipeline_config,
+        stall_timeout,
+        shutdown,
+        CameraRuntimeOptions {
+            stats_interval,
+            events: None,
+            metrics_enabled: false,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_camera_with_options(
+    camera: CameraConfig,
+    detector: Arc<ResolvedDetector>,
+    output: OutputConfig,
+    pipeline_config: PipelineConfig,
+    stall_timeout: Duration,
+    shutdown: Arc<AtomicBool>,
+    options: CameraRuntimeOptions,
+) -> CameraTask {
     let id = camera.id.clone();
     let handle = thread::Builder::new()
         .name(format!("pharus-{id}"))
         .spawn(move || {
             let _ = gst::init();
+            let events = options.events.clone();
             if let Err(error) = run_camera(
                 &camera,
                 &detector,
                 &output,
                 &pipeline_config,
                 stall_timeout,
-                stats_interval,
+                &options,
                 &shutdown,
             ) {
+                let message = format!("{error:#}");
+                emit(
+                    events.as_ref(),
+                    DaemonEvent::Error {
+                        camera_id: Some(camera.id.clone()),
+                        message: message.clone(),
+                    },
+                );
+                emit_camera_state(
+                    events.as_ref(),
+                    &camera.id,
+                    CameraState::Stopped,
+                    Some(message.clone()),
+                );
                 eprintln!("pharus[{}]: {error:#}", camera.id);
             }
         })
@@ -89,25 +138,36 @@ pub fn spawn_camera_with_stats(
     CameraTask { id, handle }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_camera(
     camera: &CameraConfig,
     detector: &ResolvedDetector,
     output: &OutputConfig,
     pipeline_config: &PipelineConfig,
     stall_timeout: Duration,
-    stats_interval: Option<Duration>,
+    options: &CameraRuntimeOptions,
     shutdown: &AtomicBool,
 ) -> Result<()> {
     let mut backoff = INITIAL_BACKOFF;
-    let stats_enabled = stats_interval.is_some();
+    let stats_logging = options.stats_interval.is_some();
+    let collect_stats = stats_logging || options.metrics_enabled;
+    let metrics_enabled = options.metrics_enabled;
+    let events = options.events.as_ref();
     let stats_detector_supported = supports_detection_decoder(detector);
     let mut stats = StatsTracker::new();
     let label_filter = LabelFilter::resolve(detector, &output.label_filter)?;
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
+            emit_camera_state(
+                events,
+                &camera.id,
+                CameraState::Stopped,
+                Some("Shutdown".to_string()),
+            );
             return Ok(());
         }
+        emit_camera_state(events, &camera.id, CameraState::Starting, None);
 
         let camera_dir = output.root.join(&camera.id);
         fs::create_dir_all(&camera_dir)
@@ -129,6 +189,9 @@ fn run_camera(
         )?;
         if removed > 0 {
             stats.record_pruned(removed);
+            if collect_stats {
+                publish_stats_update(events, &camera.id, stats.totals());
+            }
             eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id);
         }
         let start_index = next_free_index(&camera_dir)?;
@@ -157,7 +220,7 @@ fn run_camera(
             camera,
             &output_spec,
             pipeline_config,
-            stats_enabled,
+            collect_stats,
         )?;
 
         match output.naming {
@@ -177,8 +240,28 @@ fn run_camera(
         let runner = match PipelineRunner::build(&description) {
             Ok(runner) => runner,
             Err(error) => {
-                eprintln!("pharus[{}]: cannot build pipeline: {error:#}", camera.id);
+                let message = format!("{error:#}");
+                eprintln!("pharus[{}]: cannot build pipeline: {message}", camera.id);
+                emit(
+                    events,
+                    DaemonEvent::Error {
+                        camera_id: Some(camera.id.clone()),
+                        message: message.clone(),
+                    },
+                );
+                emit_camera_state(
+                    events,
+                    &camera.id,
+                    CameraState::Restarting,
+                    Some(format!("cannot build pipeline: {message}")),
+                );
                 if sleep_backoff(&mut backoff, shutdown) {
+                    emit_camera_state(
+                        events,
+                        &camera.id,
+                        CameraState::Stopped,
+                        Some("Shutdown".to_string()),
+                    );
                     return Ok(());
                 }
                 continue;
@@ -186,7 +269,7 @@ fn run_camera(
         };
 
         let needs_detections = output.metadata || label_filter.is_some();
-        let collect_detections = needs_detections || (stats_enabled && stats_detector_supported);
+        let collect_detections = needs_detections || (collect_stats && stats_detector_supported);
         let mut metadata = if collect_detections {
             match MetadataCollector::new(&runner, detector, camera) {
                 Ok(collector) => Some(collector),
@@ -210,13 +293,34 @@ fn run_camera(
 
         stats.begin_pipeline();
         if let Err(error) = runner.play() {
-            eprintln!("pharus[{}]: cannot start pipeline: {error:#}", camera.id);
+            let message = format!("{error:#}");
+            eprintln!("pharus[{}]: cannot start pipeline: {message}", camera.id);
+            emit(
+                events,
+                DaemonEvent::Error {
+                    camera_id: Some(camera.id.clone()),
+                    message: message.clone(),
+                },
+            );
+            emit_camera_state(
+                events,
+                &camera.id,
+                CameraState::Restarting,
+                Some(format!("cannot start pipeline: {message}")),
+            );
             runner.stop();
             if sleep_backoff(&mut backoff, shutdown) {
+                emit_camera_state(
+                    events,
+                    &camera.id,
+                    CameraState::Stopped,
+                    Some("Shutdown".to_string()),
+                );
                 return Ok(());
             }
             continue;
         }
+        emit_camera_state(events, &camera.id, CameraState::Streaming, None);
 
         let started = Instant::now();
         let mut handler = SavedFrameHandler {
@@ -228,6 +332,7 @@ fn run_camera(
             pending: BTreeMap::new(),
             saved: 0,
             rejected: 0,
+            events: options.events.clone(),
         };
         let reason = stream_until_stopped(
             &runner,
@@ -236,39 +341,73 @@ fn run_camera(
             shutdown,
             metadata.as_mut(),
             &mut stats,
-            stats_interval,
+            options.stats_interval,
+            collect_stats,
+            metrics_enabled,
+            events,
         );
         if let Some(collector) = metadata.as_mut() {
             collector.drain_available();
         }
-        if stats_enabled {
+        if collect_stats {
             observe_stats(&runner, &handler, metadata.as_ref(), &mut stats);
+            publish_stats_update(events, &camera.id, stats.totals());
         }
         runner.stop();
         drain_saved_frames(&runner, &mut handler, metadata.as_mut());
         let pruned = prune_frames(camera, &camera_dir, output);
         stats.record_pruned(pruned);
-        if stats_enabled {
+        if collect_stats {
             observe_stats(&runner, &handler, metadata.as_ref(), &mut stats);
-            eprintln!("{}", stats.totals().format_log(&camera.id));
+            publish_stats_update(events, &camera.id, stats.totals());
+            if stats_logging {
+                eprintln!("{}", stats.totals().format_log(&camera.id));
+            }
+            publish_stats_summary(events, &camera.id, stats.totals(), true);
         }
+        let reason_text = reason.describe();
         match &reason {
             StopReason::Error(error) => {
+                emit(
+                    events,
+                    DaemonEvent::Error {
+                        camera_id: Some(camera.id.clone()),
+                        message: error.clone(),
+                    },
+                );
                 eprintln!("pharus[{}]: pipeline stopped: {error}", camera.id)
             }
             other => eprintln!("pharus[{}]: pipeline stopped: {other:?}", camera.id),
         }
+        emit_camera_state(
+            events,
+            &camera.id,
+            CameraState::Stopped,
+            Some(reason_text.clone()),
+        );
 
         match reason {
             StopReason::Eos if !camera.loop_ => return Ok(()),
             StopReason::Shutdown => return Ok(()),
             _ => {}
         }
+        emit_camera_state(
+            events,
+            &camera.id,
+            CameraState::Restarting,
+            Some(reason_text),
+        );
 
         if started.elapsed() >= BACKOFF_RESET_AFTER {
             backoff = INITIAL_BACKOFF;
         }
         if sleep_backoff(&mut backoff, shutdown) {
+            emit_camera_state(
+                events,
+                &camera.id,
+                CameraState::Stopped,
+                Some("Shutdown".to_string()),
+            );
             return Ok(());
         }
     }
@@ -307,6 +446,7 @@ struct SavedFrameHandler<'a> {
     pending: BTreeMap<u64, PendingFrame>,
     saved: u64,
     rejected: u64,
+    events: Option<EventPublisher>,
 }
 
 impl SavedFrameHandler<'_> {
@@ -343,9 +483,39 @@ impl SavedFrameHandler<'_> {
         for (_, frame) in pending {
             if frame.annotated.is_some() || frame.raw.is_some() {
                 self.rejected = self.rejected.saturating_add(1);
+                emit(
+                    self.events.as_ref(),
+                    DaemonEvent::FrameRejected {
+                        camera_id: self.camera.id.clone(),
+                        reason: FrameRejectReason::PendingDiscarded,
+                    },
+                );
             }
             self.discard_pending_frame(frame);
         }
+    }
+
+    fn record_rename_failure(&mut self, error: &anyhow::Error) {
+        self.rejected = self.rejected.saturating_add(1);
+        let message = format!("{error:#}");
+        emit(
+            self.events.as_ref(),
+            DaemonEvent::FrameRejected {
+                camera_id: self.camera.id.clone(),
+                reason: FrameRejectReason::RenameFailed,
+            },
+        );
+        emit(
+            self.events.as_ref(),
+            DaemonEvent::Error {
+                camera_id: Some(self.camera.id.clone()),
+                message: message.clone(),
+            },
+        );
+        eprintln!(
+            "pharus[{}]: cannot rename saved frame: {message}",
+            self.camera.id
+        );
     }
 
     fn handle(&mut self, message: &gst::Message, metadata: Option<&mut MetadataCollector>) {
@@ -427,6 +597,13 @@ impl SavedFrameHandler<'_> {
         if let Some(filter) = self.label_filter {
             if !filter.matches(&detections) {
                 self.rejected = self.rejected.saturating_add(1);
+                emit(
+                    self.events.as_ref(),
+                    DaemonEvent::FrameRejected {
+                        camera_id: self.camera.id.clone(),
+                        reason: FrameRejectReason::LabelFilter,
+                    },
+                );
                 self.discard_file(&annotated_source);
                 if let Some(raw) = raw_source.as_deref() {
                     self.discard_file(raw);
@@ -450,11 +627,7 @@ impl SavedFrameHandler<'_> {
             match renamed {
                 Ok((annotated, raw)) => (annotated, Some(raw)),
                 Err(error) => {
-                    self.rejected = self.rejected.saturating_add(1);
-                    eprintln!(
-                        "pharus[{}]: cannot rename saved frame: {error:#}",
-                        self.camera.id
-                    );
+                    self.record_rename_failure(&error);
                     return;
                 }
             }
@@ -466,11 +639,7 @@ impl SavedFrameHandler<'_> {
                     match rename_to_timestamped(&annotated_source, self.camera_dir, now) {
                         Ok(target) => Some(target),
                         Err(error) => {
-                            self.rejected = self.rejected.saturating_add(1);
-                            eprintln!(
-                                "pharus[{}]: cannot rename saved frame: {error:#}",
-                                self.camera.id
-                            );
+                            self.record_rename_failure(&error);
                             return;
                         }
                     }
@@ -483,11 +652,7 @@ impl SavedFrameHandler<'_> {
                     ) {
                         Ok(target) => Some(target),
                         Err(error) => {
-                            self.rejected = self.rejected.saturating_add(1);
-                            eprintln!(
-                                "pharus[{}]: cannot rename saved frame: {error:#}",
-                                self.camera.id
-                            );
+                            self.record_rename_failure(&error);
                             return;
                         }
                     }
@@ -501,10 +666,30 @@ impl SavedFrameHandler<'_> {
         if self.output.metadata {
             let raw_sidecar_detections = raw_path.as_ref().map(|_| detections.clone());
             self.write_sidecar(&jpeg_path, now, detections);
-            if let (Some(raw_path), Some(raw_detections)) = (raw_path, raw_sidecar_detections) {
-                self.write_sidecar(&raw_path, now, raw_detections);
+            if let (Some(raw_path), Some(raw_detections)) =
+                (raw_path.as_ref(), raw_sidecar_detections)
+            {
+                self.write_sidecar(raw_path, now, raw_detections);
             }
         }
+        let filename = jpeg_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let raw_filename = raw_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
+        emit(
+            self.events.as_ref(),
+            DaemonEvent::FrameSaved {
+                camera_id: self.camera.id.clone(),
+                filename,
+                raw_filename,
+            },
+        );
     }
 
     fn write_sidecar(&self, jpeg_path: &Path, now: SystemTime, detections: Vec<Detection>) {
@@ -517,8 +702,16 @@ impl SavedFrameHandler<'_> {
             detections,
         );
         if let Err(error) = write_metadata_sidecar(jpeg_path, &frame_metadata) {
+            let message = format!("{error:#}");
+            emit(
+                self.events.as_ref(),
+                DaemonEvent::Error {
+                    camera_id: Some(self.camera.id.clone()),
+                    message: message.clone(),
+                },
+            );
             eprintln!(
-                "pharus[{}]: cannot write metadata sidecar: {error:#}",
+                "pharus[{}]: cannot write metadata sidecar: {message}",
                 self.camera.id
             );
         }
@@ -543,6 +736,7 @@ fn drain_saved_frames(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_until_stopped(
     runner: &PipelineRunner,
     handler: &mut SavedFrameHandler<'_>,
@@ -551,11 +745,15 @@ fn stream_until_stopped(
     mut metadata: Option<&mut MetadataCollector>,
     stats: &mut StatsTracker,
     stats_interval: Option<Duration>,
+    collect_stats: bool,
+    metrics_enabled: bool,
+    events: Option<&EventPublisher>,
 ) -> StopReason {
     let mut last_input = None;
     let mut last_input_change = Instant::now();
     let mut last_prune = Instant::now();
     let mut last_stats = Instant::now();
+    let mut last_metrics = Instant::now();
     let prune_interval = if handler.output.max_files_per_camera.is_some() {
         CAP_PRUNE_INTERVAL
     } else {
@@ -620,17 +818,83 @@ fn stream_until_stopped(
         if last_prune.elapsed() >= prune_interval {
             let removed = prune_frames(handler.camera, handler.camera_dir, handler.output);
             stats.record_pruned(removed);
+            if removed > 0 && collect_stats {
+                publish_stats_update(events, &handler.camera.id, stats.totals());
+            }
             last_prune = Instant::now();
         }
 
-        if let Some(interval) = stats_interval {
-            if last_stats.elapsed() >= interval {
+        let log_due = stats_interval.is_some_and(|interval| last_stats.elapsed() >= interval);
+        let metrics_due = metrics_enabled && last_metrics.elapsed() >= METRICS_SAMPLE_INTERVAL;
+        if log_due || metrics_due {
+            if collect_stats {
                 observe_stats(runner, handler, metadata.as_deref(), stats);
+                publish_stats_update(events, &handler.camera.id, stats.totals());
+            }
+            if log_due {
                 eprintln!("{}", stats.totals().format_log(&handler.camera.id));
+                publish_stats_summary(events, &handler.camera.id, stats.totals(), false);
                 last_stats = Instant::now();
+            }
+            if metrics_due {
+                last_metrics = Instant::now();
             }
         }
     }
+}
+
+fn emit(events: Option<&EventPublisher>, event: DaemonEvent) {
+    if let Some(events) = events {
+        let _ = events.try_send(event);
+    }
+}
+
+fn emit_camera_state(
+    events: Option<&EventPublisher>,
+    camera_id: &str,
+    state: CameraState,
+    reason: Option<String>,
+) {
+    emit(
+        events,
+        DaemonEvent::CameraState {
+            camera_id: camera_id.to_string(),
+            state,
+            reason,
+        },
+    );
+}
+
+fn publish_stats_update(events: Option<&EventPublisher>, camera_id: &str, stats: &CameraStats) {
+    let Some(events) = events else {
+        return;
+    };
+    let _ = events.try_send(DaemonEvent::StatsUpdate {
+        camera_id: camera_id.to_string(),
+        stats: stats.clone(),
+    });
+    if let Some(detections) = stats.detections {
+        let _ = events.try_send(DaemonEvent::DetectionUpdate {
+            camera_id: camera_id.to_string(),
+            detections,
+        });
+    }
+}
+
+fn publish_stats_summary(
+    events: Option<&EventPublisher>,
+    camera_id: &str,
+    stats: &CameraStats,
+    final_update: bool,
+) {
+    emit(
+        events,
+        DaemonEvent::StatsSummary {
+            camera_id: camera_id.to_string(),
+            stats: stats.clone(),
+            final_update,
+        },
+    );
 }
 
 fn observe_stats(
@@ -738,4 +1002,15 @@ enum StopReason {
     Stalled,
     Error(String),
     Shutdown,
+}
+
+impl StopReason {
+    fn describe(&self) -> String {
+        match self {
+            StopReason::Eos => "Eos".to_string(),
+            StopReason::Stalled => "Stalled".to_string(),
+            StopReason::Error(error) => error.clone(),
+            StopReason::Shutdown => "Shutdown".to_string(),
+        }
+    }
 }

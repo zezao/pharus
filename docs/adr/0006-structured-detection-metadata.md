@@ -231,5 +231,6 @@ Rejected to preserve existing output behavior. The feature is opt-in with
 - Done: per-camera statistics reuse the detector appsink decoder for detection
   counts without writing sidecars when metadata is off
   ([ADR 0009](0009-camera-statistics.md)).
-- Structured events, metrics, tracking, and indexes remain roadmap work
-  (`B3`, `B4`, `C3`, `E1`).
+- Structured events and Prometheus metrics are now implemented separately from
+  the metadata decoder ([ADR 0010](0010-events-and-metrics.md)); tracking and
+  indexes remain roadmap work (`C3`, `E1`).
