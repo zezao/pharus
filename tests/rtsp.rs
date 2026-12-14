@@ -46,6 +46,14 @@ fn write_labels(path: &Path) {
     }
 }
 
+fn skip_without_nnstreamer() -> bool {
+    if pharus::nnstreamer_available() {
+        return false;
+    }
+    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    true
+}
+
 fn cpu_detector(model: PathBuf, labels: PathBuf, shared_key: &str) -> ResolvedDetector {
     let config = DetectorConfig {
         backend: Backend::Cpu,
@@ -218,6 +226,9 @@ fn two_rtsp_pipelines_use_the_real_videos() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
     let Some(first_server) = RtspServer::start(&first_video) else {
         eprintln!("skipping: test-launch is not available");
         return;
@@ -299,6 +310,9 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
     let Some(first_server) = RtspServer::start(&first_video) else {
         eprintln!("skipping: test-launch is not available");
         return;

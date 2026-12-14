@@ -34,6 +34,14 @@ fn write_labels(path: &Path) {
     }
 }
 
+fn skip_without_nnstreamer() -> bool {
+    if pharus::nnstreamer_available() {
+        return false;
+    }
+    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    true
+}
+
 fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -66,6 +74,9 @@ fn sigint_stops_the_daemon_after_flushing_frames() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
     let Some(video) = video_path("crowded_city.mp4") else {
         eprintln!("skipping: videos/crowded_city.mp4 is not available");
         return;
@@ -155,6 +166,9 @@ height = 360
 
 #[test]
 fn an_unloadable_model_fails_fast() {
+    if skip_without_nnstreamer() {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
     write_labels(&labels);
@@ -253,6 +267,9 @@ fn disk_limits_prune_old_frames_across_restarts() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
     let Some(video) = video_path("crowded_city.mp4") else {
         eprintln!("skipping: videos/crowded_city.mp4 is not available");
         return;
@@ -403,6 +420,9 @@ fn a_looping_file_keeps_writing_after_eos() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
@@ -489,6 +509,9 @@ fn timestamp_names_survive_a_daemon_restart() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
@@ -619,6 +642,9 @@ fn metadata_sidecars_match_saved_frames_in_both_naming_modes() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
@@ -710,6 +736,9 @@ fn metadata_sidecars_survive_restarts_and_mode_transitions() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");

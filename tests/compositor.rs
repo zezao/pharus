@@ -37,6 +37,14 @@ fn write_labels(path: &Path) {
     }
 }
 
+fn skip_without_nnstreamer() -> bool {
+    if pharus::nnstreamer_available() {
+        return false;
+    }
+    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    true
+}
+
 fn cpu_detector(model: PathBuf, labels: PathBuf) -> ResolvedDetector {
     let config = DetectorConfig {
         backend: Backend::Cpu,
@@ -85,6 +93,9 @@ fn real_video_does_not_explode_the_saved_frame_count() {
         eprintln!("skipping: videos/crowded_city.mp4 is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");

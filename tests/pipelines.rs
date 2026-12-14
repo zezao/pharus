@@ -30,6 +30,14 @@ fn write_labels(path: &Path) {
     }
 }
 
+fn skip_without_nnstreamer() -> bool {
+    if pharus::nnstreamer_available() {
+        return false;
+    }
+    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    true
+}
+
 fn make_video(path: &Path, pattern: &str) {
     let description = format!(
         "videotestsrc num-buffers=10 pattern={pattern} \
@@ -273,6 +281,9 @@ fn two_cpu_pipelines_share_a_key_and_reach_eos() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
@@ -306,6 +317,9 @@ fn gated_cpu_pipeline_reaches_eos() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
@@ -349,6 +363,9 @@ fn cooldown_limits_saved_frames() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
@@ -530,6 +547,9 @@ fn timestamp_pipeline_writes_unique_frames_across_restarts() {
         eprintln!("skipping: the CPU test model is not available");
         return;
     };
+    if skip_without_nnstreamer() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let labels = directory.path().join("labels.txt");
@@ -586,6 +606,9 @@ fn two_coral_pipelines_share_a_key_and_reach_eos() {
     };
     if !coral_present() {
         eprintln!("skipping: no Coral EdgeTPU is visible");
+        return;
+    }
+    if skip_without_nnstreamer() {
         return;
     }
 

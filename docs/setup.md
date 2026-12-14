@@ -264,12 +264,14 @@ meson test -C /path/to/nnstreamer/build \
 ```
 
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
-the `inter` plugin, or the Coral is missing. The NNStreamer USB tests skip
-cleanly when no Coral is present. The GitHub Actions workflow runs
-`cargo fmt --check`, clippy, the RTSP helper build, and `cargo test` on Ubuntu.
-It downloads the public CPU model and generates small synthetic MP4 clips with
-`scripts/prepare-test-assets`, then caches both, so the CPU integration tests
-run; the Coral tests stay disabled in CI.
+the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
+The NNStreamer USB tests skip cleanly when no Coral is present. The GitHub
+Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper build, and
+`cargo test` on Ubuntu. It downloads the public CPU model and generates small
+synthetic MP4 clips with `scripts/prepare-test-assets`, then caches both. The
+runner does not install NNStreamer, so the CPU inference integration tests skip
+there unless the NNStreamer plugins are available; the Coral tests stay
+disabled in CI.
 
 ## 9. Troubleshooting
 

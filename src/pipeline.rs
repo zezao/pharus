@@ -51,6 +51,21 @@ pub fn quote_gst(value: &str) -> String {
     quoted
 }
 
+pub fn nnstreamer_available() -> bool {
+    if gst::init().is_err() {
+        return false;
+    }
+    [
+        "tensor_converter",
+        "tensor_filter",
+        "tensor_decoder",
+        "tensor_mux",
+        "tensor_if",
+    ]
+    .iter()
+    .all(|name| gst::ElementFactory::find(name).is_some())
+}
+
 pub fn render_pipeline(
     detector: &ResolvedDetector,
     camera: &CameraConfig,
