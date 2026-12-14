@@ -114,6 +114,7 @@ fn run_two_pipelines(
         display: None,
         max_files: None,
         cooldown_seconds: None,
+        metadata: false,
     };
     fs::create_dir_all(&first_directory).unwrap();
     fs::create_dir_all(&second_directory).unwrap();
@@ -250,6 +251,7 @@ fn changing_the_model_changes_the_rendered_pipeline() {
         display: None,
         max_files: None,
         cooldown_seconds: None,
+        metadata: false,
     };
     let camera = camera("model", &directory.path().join("clip.webm"), 320, 240);
     let yolo_pipeline =
@@ -322,6 +324,7 @@ fn gated_cpu_pipeline_reaches_eos() {
         )),
         max_files: None,
         cooldown_seconds: None,
+        metadata: false,
     };
     fs::create_dir_all(output.root.join("gated")).unwrap();
     let description = render_pipeline(
@@ -362,6 +365,7 @@ fn cooldown_limits_saved_frames() {
         display: None,
         max_files: None,
         cooldown_seconds: Some(2),
+        metadata: false,
     };
     let camera_directory = output.root.join("cooldown");
     fs::create_dir_all(&camera_directory).unwrap();
@@ -542,6 +546,7 @@ fn timestamp_pipeline_writes_unique_frames_across_restarts() {
         display: None,
         max_files: None,
         cooldown_seconds: None,
+        metadata: false,
     };
     let camera = camera("timestamp", &video, 320, 240);
     fs::create_dir_all(output.root.join(&camera.id)).unwrap();

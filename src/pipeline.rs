@@ -34,6 +34,7 @@ pub struct OutputSpec {
     pub display: Option<DisplayTarget>,
     pub max_files: Option<u32>,
     pub cooldown_seconds: Option<u32>,
+    pub metadata: bool,
 }
 
 pub fn quote_gst(value: &str) -> String {
@@ -68,14 +69,29 @@ pub fn render_pipeline(
         .map(|files| format!(" max-files={files}"))
         .unwrap_or_default();
     let (location, sink_options) = match output.naming {
-        NamingMode::Counter => (
-            quote_gst(&camera_dir.join("frame%08d.jpg").to_string_lossy()),
-            format!(" index={}{max_files}", output.start_index),
-        ),
+        NamingMode::Counter => {
+            let post_messages = if output.metadata {
+                " post-messages=true"
+            } else {
+                ""
+            };
+            (
+                quote_gst(&camera_dir.join("frame%08d.jpg").to_string_lossy()),
+                format!(" index={}{max_files}{post_messages}", output.start_index),
+            )
+        }
         NamingMode::Timestamp => (
             quote_gst(&camera_dir.join("frame_pending%08d.jpg").to_string_lossy()),
             " index=1 post-messages=true".to_string(),
         ),
+    };
+    let metadata_branch = if output.metadata {
+        format!(
+            "det. ! {Q_DROP_20} ! appsink name=metadata_sink sync=false async=false \
+             emit-signals=false max-buffers=16 leaky-type=downstream"
+        )
+    } else {
+        String::new()
     };
     let pacing = if camera.uri.starts_with("file://") {
         "identity sync=true ! "
@@ -187,9 +203,14 @@ pub fn render_pipeline(
              ! {Q_DROP_50} ! multifilesink location={location}{sink_options}",
             jpeg_quality = output.jpeg_quality,
         );
+        let metadata_line = if metadata_branch.is_empty() {
+            String::new()
+        } else {
+            format!("\n{metadata_branch}")
+        };
         Ok(format!(
             "{source}\n{detect_branch}\n{mux_chain}\n{detector_to_mux}\n\
-             {compositor_defs}{compositor}\n{video_branch}\n{overlay_branch}\n{save}"
+             {compositor_defs}{compositor}\n{video_branch}\n{overlay_branch}{metadata_line}\n{save}"
         ))
     } else {
         let save = format!(
@@ -201,8 +222,13 @@ pub fn render_pipeline(
              ! multifilesink location={location}{sink_options}",
             jpeg_quality = output.jpeg_quality,
         );
+        let metadata_line = if metadata_branch.is_empty() {
+            String::new()
+        } else {
+            format!("\n{metadata_branch}")
+        };
         Ok(format!(
-            "{source}\n{detect_branch}\n{compositor_defs}{save}\n{video_branch}\n{overlay_branch}"
+            "{source}\n{detect_branch}\n{compositor_defs}{save}\n{video_branch}\n{overlay_branch}{metadata_line}"
         ))
     }
 }
@@ -248,7 +274,9 @@ pub fn next_free_index(camera_dir: &Path) -> Result<u64> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if let Some(number) = parse_frame_number(name) {
+        if let Some(number) =
+            parse_frame_number(name).or_else(|| parse_counter_sidecar_number(name))
+        {
             highest = highest.max(number);
         }
     }
@@ -256,11 +284,35 @@ pub fn next_free_index(camera_dir: &Path) -> Result<u64> {
 }
 
 fn parse_frame_number(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix("frame")?.strip_suffix(".jpg")?;
+    parse_counter_name(name, ".jpg")
+}
+
+fn parse_counter_sidecar_number(name: &str) -> Option<u64> {
+    parse_counter_name(name, ".json")
+}
+
+fn parse_counter_name(name: &str, extension: &str) -> Option<u64> {
+    let digits = name.strip_prefix("frame")?.strip_suffix(extension)?;
     if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     digits.parse().ok()
+}
+
+pub fn metadata_sidecar_path(frame: &Path) -> PathBuf {
+    frame.with_extension("json")
+}
+
+pub fn format_utc_timestamp(time: SystemTime) -> String {
+    let (year, month, day, hour, minute, second, nanos) = utc_parts(time);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
+}
+
+pub fn unix_time_ns(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +333,7 @@ pub fn timestamped_frame_name(time: SystemTime) -> String {
     format!("frame_{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}.{nanos:09}Z.jpg")
 }
 
-fn utc_parts(time: SystemTime) -> (i64, u32, u32, u32, u32, u32, u32) {
+pub(crate) fn utc_parts(time: SystemTime) -> (i64, u32, u32, u32, u32, u32, u32) {
     let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_seconds = duration.as_secs();
     let nanos = duration.subsec_nanos();
@@ -388,7 +440,7 @@ pub fn unique_timestamped_frame_path(camera_dir: &Path, time: SystemTime) -> Pat
         } else {
             camera_dir.join(format!("{stem}_{suffix}.jpg"))
         };
-        if !candidate.exists() {
+        if !candidate.exists() && !metadata_sidecar_path(&candidate).exists() {
             return candidate;
         }
         suffix += 1;
@@ -411,6 +463,12 @@ pub fn rename_to_timestamped(
         } else {
             camera_dir.join(format!("{stem}_{suffix}.jpg"))
         };
+        if metadata_sidecar_path(&target).exists() {
+            suffix = suffix
+                .checked_add(1)
+                .context("too many timestamped frame name collisions")?;
+            continue;
+        }
         match move_without_overwrite(source, &target) {
             Ok(()) => return Ok(target),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -640,8 +698,28 @@ pub fn prune_camera_dir(
                     .with_context(|| format!("cannot remove {}", frame.path.display()))
             }
         }
+        remove_sidecar_if_file(&frame.path)?;
     }
     Ok(deleted)
+}
+
+fn remove_sidecar_if_file(frame: &Path) -> Result<()> {
+    let sidecar = metadata_sidecar_path(frame);
+    match fs::symlink_metadata(&sidecar) {
+        Ok(metadata) if metadata.is_file() => match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot remove {}", sidecar.display()))
+            }
+        },
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", sidecar.display()))
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -811,6 +889,7 @@ mod tests {
             display: None,
             max_files: None,
             cooldown_seconds: None,
+            metadata: false,
         }
     }
 
@@ -869,6 +948,61 @@ mod tests {
         assert!(pipeline.contains(" index=7"));
         assert!(!pipeline.contains("post-messages"));
         assert!(!pipeline.contains("frame_pending"));
+    }
+
+    #[test]
+    fn metadata_adds_an_appsink_branch_and_counter_completion_messages() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
+        let mut output = output();
+        output.metadata = true;
+        output.max_files = Some(250);
+        output.cooldown_seconds = Some(4);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains(
+            "det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0 \
+             ! appsink name=metadata_sink sync=false async=false emit-signals=false \
+             max-buffers=16 leaky-type=downstream"
+        ));
+        assert!(pipeline.contains(
+            "location=\"/tmp/detections with space/cam0/frame%08d.jpg\" \
+             index=7 max-files=250 post-messages=true"
+        ));
+        assert!(pipeline
+            .contains("videorate name=save_rate drop-only=true ! video/x-raw,framerate=1/4"));
+        assert!(pipeline.contains("compared-value-option=0:0:0:0,2"));
+
+        output.naming = NamingMode::Timestamp;
+        let timestamped =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(timestamped.contains("appsink name=metadata_sink"));
+        assert!(timestamped.contains(
+            "location=\"/tmp/detections with space/cam0/frame_pending%08d.jpg\" \
+             index=1 post-messages=true"
+        ));
+        assert!(!timestamped.contains("max-files"));
+    }
+
+    #[test]
+    fn metadata_default_pipeline_has_no_appsink_or_extra_messages() {
+        let detector = detector("yolov5", None, false, None);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
+        assert!(!pipeline.contains("appsink"));
+        assert!(!pipeline.contains("metadata_sink"));
+        assert!(!pipeline.contains("post-messages"));
+    }
+
+    #[test]
+    fn metadata_adds_an_appsink_branch_without_gating() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.metadata = true;
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains("appsink name=metadata_sink"));
+        assert!(pipeline.contains("post-messages=true"));
+        assert!(!pipeline.contains("tensor_if"));
     }
 
     #[test]
@@ -988,6 +1122,15 @@ mod tests {
         assert_eq!(next_free_index(directory.path()).unwrap(), 42);
     }
 
+    #[test]
+    fn start_index_skips_an_orphaned_counter_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("frame00000001.jpg"), b"x").unwrap();
+        fs::write(directory.path().join("frame00000050.json"), b"x").unwrap();
+        write_timestamped(directory.path(), 1_700_000_000);
+        assert_eq!(next_free_index(directory.path()).unwrap(), 51);
+    }
+
     fn write_frame(directory: &Path, number: u64) -> PathBuf {
         let path = directory.join(format!("frame{number:08}.jpg"));
         fs::write(&path, b"x").unwrap();
@@ -1093,6 +1236,24 @@ mod tests {
             parse_timestamped_frame_name(target.file_name().unwrap().to_str().unwrap()),
             Some(time)
         );
+    }
+
+    #[test]
+    fn renaming_a_saved_frame_skips_an_existing_sidecar_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 7);
+        let base = timestamped_frame_path(directory.path(), time);
+        let base_sidecar = metadata_sidecar_path(&base);
+        fs::write(&base_sidecar, b"keep").unwrap();
+        let source = directory.path().join("frame_pending00000001.jpg");
+        fs::write(&source, b"new").unwrap();
+
+        let target = rename_to_timestamped(&source, directory.path(), time).unwrap();
+        assert_eq!(fs::read(&base_sidecar).unwrap(), b"keep");
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let target_name = target.file_name().unwrap().to_str().unwrap();
+        assert!(target_name.contains("_1.jpg"), "{target_name}");
+        assert_eq!(parse_timestamped_frame_name(target_name), Some(time));
     }
 
     #[test]
@@ -1229,6 +1390,59 @@ mod tests {
     }
 
     #[test]
+    fn prune_removes_sidecars_with_their_frames_and_keeps_unrelated_json() {
+        let directory = tempfile::tempdir().unwrap();
+        for number in 1..=3 {
+            let frame = write_frame(directory.path(), number);
+            fs::write(metadata_sidecar_path(&frame), b"meta").unwrap();
+        }
+        let unrelated = directory.path().join("notes.json");
+        fs::write(&unrelated, b"keep").unwrap();
+        let orphan = directory.path().join("frame00000099.json");
+        fs::write(&orphan, b"keep").unwrap();
+
+        let removed = prune_camera_dir(directory.path(), Some(1), None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!directory.path().join("frame00000001.jpg").exists());
+        assert!(!directory.path().join("frame00000001.json").exists());
+        assert!(!directory.path().join("frame00000002.json").exists());
+        assert!(directory.path().join("frame00000003.jpg").exists());
+        assert!(directory.path().join("frame00000003.json").exists());
+        assert!(unrelated.exists());
+        assert!(orphan.exists());
+    }
+
+    #[test]
+    fn prune_removes_sidecars_for_both_naming_styles_under_retention() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_counter = write_frame(directory.path(), 1);
+        let old_counter_sidecar = metadata_sidecar_path(&old_counter);
+        fs::write(&old_counter_sidecar, b"meta").unwrap();
+        let recent_counter = write_frame(directory.path(), 2);
+        let recent_counter_sidecar = metadata_sidecar_path(&recent_counter);
+        fs::write(&recent_counter_sidecar, b"meta").unwrap();
+        let old_timestamp = write_timestamped(directory.path(), 1_600_000_000);
+        let old_timestamp_sidecar = metadata_sidecar_path(&old_timestamp);
+        fs::write(&old_timestamp_sidecar, b"meta").unwrap();
+        let recent_timestamp = write_timestamped(directory.path(), 1_700_000_000);
+        let recent_timestamp_sidecar = metadata_sidecar_path(&recent_timestamp);
+        fs::write(&recent_timestamp_sidecar, b"meta").unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        set_modified(&old_counter, now - Duration::from_secs(30 * 24 * 60 * 60));
+
+        let removed = prune_camera_dir(directory.path(), None, Some(5), now).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!old_counter.exists());
+        assert!(!old_counter_sidecar.exists());
+        assert!(!old_timestamp.exists());
+        assert!(!old_timestamp_sidecar.exists());
+        assert!(recent_counter.exists());
+        assert!(recent_counter_sidecar.exists());
+        assert!(recent_timestamp.exists());
+        assert!(recent_timestamp_sidecar.exists());
+    }
+
+    #[test]
     fn prune_is_a_no_op_when_both_limits_are_unset() {
         let directory = tempfile::tempdir().unwrap();
         write_frame(directory.path(), 1);
@@ -1285,6 +1499,7 @@ mod latency_tests {
             display: None,
             max_files: None,
             cooldown_seconds: None,
+            metadata: false,
         };
         let config = PipelineConfig {
             compositor_latency_ms: 250,

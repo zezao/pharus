@@ -159,7 +159,12 @@ find detections/demo -name 'frame*.jpg' | head
 ```
 
 The same find command matches timestamp names such as
-`frame_20261213T161845.123456789Z.jpg`.
+`frame_20261213T161845.123456789Z.jpg`. With `output.metadata = true`, each
+saved JPEG also has a same-stem `.json` sidecar:
+
+```bash
+find detections/demo -name 'frame*.json' | head
+```
 
 The CPU backend is slower than the Coral. Start with `detect_fps = 1` or `2`.
 
@@ -196,14 +201,16 @@ windows; set `display_mode = "windows"` to choose that path explicitly.
 For the same demo on the Coral, start from
 `config/pharus.coral-rtsp-demo.example.toml`.
 
-### Disk safeguards
+### Metadata sidecars and disk safeguards
 
-Saved-frame names default to counters (`frame%08d.jpg`). Set `naming` and the
-optional safeguards to bound the detection frames:
+Saved-frame names default to counters (`frame%08d.jpg`). Set `naming`,
+`metadata`, and the optional safeguards to bound the detection frames and save
+structured metadata:
 
 ```toml
 [output]
 naming = "counter"           # or "timestamp"
+metadata = false             # true writes a JSON sidecar next to each JPEG
 max_files_per_camera = 5000  # delete the oldest frame when a camera exceeds this
 retention_days = 7           # delete frames older than this
 cooldown_seconds = 2         # keep at least this many seconds between saves
@@ -219,11 +226,28 @@ overlay, JPEG, write) and can lag more under a backlog. If a name already
 exists, `_1`, `_2`, and so on are appended instead of overwriting it. Stale
 pending files are removed at startup.
 
+With `metadata = true`, every saved frame gets a `<jpeg-stem>.json` sidecar in
+the same directory, in both counter and timestamp naming modes. The JSON
+contains `camera_id`, `filename`, a UTC `timestamp` with nanoseconds,
+`timestamp_unix_ns`, `width`, `height`, and `detections`. Each detection has
+`label`, `class_id`, `score`, a pixel `box` (`x`, `y`, `width`, `height`), and
+a `normalized_box` (`xmin`, `ymin`, `xmax`, `ymax`). In timestamp mode the
+sidecar timestamp matches the timestamp in the JPEG filename. Sidecars are
+never overwritten: counter start indexing includes existing counter sidecars,
+timestamp renaming treats an existing companion `.json` as a collision, and
+pruning removes a frame's matching sidecar with it. Unrelated JSON files are
+never touched. Metadata defaults to `false`, so existing output is unchanged
+unless enabled. Decoding uses an `appsink` on the detector output and supports
+`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, and `yolov10`; other detector
+decoder modes are rejected at startup when metadata is enabled. See
+[ADR 0006](adr/0006-structured-detection-metadata.md) for the tensor details.
+
 The file and age limits default to unlimited; the cooldown is off by default.
 Limits are applied at startup, while streaming, and again when a camera stops,
 so they also cover files from earlier runs and both naming styles. Retention
 uses the timestamp in the name for timestamp files and the modification time
-for counter files.
+for counter files. Caps and retention count frames, not sidecars, and delete
+each removed frame's matching `.json` sidecar.
 
 ## 8. Verification
 
@@ -267,3 +291,8 @@ run; the Coral tests stay disabled in CI.
 - **Disk fills up.** Set `output.max_files_per_camera` and/or
   `output.retention_days`; both default to unlimited. Keep `detect_fps` low;
   see the warning in the [README](../README.md#warning-disk-use).
+- **Metadata sidecars are missing or startup rejects the mode.** Set
+  `output.metadata = true` and use one of the supported detector decoder modes
+  (`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, `yolov10`). Sidecars use
+  the same stem as the JPEG and are written after the sink completion message;
+  see [ADR 0006](adr/0006-structured-detection-metadata.md).

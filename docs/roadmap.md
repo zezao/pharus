@@ -12,7 +12,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 1. Disk safeguards (A1, A2): done as optional output settings; the defaults
    still keep every frame.
 2. Demo/GIF polish (G2); the CI asset cache (G1) is done.
-3. Better output (A4 to A6) and observability (B1, B2).
+3. Better output (A4, A6) and observability (B2); structured metadata (B1) and
+   Rust detection decoding (C1) are done as opt-in features.
 4. Recording (D1) and everything on top of detection (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -21,18 +22,18 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 | # | Item | Why later | Native hint |
 |---|---|---|---|
-| A1 | Disk cap per camera | **Done, optional:** `output.max_files_per_camera` | `multifilesink max-files=N` caps files written by the current run. The supervisor also prunes on startup, every second while capped, and on stop, which covers earlier runs |
-| A2 | Retention (age or total size, across restarts) | **Done for age, optional:** `output.retention_days` | The supervisor scans the camera directory at startup, every 60 s while retention is the only limit, and on stop; only `frame*.jpg` files are touched |
+| A1 | Disk cap per camera | **Done, optional:** `output.max_files_per_camera` | `multifilesink max-files=N` caps files written by the current run. The supervisor also prunes on startup, every second while capped, and on stop, which covers earlier runs. Caps count frames; matching `.json` sidecars are removed with deleted frames |
+| A2 | Retention (age or total size, across restarts) | **Done for age, optional:** `output.retention_days` | The supervisor scans the camera directory at startup, every 60 s while retention is the only limit, and on stop; only `frame*.jpg` files and their matching `.json` sidecars are touched |
 | A3 | Cooldown between saved frames | **Done, optional:** `output.cooldown_seconds` | The save branch's `videorate` target becomes `1/N`; detection and display rates are unchanged |
-| A4 | Label filters (for example `person`, `car` only) | Needs a way to look at class IDs | `tensor_if` can compare class values, but only for a fixed position; general filters probably need Rust (B3 or C1) |
-| A5 | Timestamped file names | **Done, optional:** `output.naming = "timestamp"`; counter names remain the default | `multifilesink post-messages=true` writes a staging counter, and the supervisor renames each completed file to a UTC `frame_YYYYMMDDTHHMMSS.NNNNNNNNNZ.jpg` with a collision suffix. Caps and retention recognize both naming styles. See [ADR 0005](adr/0005-saved-frame-output.md) |
+| A4 | Label filters (for example `person`, `car` only) | Needs a way to look at class IDs | `tensor_if` can compare class values, but only for a fixed position; general filters probably need Rust (B3 or C1). C1 now provides decoded detections in Rust when `output.metadata` is enabled |
+| A5 | Timestamped file names | **Done, optional:** `output.naming = "timestamp"`; counter names remain the default | `multifilesink post-messages=true` writes a staging counter, and the supervisor renames each completed file to a UTC `frame_YYYYMMDDTHHMMSS.NNNNNNNNNZ.jpg` with a collision suffix. Caps and retention recognize both naming styles. Optional metadata sidecars share the stem and collision suffix. See [ADR 0005](adr/0005-saved-frame-output.md) |
 | A6 | Raw frames in addition to annotated ones | Phase 1 draws boxes into the JPEG | Another `tee` branch to a second `multifilesink`, without the overlay |
 
 ## B. Observability
 
 | # | Item | Why later | Native hint |
 |---|---|---|---|
-| B1 | Structured metadata (JSON next to each JPEG) with labels, scores, boxes, time | Phase 1 only needs frames | Needs tensors in Rust, so an `appsink` on the detector output (see C1) |
+| B1 | Structured metadata (JSON next to each JPEG) with labels, scores, boxes, time | **Done, optional:** `output.metadata = true` (default `false`) | Adds an `appsink` branch on the detector output and decodes tensors in Rust (see C1). Writes `<jpeg-stem>.json` in both counter and timestamp modes with labels/classes, scores, boxes, and UTC time; collision-safe across restarts and mode changes, removed with pruned frames, and never overwrites unrelated files. See [ADR 0006](adr/0006-structured-detection-metadata.md) |
 | B2 | Statistics and counters per camera (frames in, dropped, detections, latency) | Logging is enough for Phase 1 | `videorate` exposes `in`, `out`, `drop`; queue levels are readable properties |
 | B3 | Typed event model with a bounded non-blocking channel to a consumer | No consumer exists yet | Keep media callbacks non-blocking and `try_send` into a Tokio channel |
 | B4 | Metrics endpoint (Prometheus style) | Needs B2 | A tiny HTTP listener in Rust |
@@ -42,7 +43,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 | # | Item | Why later | Native hint |
 |---|---|---|---|
-| C1 | Detection decoding in Rust (structured detections) | Phase 1 uses native decoding | `appsink` on the `tensor_filter` output, parse four float tensors. Unit-testable. Prerequisite for most of B and C |
+| C1 | Detection decoding in Rust (structured detections) | **Done:** `src/metadata.rs` decodes SSD four-tensor output plus YOLOv5/v8/v10 tensors from an `appsink` branch when `output.metadata = true`; unit-tested | Supervisor-owned appsink with no streaming-thread callbacks; static tensor memories or flexible `GstTensorMetaInfo` headers copied into Rust `Vec<f32>`. Prerequisite for most of B and C |
 | C2 | Motion gating (run the detector only when something moves) | Large feature on its own | Frame differencing on a downscaled copy; the detect branch is the place to add it |
 | C3 | Object tracking and object lifecycle | Needs C1 | Rust, or a native tracker if one fits |
 | C4 | Zones, masks, object filters | Needs C1 | Rust, applied to the decoded boxes |

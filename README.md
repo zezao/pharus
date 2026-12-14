@@ -17,8 +17,10 @@ descriptive English names.
 Phase 1 is implemented and hardware-validated on the USB Coral. The Rust daemon
 builds one NNStreamer pipeline per camera in one process, shares one EdgeTPU
 model through the patched `shared-tensor-filter-key` subplugin, and saves
-annotated detection frames with counter or UTC timestamp names. The CPU backend
-and the single-pipeline fallback remain available.
+annotated detection frames with counter or UTC timestamp names. Optional
+`output.metadata = true` adds a JSON sidecar next to each saved JPEG with
+labels/classes, scores, boxes, and UTC time. The CPU backend and the
+single-pipeline fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -69,6 +71,7 @@ RTSP camera or video file
    ─► frame has a detection above the threshold?
           yes ─► draw boxes ─► JPEG ─► detections/<camera-id>/frame00000001.jpg
                                       or frame_20261213T161845.123456789Z.jpg
+                                      + matching .json sidecar when metadata = true
 ```
 
 - Primary topology: one pipeline per camera, so a failing camera reconnects
@@ -86,9 +89,19 @@ RTSP camera or video file
   `output.naming = "timestamp"` for UTC names such as
   `frame_20261213T161845.123456789Z.jpg`; the supervisor renames completed
   `multifilesink` files and adds a suffix instead of overwriting.
+- Optional `output.metadata = true` writes `<jpeg-stem>.json` next to each
+  saved JPEG in both naming modes. It contains `camera_id`, `filename`, a UTC
+  `timestamp` with nanoseconds, image `width`/`height`, and `detections` with
+  `label`, `class_id`, `score`, pixel `box`, and `normalized_box`. Detection
+  tensors are read through an `appsink` branch and decoded in Rust (SSD and
+  YOLO modes); the native pipeline still draws boxes, gates, encodes, and
+  writes the JPEG. The default is `false`, so output is unchanged unless it is
+  enabled.
 - Optional `output.max_files_per_camera` and `output.retention_days` limit disk
-  use across restarts and both naming styles. `output.cooldown_seconds` keeps a
-  minimum gap between saved frames. All three default to unlimited or zero.
+  use across restarts and both naming styles. Pruning removes matching `.json`
+  sidecars with their frames; caps still count frames. `output.cooldown_seconds`
+  keeps a minimum gap between saved frames. All three default to unlimited or
+  zero.
 
 ## Layout
 
@@ -101,6 +114,7 @@ src/
   model.rs        # TFLite inspection and detector resolution
   pipeline.rs     # renders the template, start index, and frame pruning
   camera.rs       # one supervisor thread per camera
+  metadata.rs     # optional sidecar decoding, PTS pairing, JSON writing
   display.rs      # one tiled display pipeline over inter-video channels
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
@@ -160,6 +174,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0003: A Thin Rust Supervisor](docs/adr/0003-thin-rust-supervisor.md)
 - [ADR 0004: Detector Backends and Hardware](docs/adr/0004-detector-backends-and-hardware.md)
 - [ADR 0005: Saved-Frame Output](docs/adr/0005-saved-frame-output.md)
+- [ADR 0006: Structured Detection Metadata](docs/adr/0006-structured-detection-metadata.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -196,7 +211,13 @@ Package names and versions are in the [setup guide](docs/setup.md).
 - Timestamp names record when the finished JPEG was written, not the camera
   exposure time. They lag capture by the pipeline latency and can lag more if
   the supervisor has a bus backlog. Counter names use the file modification
-  time.
+  time for retention. Metadata sidecars use the same file-completion UTC time
+  in both naming modes; they are not sensor timestamps.
+- Metadata sidecars require one of the supported decoder modes
+  (`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, or `yolov10`). Enabling
+  metadata with another mode fails at startup. The JSON schema and Rust tensor
+  handling are documented in
+  [ADR 0006](docs/adr/0006-structured-detection-metadata.md).
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -212,13 +233,15 @@ JPEG, that is about 40 GB per day per camera in the worst case.
 
 Set `output.max_files_per_camera`, `output.retention_days`, and
 `output.cooldown_seconds` to bound this, and keep `detect_fps` low (1 or 2 is
-plenty for snapshots). Without limits, watch the disk and delete old folders by
-hand.
+plenty for snapshots). Metadata sidecars add a small JSON file per saved frame
+when `output.metadata = true`. Without limits, watch the disk and delete old
+folders by hand.
 
 ## Immediate next steps
 
 1. Submit the EdgeTPU shared-model patch upstream, then re-run the setup guide
    against the packaged NNStreamer.
-2. Decide whether to pursue structured metadata (roadmap B1).
+2. Extend `src/metadata.rs` when adding a new detector decoder mode, and add a
+   synthetic tensor test for it (roadmap C1/B1).
 3. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
    upgrades, and retest the tiled display on WSLg.

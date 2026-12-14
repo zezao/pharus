@@ -27,6 +27,7 @@ shared_key = "pharus-detector" # every camera pipeline shares this model instanc
 root = "detections"            # frames go to <root>/<camera-id>/frameNNNNNNNN.jpg (or frame_...Z.jpg)
 jpeg_quality = 85
 naming = "counter"            # "counter" (frame%08d.jpg) or "timestamp" (UTC frame_...Z.jpg)
+metadata = false               # true writes a JSON sidecar next to each saved JPEG
 display = false                # true opens a video window for testing
 display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
 display_mode = "tiled"         # one tiled window; "windows" uses display_sink per camera
@@ -43,8 +44,8 @@ stall_timeout_seconds = 15
 [pipeline]
 compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves
 
-# There is still no cooldown between saves. Keep detect_fps low, and enable the
-# optional disk limits above when running unattended.
+# The defaults apply no cooldown or disk limits. Keep detect_fps low, and enable
+# the optional disk limits above when running unattended.
 
 [[cameras]]
 id = "cam0"

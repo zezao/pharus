@@ -10,10 +10,11 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use crate::config::{CameraConfig, DisplayMode, NamingMode, OutputConfig, PipelineConfig};
+use crate::metadata::{write_metadata_sidecar, FrameMetadata, MetadataCollector};
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
-    next_free_index, prune_camera_dir, remove_pending_frames, rename_saved_frame, render_pipeline,
-    DisplayTarget, OutputSpec, PipelineRunner,
+    next_free_index, prune_camera_dir, remove_pending_frames, rename_to_timestamped,
+    render_pipeline, saved_frame, DisplayTarget, OutputSpec, PipelineRunner,
 };
 
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -108,6 +109,7 @@ fn run_camera(
             display,
             max_files: output.max_files_per_camera,
             cooldown_seconds: output.cooldown_seconds,
+            metadata: output.metadata,
         };
         let description = render_pipeline(detector, camera, &output_spec, pipeline_config)?;
 
@@ -136,6 +138,21 @@ fn run_camera(
             }
         };
 
+        let mut metadata = if output.metadata {
+            match MetadataCollector::new(&runner, detector, camera) {
+                Ok(collector) => Some(collector),
+                Err(error) => {
+                    eprintln!(
+                        "pharus[{}]: cannot prepare metadata collector: {error:#}",
+                        camera.id
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         if let Err(error) = runner.play() {
             eprintln!("pharus[{}]: cannot start pipeline: {error:#}", camera.id);
             runner.stop();
@@ -153,9 +170,13 @@ fn run_camera(
             &camera_dir,
             stall_timeout,
             shutdown,
+            metadata.as_mut(),
         );
+        if let Some(collector) = metadata.as_mut() {
+            collector.drain_available();
+        }
         runner.stop();
-        drain_saved_frames(&runner, camera, output, &camera_dir);
+        drain_saved_frames(&runner, camera, output, &camera_dir, metadata.as_mut());
         prune_frames(camera, &camera_dir, output);
         match &reason {
             StopReason::Error(error) => {
@@ -197,15 +218,55 @@ fn handle_saved_frame(
     camera: &CameraConfig,
     output: &OutputConfig,
     camera_dir: &Path,
+    metadata: Option<&mut MetadataCollector>,
 ) {
-    if output.naming != NamingMode::Timestamp {
+    if output.naming != NamingMode::Timestamp && !output.metadata {
         return;
     }
-    if let Err(error) = rename_saved_frame(message, camera_dir, SystemTime::now()) {
-        eprintln!(
-            "pharus[{}]: cannot rename saved frame: {error:#}",
-            camera.id
+    let Some(saved) = saved_frame(message) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let target = if output.naming == NamingMode::Timestamp {
+        match rename_to_timestamped(&saved.filename, camera_dir, now) {
+            Ok(target) => Some(target),
+            Err(error) => {
+                eprintln!(
+                    "pharus[{}]: cannot rename saved frame: {error:#}",
+                    camera.id
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if output.metadata {
+        let detections = metadata
+            .and_then(|collector| collector.take_for_pts(saved.timestamp_ns))
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "pharus[{}]: no detection metadata matched saved frame {}",
+                    camera.id,
+                    saved.filename.display()
+                );
+                Vec::new()
+            });
+        let jpeg_path = target.as_deref().unwrap_or(&saved.filename);
+        let frame_metadata = FrameMetadata::new(
+            camera.id.clone(),
+            jpeg_path,
+            now,
+            camera.width,
+            camera.height,
+            detections,
         );
+        if let Err(error) = write_metadata_sidecar(jpeg_path, &frame_metadata) {
+            eprintln!(
+                "pharus[{}]: cannot write metadata sidecar: {error:#}",
+                camera.id
+            );
+        }
     }
 }
 
@@ -214,17 +275,28 @@ fn drain_saved_frames(
     camera: &CameraConfig,
     output: &OutputConfig,
     camera_dir: &Path,
+    mut metadata: Option<&mut MetadataCollector>,
 ) {
-    if output.naming != NamingMode::Timestamp {
+    if output.naming != NamingMode::Timestamp && !output.metadata {
         return;
     }
     while let Some(message) = runner.poll_message(Duration::ZERO) {
         if matches!(message.view(), gst::MessageView::Element(_)) {
-            handle_saved_frame(&message, camera, output, camera_dir);
+            if let Some(collector) = metadata.as_mut() {
+                collector.drain_available();
+            }
+            handle_saved_frame(
+                &message,
+                camera,
+                output,
+                camera_dir,
+                metadata.as_deref_mut(),
+            );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_until_stopped(
     runner: &PipelineRunner,
     camera: &CameraConfig,
@@ -232,6 +304,7 @@ fn stream_until_stopped(
     camera_dir: &Path,
     stall_timeout: Duration,
     shutdown: &AtomicBool,
+    mut metadata: Option<&mut MetadataCollector>,
 ) -> StopReason {
     let mut last_input = None;
     let mut last_input_change = Instant::now();
@@ -247,12 +320,19 @@ fn stream_until_stopped(
             return StopReason::Shutdown;
         }
 
+        if let Some(collector) = metadata.as_mut() {
+            collector.drain_available();
+        }
+
         if let Some(message) = runner.poll_message(Duration::from_millis(250)) {
             match message.view() {
                 gst::MessageView::Eos(_) => {
                     if camera.loop_ && camera.uri.starts_with("file://") {
                         if let Err(error) = runner.seek_to_start() {
                             return StopReason::Error(format!("{error:#}"));
+                        }
+                        if let Some(collector) = metadata.as_mut() {
+                            collector.clear();
                         }
                         last_input = None;
                         last_input_change = Instant::now();
@@ -269,7 +349,16 @@ fn stream_until_stopped(
                     return StopReason::Error(format!("{error}{detail}"));
                 }
                 gst::MessageView::Element(_) => {
-                    handle_saved_frame(&message, camera, output, camera_dir);
+                    if let Some(collector) = metadata.as_mut() {
+                        collector.drain_available();
+                    }
+                    handle_saved_frame(
+                        &message,
+                        camera,
+                        output,
+                        camera_dir,
+                        metadata.as_deref_mut(),
+                    );
                 }
                 _ => {}
             }

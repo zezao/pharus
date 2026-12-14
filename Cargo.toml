@@ -14,7 +14,9 @@ path = "src/bin/pharus_rtsp_server.rs"
 anyhow = "1"
 ctrlc = "3"
 gstreamer = "0.25"
+gstreamer-app = "0.25"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 
 [dev-dependencies]

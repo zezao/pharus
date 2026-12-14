@@ -99,6 +99,8 @@ pub struct OutputConfig {
     pub retention_days: Option<u32>,
     #[serde(default)]
     pub cooldown_seconds: Option<u32>,
+    #[serde(default)]
+    pub metadata: bool,
 }
 
 fn default_display_sink() -> String {
@@ -331,7 +333,23 @@ mod tests {
         assert_eq!(output.max_files_per_camera, None);
         assert_eq!(output.retention_days, None);
         assert_eq!(output.cooldown_seconds, None);
+        assert!(!output.metadata);
         output.validate().unwrap();
+    }
+
+    #[test]
+    fn metadata_parses_and_defaults_to_off() {
+        let disabled = output("root = \"/tmp/out\"\njpeg_quality = 85\n");
+        assert!(!disabled.metadata);
+        disabled.validate().unwrap();
+
+        let enabled = output("root = \"/tmp/out\"\njpeg_quality = 85\nmetadata = true\n");
+        assert!(enabled.metadata);
+        enabled.validate().unwrap();
+
+        let invalid: Result<OutputConfig, _> =
+            toml::from_str("root = \"/tmp/out\"\njpeg_quality = 85\nmetadata = \"yes\"\n");
+        assert!(invalid.is_err());
     }
 
     #[test]

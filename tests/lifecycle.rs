@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
-use pharus::{parse_timestamped_frame_name, quote_gst, PipelineRunner};
+use pharus::{metadata_sidecar_path, parse_timestamped_frame_name, quote_gst, PipelineRunner};
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -140,6 +140,17 @@ height = 360
         has_jpeg(&camera_directory),
         "the last frame was not flushed"
     );
+    let sidecars = fs::read_dir(&camera_directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".json"))
+        })
+        .count();
+    assert_eq!(sidecars, 0, "metadata sidecars were written by default");
 }
 
 #[test]
@@ -202,6 +213,40 @@ fn write_frame(directory: &Path, number: u64) -> PathBuf {
     path
 }
 
+fn write_frame_sidecar(frame: &Path) -> PathBuf {
+    let sidecar = metadata_sidecar_path(frame);
+    fs::write(&sidecar, b"{}").unwrap();
+    sidecar
+}
+
+fn managed_jpegs(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.starts_with("frame") && name.ends_with(".jpg"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn managed_sidecars(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.starts_with("frame") && name.ends_with(".json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 #[test]
 fn disk_limits_prune_old_frames_across_restarts() {
     let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
@@ -219,12 +264,16 @@ fn disk_limits_prune_old_frames_across_restarts() {
     let output_root = directory.path().join("detections");
     let camera_directory = output_root.join("crowded");
     for number in 1..=10 {
-        write_frame(&camera_directory, number);
+        let frame = write_frame(&camera_directory, number);
+        write_frame_sidecar(&frame);
     }
     let expired = write_frame(&camera_directory, 100);
+    let expired_sidecar = write_frame_sidecar(&expired);
     let file = fs::OpenOptions::new().write(true).open(&expired).unwrap();
     file.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60))
         .unwrap();
+    let unrelated_json = camera_directory.join("notes.json");
+    fs::write(&unrelated_json, b"keep").unwrap();
 
     let config = directory.path().join("pharus.toml");
     fs::write(
@@ -242,6 +291,7 @@ gate = false
 [output]
 root = "{}"
 jpeg_quality = 85
+metadata = true
 max_files_per_camera = 5
 retention_days = 7
 
@@ -307,8 +357,30 @@ height = 360
     assert!(status.success(), "pharus failed on SIGINT: {status}");
 
     assert!(!expired.exists(), "the expired frame was not removed");
+    assert!(
+        !expired_sidecar.exists(),
+        "the expired frame sidecar was not removed"
+    );
+    assert!(
+        unrelated_json.exists(),
+        "an unrelated JSON file was removed"
+    );
     let frames = frame_count();
     assert!(frames <= 5, "the per-camera cap left {frames} frames");
+    let jpegs = managed_jpegs(&camera_directory);
+    let sidecars = managed_sidecars(&camera_directory);
+    assert_eq!(
+        sidecars.len(),
+        jpegs.len(),
+        "kept frames and sidecars do not match: frames={jpegs:?} sidecars={sidecars:?}"
+    );
+    for jpeg in &jpegs {
+        let stem = jpeg.strip_suffix(".jpg").unwrap();
+        assert!(
+            camera_directory.join(format!("{stem}.json")).exists(),
+            "the kept frame {jpeg} has no sidecar"
+        );
+    }
 }
 
 fn make_short_video(path: &Path) {
@@ -485,4 +557,255 @@ height = 240
     }
     let unique: std::collections::HashSet<&String> = all.iter().collect();
     assert_eq!(unique.len(), all.len(), "timestamp names repeated");
+}
+
+fn run_daemon_to_exit(config: &Path) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(60))
+        .expect("pharus did not stop after the short video");
+    assert!(status.success(), "pharus failed: {status}");
+}
+
+fn write_metadata_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    naming: &str,
+) {
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-metadata-test"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+naming = "{naming}"
+metadata = true
+
+[[cameras]]
+id = "meta"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn metadata_sidecars_match_saved_frames_in_both_naming_modes() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("short.webm");
+    make_short_video(&video);
+
+    for naming in ["counter", "timestamp"] {
+        let output_root = directory.path().join(format!("detections-{naming}"));
+        let config = directory.path().join(format!("pharus-{naming}.toml"));
+        write_metadata_config(&config, &model, &labels, &output_root, &video, naming);
+        run_daemon_to_exit(&config);
+
+        let camera_directory = output_root.join("meta");
+        let jpegs = managed_jpegs(&camera_directory);
+        let sidecars = managed_sidecars(&camera_directory);
+        assert!(!jpegs.is_empty(), "{naming} mode wrote no frames");
+        assert_eq!(
+            sidecars.len(),
+            jpegs.len(),
+            "{naming} mode frame/sidecar count mismatch: frames={jpegs:?} sidecars={sidecars:?}"
+        );
+        let mut total_detections = 0usize;
+        for jpeg in &jpegs {
+            let stem = jpeg.strip_suffix(".jpg").unwrap();
+            let sidecar = camera_directory.join(format!("{stem}.json"));
+            let text = fs::read_to_string(&sidecar)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", sidecar.display()));
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["camera_id"], "meta");
+            assert_eq!(value["filename"], jpeg.as_str());
+            assert_eq!(value["width"], 320);
+            assert_eq!(value["height"], 240);
+            let timestamp = value["timestamp"].as_str().unwrap();
+            assert!(timestamp.ends_with('Z'), "{timestamp}");
+            assert!(value["timestamp_unix_ns"].as_u64().unwrap() > 0);
+            if naming == "timestamp" {
+                let file_timestamp = jpeg
+                    .strip_prefix("frame_")
+                    .unwrap()
+                    .strip_suffix(".jpg")
+                    .unwrap();
+                let compact: String = timestamp
+                    .chars()
+                    .filter(|character| *character != '-' && *character != ':')
+                    .collect();
+                assert_eq!(compact, file_timestamp);
+            }
+            let detections = value["detections"].as_array().unwrap();
+            total_detections += detections.len();
+            for detection in detections {
+                let class_id = detection["class_id"].as_u64().unwrap();
+                assert!(class_id < 80);
+                assert_eq!(
+                    detection["label"].as_str().unwrap(),
+                    format!("label{class_id}")
+                );
+                let score = detection["score"].as_f64().unwrap();
+                assert!((0.0..=1.0).contains(&score), "score {score}");
+                let box_ = &detection["box"];
+                let x = box_["x"].as_u64().unwrap();
+                let y = box_["y"].as_u64().unwrap();
+                let width = box_["width"].as_u64().unwrap();
+                let height = box_["height"].as_u64().unwrap();
+                assert!(x + width <= 320, "box {box_}");
+                assert!(y + height <= 240, "box {box_}");
+                let normalized = &detection["normalized_box"];
+                let xmin = normalized["xmin"].as_f64().unwrap();
+                let ymin = normalized["ymin"].as_f64().unwrap();
+                let xmax = normalized["xmax"].as_f64().unwrap();
+                let ymax = normalized["ymax"].as_f64().unwrap();
+                assert!((0.0..=1.0).contains(&xmin));
+                assert!((0.0..=1.0).contains(&ymin));
+                assert!((0.0..=1.0).contains(&xmax));
+                assert!((0.0..=1.0).contains(&ymax));
+                assert!(xmin <= xmax && ymin <= ymax);
+            }
+        }
+        assert!(
+            total_detections > 0,
+            "{naming} mode produced no detections in metadata"
+        );
+    }
+}
+
+#[test]
+fn metadata_sidecars_survive_restarts_and_mode_transitions() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("short.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("meta");
+    fs::create_dir_all(&camera_directory).unwrap();
+    let unrelated = camera_directory.join("notes.json");
+    fs::write(&unrelated, b"keep").unwrap();
+    let config = directory.path().join("pharus.toml");
+
+    let snapshot = |names: &[String]| -> Vec<(String, Vec<u8>)> {
+        names
+            .iter()
+            .map(|name| (name.clone(), fs::read(camera_directory.join(name)).unwrap()))
+            .collect()
+    };
+    let assert_snapshot = |snapshot: &[(String, Vec<u8>)]| {
+        for (name, bytes) in snapshot {
+            assert_eq!(
+                &fs::read(camera_directory.join(name)).unwrap(),
+                bytes,
+                "{name} was overwritten"
+            );
+        }
+    };
+
+    write_metadata_config(&config, &model, &labels, &output_root, &video, "counter");
+    run_daemon_to_exit(&config);
+    let first_jpegs = managed_jpegs(&camera_directory);
+    let first_sidecars = managed_sidecars(&camera_directory);
+    assert!(!first_jpegs.is_empty());
+    assert_eq!(first_jpegs.len(), first_sidecars.len());
+    let first_jpeg_snapshot = snapshot(&first_jpegs);
+    let first_sidecar_snapshot = snapshot(&first_sidecars);
+
+    run_daemon_to_exit(&config);
+    let second_jpegs = managed_jpegs(&camera_directory);
+    let second_sidecars = managed_sidecars(&camera_directory);
+    assert!(
+        second_jpegs.len() > first_jpegs.len(),
+        "the counter restart wrote no new frames"
+    );
+    assert_eq!(second_jpegs.len(), second_sidecars.len());
+    assert_snapshot(&first_jpeg_snapshot);
+    assert_snapshot(&first_sidecar_snapshot);
+
+    write_metadata_config(&config, &model, &labels, &output_root, &video, "timestamp");
+    run_daemon_to_exit(&config);
+    let timestamp_jpegs = managed_jpegs(&camera_directory)
+        .into_iter()
+        .filter(|name| parse_timestamped_frame_name(name).is_some())
+        .collect::<Vec<_>>();
+    let timestamp_sidecars = managed_sidecars(&camera_directory)
+        .into_iter()
+        .filter(|name| {
+            let jpeg = format!("{}.jpg", name.strip_suffix(".json").unwrap());
+            parse_timestamped_frame_name(&jpeg).is_some()
+        })
+        .collect::<Vec<_>>();
+    assert!(!timestamp_jpegs.is_empty());
+    assert_eq!(timestamp_jpegs.len(), timestamp_sidecars.len());
+    assert_snapshot(&first_jpeg_snapshot);
+    assert_snapshot(&first_sidecar_snapshot);
+    let timestamp_jpeg_snapshot = snapshot(&timestamp_jpegs);
+    let timestamp_sidecar_snapshot = snapshot(&timestamp_sidecars);
+
+    run_daemon_to_exit(&config);
+    let timestamp_jpegs_after = managed_jpegs(&camera_directory)
+        .into_iter()
+        .filter(|name| parse_timestamped_frame_name(name).is_some())
+        .collect::<Vec<_>>();
+    assert!(timestamp_jpegs_after.len() > timestamp_jpegs.len());
+    assert_snapshot(&timestamp_jpeg_snapshot);
+    assert_snapshot(&timestamp_sidecar_snapshot);
+
+    write_metadata_config(&config, &model, &labels, &output_root, &video, "counter");
+    run_daemon_to_exit(&config);
+    let final_jpegs = managed_jpegs(&camera_directory);
+    let final_sidecars = managed_sidecars(&camera_directory);
+    assert_eq!(final_jpegs.len(), final_sidecars.len());
+    assert!(
+        final_jpegs.len() > second_jpegs.len(),
+        "switching back to counter mode wrote no new frames"
+    );
+    for name in managed_jpegs(&camera_directory)
+        .into_iter()
+        .filter(|name| parse_timestamped_frame_name(name).is_some())
+    {
+        assert!(timestamp_jpegs_after.contains(&name), "{name} disappeared");
+    }
+    assert_snapshot(&first_jpeg_snapshot);
+    assert_snapshot(&first_sidecar_snapshot);
+    assert_snapshot(&timestamp_jpeg_snapshot);
+    assert_snapshot(&timestamp_sidecar_snapshot);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
 }

@@ -1,8 +1,9 @@
 # ADR 0005: Saved-Frame Output
 
 - Status: Accepted
-- Date: 2026-12-11, revised 2026-12-13
+- Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
+- Related ADR: [ADR 0006](0006-structured-detection-metadata.md)
 
 ## Context
 
@@ -18,8 +19,10 @@ with that:
 - a counter says when a frame was saved relative to other frames, but not when
   it was captured.
 
-The first three are fixed by the current implementation. This revision adds
-optional timestamped names while keeping the counter layout as the default.
+The first three are fixed by the current implementation. Earlier revisions
+added optional timestamped names while keeping the counter layout as the
+default. This revision adds optional JSON metadata sidecars with the same
+collision-safe naming rules ([ADR 0006](0006-structured-detection-metadata.md)).
 
 ## Decision
 
@@ -52,8 +55,13 @@ Timestamp names (`output.naming = "timestamp"`):
   Names sort lexicographically in time order.
 - JPEGs are the annotated frames: boxes are drawn in. The size is the camera's
   configured `width` and `height`. Quality is `jpeg_quality`.
-- There is no metadata file. In counter mode the capture time is the file's
-  modification time, accurate to the pipeline latency.
+- In counter mode the capture time for retention is the file's modification
+  time, accurate to the pipeline latency.
+- With `output.metadata = true`, each JPEG has a JSON sidecar with the same
+  stem and `.json` extension, containing labels/classes, scores, boxes, and a
+  UTC timestamp. It is off by default and follows the same naming and collision
+  rules in both modes. See [ADR 0006](0006-structured-detection-metadata.md)
+  and RFC section 7 for the schema.
 
 ### Timestamp accuracy
 
@@ -86,8 +94,9 @@ design was accepted.
   create-new copy, so an existing name is never overwritten even if another
   process left a file with the same timestamp.
 - If the base timestamp already exists, the supervisor appends `_1`, `_2`, and
-  so on before `.jpg`. The parser accepts that suffix, so these frames still
-  count for caps and retention.
+  so on before `.jpg`. A matching companion `.json` sidecar also counts as an
+  occupied name, so a sidecar is never overwritten. The parser accepts the
+  suffix, so these frames still count for caps and retention.
 - On startup, stale `frame_pendingNNNNNNNN.jpg` files from an interrupted run
   are removed. Pending files are never treated as saved frames.
 - On stop, the supervisor drains the remaining bus messages before pruning, so
@@ -98,12 +107,13 @@ design was accepted.
 ### Starting index
 
 Counter mode creates `<root>/<camera-id>/` if needed, finds the highest
-existing `frameNNNNNNNN.jpg`, and passes `index = highest + 1` (or `1` when the
-directory is empty) to `multifilesink`. `multifilesink` uses the index as-is for
-the first file, so starting at `1` produces `frame00000001.jpg`, not
-`frame00000000.jpg`. This also applies after a reconnect, so numbering
-continues across restarts. Timestamp names do not participate in the counter
-scan, so switching to timestamp mode and back never overwrites either kind.
+existing `frameNNNNNNNN.jpg` (or orphaned `frameNNNNNNNN.json` sidecar), and
+passes `index = highest + 1` (or `1` when the directory is empty) to
+`multifilesink`. `multifilesink` uses the index as-is for the first file, so
+starting at `1` produces `frame00000001.jpg`, not `frame00000000.jpg`. This also
+applies after a reconnect, so numbering continues across restarts. Timestamp
+names do not participate in the counter scan, so switching to timestamp mode
+and back never overwrites either kind.
 
 ### Optional disk and rate limits
 
@@ -124,9 +134,12 @@ output settings bound disk use in both naming modes:
   every N seconds, so saved frames keep that minimum gap while detection and
   display stay at `detect_fps` and the source rate.
 
-Only managed frame names are touched. Pending files are removed only when they
-match `frame_pendingNNNNNNNN.jpg`, and unrelated files are never deleted. The
-README warns about unlimited operation and recommends a low `detect_fps`.
+When a managed JPEG is deleted by a cap or retention, its matching `.json`
+sidecar is deleted with it. Caps and retention count and order frames, not
+sidecars. Only managed frame names are touched. Pending files are removed only
+when they match `frame_pendingNNNNNNNN.jpg`; orphan sidecars and unrelated
+files are never deleted. The README warns about unlimited operation and
+recommends a low `detect_fps`.
 
 ## Consequences
 
@@ -140,6 +153,8 @@ Positive:
   configured frame rate.
 - Caps and retention cover both naming schemes, so a mode change cannot cause
   unbounded growth in one directory.
+- Optional metadata sidecars share the same stems and collision handling, so
+  pruning removes them with their frames and restarts never overwrite them.
 
 Negative:
 
@@ -150,9 +165,12 @@ Negative:
 - Timestamp mode relies on the documented `multifilesink` message structure. A
   future GStreamer change would need the message parser updated or the appsink
   fallback below.
-- No labels or scores outside the picture.
+- Without `output.metadata`, there are no labels or scores outside the picture.
+- The metadata sidecar uses file-completion time like timestamp names, not the
+  camera exposure time.
 - The daemon is only safe to leave running unattended when at least one disk
-  limit is configured.
+  limit is configured. Sidecars add a small per-frame size overhead when
+  metadata is enabled.
 
 ## Alternatives Considered
 
@@ -172,8 +190,11 @@ the message-and-rename handler.
 
 ### A JSON sidecar next to each JPEG
 
-Needs the detections as data, which means tensors in Rust. Deferred (roadmap B1
-and C1).
+Originally deferred because it needs detections as data, which means tensors
+in Rust (roadmap B1 and C1). It is now adopted as an opt-in feature
+(`output.metadata = true`) with an `appsink` branch and collision-safe sidecar
+writing; see [ADR 0006](0006-structured-detection-metadata.md). Counter and
+timestamp naming, caps, and retention remain unchanged.
 
 ### A new directory for each run
 
@@ -198,3 +219,6 @@ and both naming modes instead.
   `GstMultiFileSink` message and a collision-safe Rust rename; caps and
   retention recognize both naming styles, and tests cover rendering, parsing,
   uniqueness, restarts, and pruning across a mode change.
+- Done: optional `output.metadata = true` writes JSON sidecars with the same
+  stems in both modes; sidecars never overwrite existing files and are removed
+  with their pruned frames.

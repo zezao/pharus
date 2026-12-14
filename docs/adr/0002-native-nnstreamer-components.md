@@ -1,8 +1,9 @@
 # ADR 0002: Native NNStreamer Components
 
 - Status: Accepted
-- Date: 2026-12-11
+- Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
+- Related ADR: [ADR 0006](0006-structured-detection-metadata.md)
 
 ## Context
 
@@ -13,14 +14,22 @@ snapshots on the score.
 
 An earlier draft of this project moved the detection decoding into Rust, with an
 `appsink` per branch, a frame-matching task, and JSON metadata files. That adds
-real code, and its main benefit (structured data) is not part of the Phase 1
-goal. Optional UTC timestamp names use the native sink's completion message and
-a small Rust rename handler instead ([ADR 0005](0005-saved-frame-output.md)).
+real code, and its main benefit (structured data) was deferred. Optional UTC
+timestamp names use the native sink's completion message and a small Rust
+rename handler instead ([ADR 0005](0005-saved-frame-output.md)).
+
+Structured metadata (roadmap C1/B1) is now available as an opt-in feature. To
+keep the native media path unchanged, it adds one small `appsink` branch from
+the detector output and decodes the detector's tensors in Rust when
+`output.metadata = true` ([ADR 0006](0006-structured-detection-metadata.md)).
 
 ## Decision
 
 Use native GStreamer and NNStreamer elements for everything between the camera
-and the file. Rust never touches a frame or a tensor.
+and the file. Rust never touches a video frame or JPEG. When optional
+`output.metadata` is enabled, Rust reads only the detector's output tensors
+through a separate leaked `appsink` branch and writes a JSON sidecar; the
+native chain still draws boxes, gates frames, encodes, and writes the JPEG.
 
 | Step | Element |
 |---|---|
@@ -30,6 +39,7 @@ and the file. Rust never touches a frame or a tensor.
 | Pair detections with the annotated frame | `tensor_mux` |
 | Keep only frames with a detection | `tensor_if` |
 | Encode and write | `tensor_decoder mode=direct_video`, `jpegenc`, `multifilesink` |
+| Optional structured metadata | `appsink` on `det.` + Rust tensor decoding; JPEGs stay native ([ADR 0006](0006-structured-detection-metadata.md)) |
 
 The chain is taken from the Python POC, with these changes:
 
@@ -77,10 +87,13 @@ Positive:
 
 Negative:
 
-- No structured data. There is no list of labels or boxes, only the annotated
-  JPEG.
+- Structured data is optional and decoded in Rust on a separate `appsink`
+  branch; it is not available by default, and each supported decoder mode has
+  a matching Rust tensor decoder.
 - File names are counters by default. UTC timestamp names are optional and use
   a small rename handler on the sink's native completion messages.
+- Optional metadata adds one small tensor-copy per detection frame and depends
+  on NNStreamer's tensor caps and buffer layout.
 - The chain has several moving parts (`compositor`, `tensor_mux`, `tensor_if`)
   whose timing in live pipelines needs checking (RFC risk 4).
 - The gate looks at one score only.
@@ -91,10 +104,13 @@ Negative:
 
 ### Detection decoding in Rust
 
-Read the detector's tensors from an `appsink`, match them to frames by PTS,
-decode boxes, and write JPEG plus a JSON sidecar. It gives structured events,
-filters, and unit-testable decoding. Deferred to the roadmap (C1, B1), because
-none of it is needed to save detection frames.
+Read the detector's tensors from an `appsink`, decode boxes, and write JSON
+metadata. It gives structured data and unit-testable decoding. The original
+Phase 1 chain did not need it, so it was deferred. It is now adopted only for
+the opt-in JSON sidecar ([ADR 0006](0006-structured-detection-metadata.md)):
+Rust still does not encode or write JPEG frames, and the native gate, overlay,
+and sink stay in place. Removing the detector decoding from the main media path
+was the key choice that kept Phase 1 small.
 
 ### `appsink` for the final JPEG only
 
@@ -115,3 +131,6 @@ draws them. Raw frames in addition to annotated ones are on the roadmap (A6).
   were checked for missing or lagging boxes in M2, M3, and Spike 0001.
 - Done: template-rendering tests cover sample configs, quoting, the threshold,
   the score index, the file pacing, and the compositor latency.
+- Done: optional structured metadata uses an `appsink` branch and Rust tensor
+  decoding without moving frames or JPEGs into Rust
+  ([ADR 0006](0006-structured-detection-metadata.md)).

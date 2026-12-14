@@ -38,6 +38,9 @@ fn main() -> Result<()> {
     let detector = Arc::new(pharus::resolve_detector(&config.detector)?);
     pharus::pipeline::preflight_detector(&detector)
         .context("the configured detector is not usable")?;
+    if config.output.metadata {
+        pharus::validate_metadata_detector(&detector)?;
+    }
     fs::create_dir_all(&config.output.root)
         .with_context(|| format!("cannot create {}", config.output.root.display()))?;
 
