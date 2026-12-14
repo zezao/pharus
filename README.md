@@ -2,8 +2,9 @@
 
 Pharus is a small Rust daemon that watches video sources, detects objects on a
 shared Coral EdgeTPU, and saves the frames that contain a detection to disk.
-GStreamer and NNStreamer do all the media work. Rust only reads the config,
-builds the pipelines, and keeps them alive.
+GStreamer and NNStreamer do all the media work. Rust reads the config, builds
+the pipelines, keeps them alive, and summarizes per-camera statistics from
+native element counters.
 
 It is inspired by Frigate's video pipeline, but it does not try to match
 Frigate's features. Everything beyond saving detection frames is listed in the
@@ -22,8 +23,10 @@ annotated detection frames with counter or UTC timestamp names. Optional
 labels/classes, scores, boxes, and UTC time. Optional
 `output.label_filter = ["person", "car"]` keeps only frames whose decoded
 detections contain an allowed label. Optional `output.raw_frames = true` saves
-an unannotated `<stem>_raw.jpg` alongside each annotated frame. The CPU backend
-and the single-pipeline fallback remain available.
+an unannotated `<stem>_raw.jpg` alongside each annotated frame. Per-camera
+statistics are logged periodically and on stop, covering frames in, dropped,
+saved/rejected, detections, inference latency, queue depth, and pruned frames.
+The CPU backend and the single-pipeline fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -127,6 +130,28 @@ RTSP camera or video file
   sidecars with their frames; caps still count frames. `output.cooldown_seconds`
   keeps a minimum gap between saved frames. All three default to unlimited or
   zero.
+- Per-camera statistics are logged every `supervision.stats_interval_seconds`
+  (default 60) and once when a pipeline stops or restarts, without per-frame
+  logs. A line looks like:
+
+  ```text
+  pharus[cam0]: stats: frames_in=120 frames_out=10 dropped=110 detect_dropped=108 save_dropped=2 saved=8 rejected=0 detections=15 latency_ms=18.400 queue_max=3 pruned=0
+  ```
+
+  Frames in/out and rate drops come from the detection `videorate`; save-branch
+  drops come from the save `videorate`; queue depth is sampled from the queues;
+  inference latency is NNStreamer's `tensor_filter` average over the recent 10
+  inferences (`latency=1`). Saved/rejected frames and detections are counted by
+  the camera supervisor, reusing the detection `appsink` decoder when the
+  detector decoder mode is supported; sidecars are still written only when
+  `output.metadata = true`. Counters are cumulative since the camera supervisor
+  started and survive pipeline restarts; per-run native baselines reset on
+  restart. `stats_interval_seconds = 0` disables stats logging and its extra
+  detection branch. Detection counts are `n/a` for decoder modes without a Rust
+  decoder. `dropped` is detect-rate drops plus save-rate/cooldown drops plus
+  label-filter rejections; score-gated frames have no native counter and are
+  not in `dropped`. Saved frames count annotated/raw pairs once, and `pruned`
+  counts files removed by caps or retention without reducing `saved`.
 
 ## Layout
 
@@ -140,6 +165,7 @@ src/
   pipeline.rs     # renders the template, start index, and frame pruning
   camera.rs       # one supervisor thread per camera
   metadata.rs     # optional sidecar decoding, label filters, PTS pairing, JSON writing
+  stats.rs        # per-camera counters, snapshots, restart deltas, log formatting
   display.rs      # one tiled display pipeline over inter-video channels
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
@@ -202,6 +228,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0006: Structured Detection Metadata](docs/adr/0006-structured-detection-metadata.md)
 - [ADR 0007: Label Filters](docs/adr/0007-label-filters.md)
 - [ADR 0008: Raw Frames](docs/adr/0008-raw-frames.md)
+- [ADR 0009: Per-Camera Statistics](docs/adr/0009-camera-statistics.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -255,6 +282,12 @@ Package names and versions are in the [setup guide](docs/setup.md).
   pairs as one logical frame, so bytes per logical frame can be about twice the
   cap before sidecars. See
   [ADR 0008](docs/adr/0008-raw-frames.md).
+- Statistics logs are periodic counters, not a metrics endpoint. Latency is the
+  native `tensor_filter` inference average, not end-to-end capture-to-disk
+  latency; queue depth is sampled at log time and `queue_max` is the peak seen.
+  The stats detection branch is skipped and `detections=n/a` is logged for
+  decoder modes without a Rust decoder. See
+  [ADR 0009](docs/adr/0009-camera-statistics.md).
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set

@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::config::CameraConfig;
 use crate::model::ResolvedDetector;
 use crate::pipeline::{format_utc_timestamp, metadata_sidecar_path, unix_time_ns, PipelineRunner};
+use crate::stats::DetectionTotals;
 
 const MAX_QUEUED_FRAMES: usize = 256;
 
@@ -190,13 +191,22 @@ pub struct MetadataDecoder {
     output_height: u32,
 }
 
+pub fn supports_detection_decoder(detector: &ResolvedDetector) -> bool {
+    matches!(
+        detector.decoder_mode.as_str(),
+        "mobilenet-ssd-postprocess" | "yolov5" | "yolov8" | "yolov10"
+    )
+}
+
 fn validate_detector_decoder_for(detector: &ResolvedDetector, feature: &str) -> Result<()> {
-    match detector.decoder_mode.as_str() {
-        "mobilenet-ssd-postprocess" | "yolov5" | "yolov8" | "yolov10" => Ok(()),
-        other => bail!(
-            "{feature} does not support detector.decoder_mode {other:?}; \
-             supported modes are mobilenet-ssd-postprocess, yolov5, yolov8, and yolov10"
-        ),
+    if supports_detection_decoder(detector) {
+        Ok(())
+    } else {
+        bail!(
+            "{feature} does not support detector.decoder_mode {:?}; \
+             supported modes are mobilenet-ssd-postprocess, yolov5, yolov8, and yolov10",
+            detector.decoder_mode
+        )
     }
 }
 
@@ -722,6 +732,8 @@ pub struct MetadataCollector {
     sink: AppSink,
     camera_id: String,
     decode_failed: bool,
+    decoded_frames: u64,
+    total_detections: u64,
 }
 
 impl MetadataCollector {
@@ -744,6 +756,8 @@ impl MetadataCollector {
             sink,
             camera_id: camera.id.clone(),
             decode_failed: false,
+            decoded_frames: 0,
+            total_detections: 0,
         })
     }
 
@@ -758,9 +772,22 @@ impl MetadataCollector {
         }
     }
 
+    pub fn totals(&self) -> DetectionTotals {
+        DetectionTotals {
+            frames: self.decoded_frames,
+            detections: self.total_detections,
+        }
+    }
+
     fn process_sample(&mut self, sample: &gst::Sample) {
         match decode_sample(&self.decoder, sample) {
-            Ok(Some((pts_ns, detections))) => self.queue.push(pts_ns, detections),
+            Ok(Some((pts_ns, detections))) => {
+                self.decoded_frames = self.decoded_frames.saturating_add(1);
+                self.total_detections = self
+                    .total_detections
+                    .saturating_add(detections.len() as u64);
+                self.queue.push(pts_ns, detections);
+            }
             Ok(None) => {}
             Err(error) => {
                 if !self.decode_failed {

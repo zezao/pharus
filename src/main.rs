@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 
-use pharus::{spawn_camera, Config, DisplayMode, DisplayPipeline, PipelineEvent};
+use pharus::{spawn_camera_with_stats, Config, DisplayMode, DisplayPipeline, PipelineEvent};
 
 fn main() -> Result<()> {
     let mut config_path = None;
@@ -72,14 +72,17 @@ fn main() -> Result<()> {
     })
     .context("cannot install the signal handler")?;
 
+    let stats_interval = (config.supervision.stats_interval_seconds > 0)
+        .then(|| Duration::from_secs(config.supervision.stats_interval_seconds));
     let mut tasks = Vec::new();
     for camera in config.cameras.clone() {
-        tasks.push(spawn_camera(
+        tasks.push(spawn_camera_with_stats(
             camera,
             Arc::clone(&detector),
             output.clone(),
             config.pipeline.clone(),
             Duration::from_secs(config.supervision.stall_timeout_seconds),
+            stats_interval,
             Arc::clone(&shutdown),
         ));
     }

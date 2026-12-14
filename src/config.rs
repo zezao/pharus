@@ -150,22 +150,31 @@ impl OutputConfig {
     }
 }
 
+pub const DEFAULT_STATS_INTERVAL_SECONDS: u64 = 60;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SupervisionConfig {
     #[serde(default = "default_stall_timeout")]
     pub stall_timeout_seconds: u64,
+    #[serde(default = "default_stats_interval")]
+    pub stats_interval_seconds: u64,
 }
 
 impl Default for SupervisionConfig {
     fn default() -> Self {
         Self {
             stall_timeout_seconds: default_stall_timeout(),
+            stats_interval_seconds: default_stats_interval(),
         }
     }
 }
 
 fn default_stall_timeout() -> u64 {
     15
+}
+
+fn default_stats_interval() -> u64 {
+    DEFAULT_STATS_INTERVAL_SECONDS
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -442,5 +451,30 @@ mod tests {
     fn zero_display_columns_are_rejected() {
         let output = output("root = \"/tmp/out\"\njpeg_quality = 85\ndisplay_columns = 0\n");
         assert!(output.validate().is_err());
+    }
+
+    #[test]
+    fn supervision_stats_interval_defaults_to_sixty_seconds() {
+        let supervision: SupervisionConfig = toml::from_str("").unwrap();
+        assert_eq!(supervision.stall_timeout_seconds, 15);
+        assert_eq!(supervision.stats_interval_seconds, 60);
+        assert_eq!(SupervisionConfig::default().stats_interval_seconds, 60);
+    }
+
+    #[test]
+    fn supervision_stats_interval_parses_and_zero_disables() {
+        let custom: SupervisionConfig = toml::from_str("stats_interval_seconds = 30\n").unwrap();
+        assert_eq!(custom.stats_interval_seconds, 30);
+
+        let disabled: SupervisionConfig = toml::from_str("stats_interval_seconds = 0\n").unwrap();
+        assert_eq!(disabled.stats_interval_seconds, 0);
+
+        let invalid: Result<SupervisionConfig, _> =
+            toml::from_str("stats_interval_seconds = \"often\"\n");
+        assert!(invalid.is_err());
+
+        let negative: Result<SupervisionConfig, _> =
+            toml::from_str("stats_interval_seconds = -1\n");
+        assert!(negative.is_err());
     }
 }

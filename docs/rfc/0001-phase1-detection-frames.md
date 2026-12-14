@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 10)
+- Status: Accepted (revision 11)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -12,6 +12,7 @@
   - [ADR 0006](../adr/0006-structured-detection-metadata.md)
   - [ADR 0007](../adr/0007-label-filters.md)
   - [ADR 0008](../adr/0008-raw-frames.md)
+  - [ADR 0009](../adr/0009-camera-statistics.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -29,10 +30,11 @@ Three rules shape the design:
 1. **Native first.** GStreamer and NNStreamer elements do the decoding,
    detection, box drawing, gating, and saving. Rust reads the config, builds
    the pipelines, and keeps them alive. Rust never touches a video frame or
-   JPEG; optional structured metadata and label filtering decode only the
-   detector's output tensors through an `appsink` branch
-   ([ADR 0006](../adr/0006-structured-detection-metadata.md),
-   [ADR 0007](../adr/0007-label-filters.md)).
+   JPEG; optional structured metadata, label filtering, and detection
+   statistics decode only the detector's output tensors through an `appsink`
+   branch ([ADR 0006](../adr/0006-structured-detection-metadata.md),
+   [ADR 0007](../adr/0007-label-filters.md),
+   [ADR 0009](../adr/0009-camera-statistics.md)).
 2. **Finish a thin slice.** One camera end to end, then many. A demoable result
    beats an ambitious design.
 3. **Runnable by a stranger.** Someone with no camera and no Coral can run
@@ -59,6 +61,9 @@ Anything not in this document is in the [roadmap](../roadmap.md).
   and JPEG writer.
 - Optionally save unannotated raw frames alongside the annotated frames, paired
   by the same gate, save rate, label filter, and naming rules.
+- Log clear periodic and on-stop per-camera statistics for frames in, dropped,
+  saved/rejected frames, detections, inference latency, queue depth, and
+  pruning, without per-frame logging.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -69,7 +74,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 
 Everything below is deferred to the [roadmap](../roadmap.md):
 
-- Structured events, metrics, and downstream consumers.
+- Structured events, metrics endpoints, and downstream consumers (periodic log
+  statistics are included).
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
 - MQTT, HTTP API, web UI, Home Assistant.
@@ -81,9 +87,11 @@ Save cooldowns, disk caps, age retention, optional timestamped names, optional
 JSON metadata sidecars, optional label filters, and optional raw frames are
 available as settings. Counter names remain the default, and the cooldown, disk
 safeguards, metadata, label filtering, and raw frames stay off until configured.
-The optional metadata/label filter path is the one place Rust decodes detector
-tensors (C1/B1/A4); the native chain still draws boxes, gates, encodes, and
-writes the JPEG (and the paired raw JPEG when enabled, A6).
+Periodic per-camera statistics logs are on by default every 60 seconds (and on
+stop/restart); `supervision.stats_interval_seconds = 0` disables them (B2). The
+optional metadata/label filter/statistics path is the one place Rust decodes
+detector tensors (C1/B1/A4/B2); the native chain still draws boxes, gates,
+encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
 
 ## 3. Decisions at a Glance
 
@@ -94,6 +102,7 @@ writes the JPEG (and the paired raw JPEG when enabled, A6).
 | D6 | Optional JSON metadata sidecar from detector tensors read through an appsink and decoded in Rust | [ADR 0006](../adr/0006-structured-detection-metadata.md) | Accepted |
 | D7 | Optional label filter from the same decoded detections; native drawing/gating/saving stay, staging is finalized or discarded by the supervisor | [ADR 0007](../adr/0007-label-filters.md) | Accepted |
 | D8 | Optional raw frames saved next to annotated frames through native mux/demux branches and paired staging | [ADR 0008](../adr/0008-raw-frames.md) | Accepted |
+| D9 | Periodic and on-stop per-camera statistics from native counters plus supervisor event counts, reusing the detection appsink | [ADR 0009](../adr/0009-camera-statistics.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -119,6 +128,7 @@ writes the JPEG (and the paired raw JPEG when enabled, A6).
 | Optional metadata sidecar decoding and writing | Rust via `appsink` on the detector output and the supervisor thread |
 | Optional label filter decision and staging finalize/discard | Rust via the same `appsink` detections; native pipeline still draws, gates, encodes, and writes staging JPEGs |
 | Optional raw frame branch and pair finalization | Native source branch, `tensor_mux`/`tensor_demux`, second `jpegenc`/`multifilesink`; Rust pairs PTS completion messages and renames/discards annotated+raw together |
+| Per-camera statistics | Native `videorate` in/out/drop, queue levels, `tensor_filter latency=1`, `multifilesink` stats; Rust supervisor samples properties, counts finalized/rejected/pruned frames, and reuses the appsink decoder for detection counts |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -148,9 +158,10 @@ writes the JPEG (and the paired raw JPEG when enabled, A6).
  │  │                          tensor_if (top score ≥ threshold)           │
  │  │                                           │ yes                      │
  │  │                          tensor_decoder ─► jpegenc ─► multifilesink  │
- │  │   det. ─► appsink metadata_sink (optional metadata or label filter)   │
- │  │   filtered modes stage frame_pending names; supervisor keeps/discards │
- │  │   optional raw branch pairs <stem>_raw.jpg with annotated frames     │
+  │  │   det. ─► appsink metadata_sink (metadata, label filter, or stats)    │
+  │  │   filtered modes stage frame_pending names; supervisor keeps/discards │
+  │  │   optional raw branch pairs <stem>_raw.jpg with annotated frames     │
+  │  │   supervisor logs periodic native+event per-camera stats             │
  │  └───────────────────────────────────────────────┘                      │
  │                                                                         │
  │  All tensor_filter elements target the same model and share the Coral.  │
@@ -212,7 +223,7 @@ raw. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time
      ! video/x-raw,width={input_width},height={input_height},format=RGB
      ! tensor_converter
      ! tensor_filter framework={framework} model={model} custom={custom}
-                     shared-tensor-filter-key=pharus-detector
+                     shared-tensor-filter-key=pharus-detector{stats_latency}
      ! tee name=det
 
 raw. ! queue leaky=downstream max-size-buffers=30 max-size-bytes=0 max-size-time=0
@@ -231,8 +242,9 @@ det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time
 det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
      ! mux.sink_0
 
-# Optional detection branch, only when output.metadata is true or
-# output.label_filter is non-empty (one branch when either is enabled).
+# Optional detection branch, when output.metadata is true, output.label_filter
+# is non-empty, or statistics are enabled with a supported Rust decoder mode
+# (one branch when any of these are enabled).
 det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
      ! appsink name=metadata_sink sync=false async=false emit-signals=false
                max-buffers=16 leaky-type=downstream
@@ -272,6 +284,10 @@ gate.src_0
 #     ! multifilesink location={output_root}/{camera_id}/frame_pending%08d.jpg
 #                     index=1 post-messages=true
 # The supervisor renames each completed file to the UTC timestamp name.
+# When statistics are enabled, {stats_latency} is " latency=1", sinks get
+# name=frame_sink / name=raw_frame_sink, and the appsink branch is also added
+# for stats when the detector has a Rust decoder; metadata sidecars stay off
+# unless output.metadata is true.
 # A non-empty output.label_filter also uses the staging sink in both naming
 # modes (without max-files) and the appsink branch; the supervisor renames
 # frames whose decoded detections contain an allowed label and removes the
@@ -306,7 +322,8 @@ in a path or URI.
   while the video and display branch stays at the source rate. A second
   `videorate` on the save branch keeps JPEG output at `detect_fps`. The
   detection `videorate` exposes `in`, `out`, and `drop` counters that the
-  supervisor reads for stall detection (section 8).
+  supervisor reads for stall detection and statistics; the save `videorate`
+  exposes `drop` for save-rate/cooldown drops (sections 7.4 and 8).
 - **File pacing.** For `file://` sources, `{file_pacing}` is `identity sync=true
   !`, which paces playback in real time. Without it a file would be decoded as
   fast as possible and the leaky queues would drop most frames. It is empty for
@@ -344,9 +361,10 @@ in a path or URI.
   `jpegenc`/`multifilesink`; the raw branch has no overlay. Both write staging
   pending files and the supervisor pairs/finalizes or discards them together
   (section 7.3). See [ADR 0008](../adr/0008-raw-frames.md).
-- **Optional detection branch.** When `output.metadata = true` or
-  `output.label_filter` is non-empty, `det.` also feeds a leaky queue and
-  `appsink name=metadata_sink` (one branch even if both are enabled). The
+- **Optional detection branch.** When `output.metadata = true`,
+  `output.label_filter` is non-empty, or statistics are enabled with a supported
+  Rust decoder mode, `det.` also feeds a leaky queue and
+  `appsink name=metadata_sink` (one branch even if several are enabled). The
   camera supervisor drains samples from it without streaming-thread callbacks,
   copies the small detector output tensors into Rust (four float tensors for
   SSD, one for YOLO), and decodes labels/classes, scores, and boxes. Detection
@@ -354,10 +372,19 @@ in a path or URI.
   carries the saved buffer's PTS; the supervisor matches it to the decoded
   detections and either writes a JSON sidecar next to the final JPEG, keeps a
   label-matching staged frame and renames it, or removes a rejected staged
-  frame. Un-filtered counter mode enables `post-messages=true` only when
-  metadata is enabled. See sections 7 and 7.1,
-  [ADR 0006](../adr/0006-structured-detection-metadata.md), and
-  [ADR 0007](../adr/0007-label-filters.md).
+  frame. Statistics reuse the same decoded samples to count detections without
+  writing sidecars unless `output.metadata` is enabled; unsupported decoder
+  modes skip this branch and log `detections=n/a`. Un-filtered counter mode
+  enables `post-messages=true` only when metadata is enabled. See sections 7,
+  7.1, and 7.4, [ADR 0006](../adr/0006-structured-detection-metadata.md),
+  [ADR 0007](../adr/0007-label-filters.md), and
+  [ADR 0009](../adr/0009-camera-statistics.md).
+- **Statistics properties.** With statistics enabled, `tensor_filter` sets
+  `latency=1` and exposes its recent-10-inference average in microseconds via
+  the `latency` property. The supervisor samples `videorate` in/out/drop
+  counters, queue `current-level-buffers`, and `multifilesink` sink `stats`
+  without adding streaming callbacks. See section 7.4 and
+  [ADR 0009](../adr/0009-camera-statistics.md).
 - **Leaky queues** between stages drop the oldest frames when something is
   slow, so a slow detector never stalls decoding. Queue sizes are the POC's
   values scaled down. Memory is bounded: 30 frames of 1280x720 video is about
@@ -375,6 +402,7 @@ in a path or URI.
 | `threshold_percent` | `round(score_threshold * 100)` (for example `60`) |
 | `scores_index` | third number of `output_order` (`0:1:2:3` gives `2`; `3:2:1:0` gives `1`) |
 | `jpeg_quality`, `output_root`, `naming`, `metadata`, `label_filter`, `raw_frames` | output config |
+| `stats_latency` | ` latency=1` when `supervision.stats_interval_seconds > 0`, else empty; sink names and the stats detection appsink branch follow the same flag and Rust decoder availability |
 | `start_index` | counter mode: one more than the highest existing counter file number or counter sidecar number in the camera's directory, or `1` if there is none; also the next counter index used by supervisor finalization for label-filtered staged frames |
 | `file_pacing` | `identity sync=true ! ` when `uri` starts with `file://`, else empty |
 
@@ -596,6 +624,43 @@ With `output.raw_frames = true`, each saved frame also has an unannotated
 
 Rationale and alternatives: [ADR 0005](../adr/0005-saved-frame-output.md).
 
+### 7.4 Per-camera statistics
+
+`supervision.stats_interval_seconds` defaults to 60 seconds and may be set to
+`0` to disable statistics. While streaming, each camera supervisor logs one
+stats line at that interval and one final line when the pipeline stops or
+restarts; there is no per-frame logging. A line looks like:
+
+```text
+pharus[cam0]: stats: frames_in=120 frames_out=10 dropped=110 detect_dropped=108 save_dropped=2 saved=8 rejected=0 detections=15 latency_ms=18.400 queue_max=3 pruned=0
+```
+
+- `frames_in`, `frames_out`, and `detect_dropped` come from the detection
+  `videorate` (`in`, `out`, `drop`). `save_dropped` comes from the save
+  `videorate`'s `drop`. `dropped` is `detect_dropped + save_dropped + rejected`.
+- `saved` counts finalized logical frames (annotated/raw pair once) via
+  `multifilesink` sink `stats.rendered` in plain counter mode, or via
+  supervisor acceptance in metadata/timestamp/filter/raw modes. `rejected`
+  counts label-filter rejections, discarded pending pairs, and failed
+  finalizations. `pruned` counts frames removed by caps or retention without
+  reducing `saved`.
+- `detections` is the number of decoded detections from the reused
+  `metadata_sink` appsink branch; it is `n/a` when the detector decoder mode has
+  no Rust decoder and that branch is skipped. Sidecars remain off unless
+  `output.metadata = true`.
+- `latency_ms` is the native `tensor_filter` average over its recent 10
+  inferences in milliseconds, or `n/a` before a measurement. It is inference
+  latency, not end-to-end capture-to-disk latency. `queue_max` is the highest
+  sampled `current-level-buffers` across the pipeline's queues.
+- Native counters reset when a pipeline restarts. The supervisor accumulates
+  deltas into cumulative per-camera totals across pipeline restarts and resets
+  only per-run baselines and current latency on a new pipeline. Score-gated
+  frames are not separately counted as dropped because `tensor_if` has no
+  counter. Statistics do not change file names, sidecars, filters, raw pairing,
+  cooldowns, caps, retention, or restart safety.
+- The design and alternatives are in
+  [ADR 0009](../adr/0009-camera-statistics.md).
+
 ## 8. Camera Lifecycle and Supervision
 
 Each camera has one supervisor thread (standard library threads, no async
@@ -606,7 +671,9 @@ loop:
     start_index = next free counter number in <root>/<camera-id>/   (counter mode)
     render the template, build the pipeline, set it to PLAYING
     drain detection appsink samples and handle saved-frame messages while waiting
-        (rename/discard staged frames or annotated+raw pairs for timestamp/raw/label filter; write sidecars)
+        (rename/discard staged frames or annotated+raw pairs for timestamp/raw/label filter; write sidecars;
+         count stats)
+    periodic stats log every stats_interval_seconds
     wait until one of:
         - the bus reports an ERROR                  → restart
         - EOS, and loop = false                     → stop this camera
@@ -615,18 +682,22 @@ loop:
           stall_timeout_seconds                     → restart
         - shutdown requested                        → stop
     handle timestamp/metadata save messages while waiting
+    sample final native stats before stopping
     set the pipeline to NULL
-    drain remaining save messages, finalize last staged frames/pairs, write last sidecars, prune, then stop
+    drain remaining save messages, finalize last staged frames/pairs, write last sidecars, prune, log final stats, then stop
     wait for the backoff delay (1 s, doubling, up to 30 s;
         reset to 1 s after 60 s of continuous streaming)
 ```
 
 - Every state change (starting, streaming, restarting with the reason, stopped)
-  is logged with the camera ID. No event system exists in Phase 1.
+  is logged with the camera ID. Periodic and final per-camera statistics lines
+  use the same prefix. No event system exists in Phase 1.
 - The only streaming-thread callback is the `pad-added` closure that links the
   video pad. It only links pads. No callback touches the disk or blocks. The
   metadata `appsink` has no signal callback; the supervisor pulls samples and
   writes sidecars while it polls the bus. Timestamp renames happen there too.
+  Statistics sample element properties and count supervisor events in the same
+  thread.
 - If the detector cannot be opened at startup (for example the Coral is not
   found), Pharus exits with a non-zero status and a clear message instead of
   retrying forever.
@@ -666,6 +737,7 @@ display_sink = "ximagesink"
 
 [supervision]
 stall_timeout_seconds = 15
+stats_interval_seconds = 60    # periodic per-camera stats logs; 0 disables
 
 [[cameras]]
 id = "cam0"
@@ -706,6 +778,8 @@ Validation:
 - `display_mode` is `tiled` or `windows`, and `display_columns`,
   `max_files_per_camera`, `retention_days`, and `cooldown_seconds` are positive
   when set;
+- `supervision.stats_interval_seconds` defaults to 60 and accepts a
+  non-negative integer; `0` disables stats logging and its detection branch;
 - `loop` is only allowed for `file://` URIs;
 - every URI and path inserted into the pipeline template is parse-safe or
   passed through the tested quoting helper.
@@ -783,6 +857,15 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   detection branch keeps `detect_fps`.
 - Tile layout: two cameras are side by side, larger counts use a near-square
   grid, and the rendered one-window pipeline has one sink.
+- Statistics config and rendering: `supervision.stats_interval_seconds`
+  defaults to 60 and 0 disables; enabled stats add `tensor_filter latency=1`,
+  sink names, and the single detection appsink branch without adding
+  `post-messages` or staging in plain counter mode; unsupported decoder modes
+  keep native stats and skip the appsink.
+- Statistics tracker and formatting: native/supervisor counter deltas, handler
+  saved/rejected counts, detection totals, latency microseconds to
+  milliseconds, queue peak, pruning accounting, counter resets, cumulative
+  totals across pipeline restarts, required log fields, and `n/a` formatting.
 - Backoff schedule and reset.
 
 ### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
@@ -815,6 +898,11 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   without overwriting earlier pairs, and prunes expired/over-cap pairs and
   sidecars without touching unrelated files.
 - A `loop = true` file source keeps producing frames after EOS.
+- A stats-enabled CPU pipeline logs native rate/drop counters, saved frames,
+  decoded detections, and inference latency, emits periodic lines at the
+  configured interval plus a final line, keeps metadata sidecars off when
+  metadata is false, and reports pruned frames separately without reducing
+  saved counts.
 - The tiled display stays alive before cameras start and with two inter-video
   channels; it skips when the `inter` plugin is unavailable.
 
@@ -835,9 +923,11 @@ Each milestone ends with something that runs. M0 through M5 are complete. M6
 is complete except a redistributable demo clip: the setup guide, sample
 instructions, final example configs, and README are in place. The demo media
 stays local because large assets are not committed. Optional structured
-detection metadata (roadmap C1/B1), label filters (roadmap A4), and raw frames
-(roadmap A6) are implemented and documented as additional opt-in output
-features.
+detection metadata (roadmap C1/B1), label filters (roadmap A4), raw frames
+(roadmap A6), and per-camera statistics (roadmap B2) are implemented and
+documented; metadata, label filters, and raw frames are opt-in output features,
+while stats logs are on by default and can be disabled with
+`supervision.stats_interval_seconds = 0`.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -910,6 +1000,14 @@ features.
     doubles JPEG encode/write work and disk bytes while enabled; caps and
     retention count annotated/raw pairs as one logical frame. An incomplete pair
     left by an abrupt exit is cleaned up as pending on the next start.
+8e. **Statistics accuracy and coverage.** Stats logs are periodic counters, not
+    a metrics endpoint. Inference latency comes from `tensor_filter`'s recent-10
+    average, queue depth is sampled, and native counters reset on pipeline
+    rebuild so the supervisor accumulates deltas. Score-gated frames are not in
+    `dropped` because `tensor_if` has no counter. Detection counts reuse the
+    Rust decoder, require a supported decoder mode, and report `detections=n/a`
+    otherwise; enabling stats adds one small tensor decode path per detect frame
+    when supported. See [ADR 0009](../adr/0009-camera-statistics.md).
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.

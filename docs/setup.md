@@ -179,6 +179,27 @@ sibling `<stem>_raw.jpg` (for example `frame00000001_raw.jpg`), with a matching
 find detections/demo -name 'frame*_raw.jpg' | head
 ```
 
+Per-camera statistics are enabled by default and logged every 60 seconds and
+when a pipeline stops or restarts. A line looks like:
+
+```text
+pharus[demo]: stats: frames_in=120 frames_out=10 dropped=110 detect_dropped=108 save_dropped=2 saved=8 rejected=0 detections=15 latency_ms=18.400 queue_max=3 pruned=0
+```
+
+Frames in/out and detect-rate drops come from the detection `videorate`;
+save-rate/cooldown drops come from the save `videorate`; inference latency is
+the `tensor_filter` average over the recent 10 inferences (`latency=1`);
+queue depth is sampled from the queues. Saved/rejected frames and detections
+are counted by the camera supervisor using the same detection `appsink` branch
+when the detector decoder mode is supported. No sidecars are written unless
+`output.metadata = true`. Counters are cumulative since the camera supervisor
+started and survive pipeline restarts; `dropped` is detect-rate drops plus
+save-rate drops plus label-filter rejections (score-gated frames are not counted
+because `tensor_if` has no counter), saved frames count annotated/raw pairs
+once, and `pruned` counts cap/retention deletions without reducing `saved`.
+Set `[supervision] stats_interval_seconds = 0` to disable stats logging and
+its detection branch. Unsupported decoder modes log `detections=n/a`.
+
 The CPU backend is slower than the Coral. Start with `detect_fps = 1` or `2`.
 
 ## 7. RTSP demo without cameras
@@ -285,7 +306,19 @@ Limits are applied at startup, while streaming, and again when a camera stops,
 so they also cover files from earlier runs and both naming styles. Retention
 uses the timestamp in the name for timestamp files and the modification time
 for counter files. Caps and retention count frames, not sidecars, and delete
-each removed frame's matching `.json` sidecar.
+each removed frame's matching `.json` sidecar. Stats logs report the number of
+pruned frames separately and keep cumulative `saved` counts unchanged.
+
+Add the statistics interval to the supervision table:
+
+```toml
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60    # periodic per-camera stats logs; 0 disables
+```
+
+The default is 60 seconds. The final summary is also emitted when a camera
+reaches EOS, stops, or restarts, so short runs still produce one stats line.
 
 ## 8. Verification
 
@@ -303,13 +336,14 @@ meson test -C /path/to/nnstreamer/build \
 
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
 the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
-The NNStreamer USB tests skip cleanly when no Coral is present. The GitHub
-Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper build, and
-`cargo test` on Ubuntu. It downloads the public CPU model and generates small
-synthetic MP4 clips with `scripts/prepare-test-assets`, then caches both. The
-runner does not install NNStreamer, so the CPU inference integration tests skip
-there unless the NNStreamer plugins are available; the Coral tests stay
-disabled in CI.
+The NNStreamer USB tests skip cleanly when no Coral is present. Statistics
+integration tests use the same CPU model and NNStreamer skip guards.
+The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper
+build, and `cargo test` on Ubuntu. It downloads the public CPU model and
+generates small synthetic MP4 clips with `scripts/prepare-test-assets`, then
+caches both. The runner does not install NNStreamer, so the CPU inference
+integration tests skip there unless the NNStreamer plugins are available; the
+Coral tests stay disabled in CI.
 
 ## 9. Troubleshooting
 
@@ -346,3 +380,14 @@ disabled in CI.
   staged/renamed as a pair. Caps count annotated/raw pairs as one logical frame,
   so a cap of N can leave up to 2N JPEGs plus sidecars. See
   [ADR 0008](adr/0008-raw-frames.md).
+- **No statistics logs appear.** Check `[supervision]
+  stats_interval_seconds`; 0 disables them, and the default 60 seconds still
+  logs a final line when a short run stops. Stats are written to stderr with the
+  other `pharus[camera]` lifecycle lines. `detections=n/a` means the selected
+  detector decoder mode has no Rust decoder; supported modes are listed in
+  [ADR 0009](adr/0009-camera-statistics.md).
+- **Statistics show unexpected latency or drop counts.** `latency_ms` is the
+  native `tensor_filter` average over the recent 10 inferences, not end-to-end
+  latency. `dropped` counts rate-limiter and cooldown drops plus label-filter
+  rejections; score-gated frames are not counted because `tensor_if` has no
+  counter. See [ADR 0009](adr/0009-camera-statistics.md).

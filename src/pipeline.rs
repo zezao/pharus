@@ -75,6 +75,16 @@ pub fn render_pipeline(
     output: &OutputSpec,
     pipeline_config: &PipelineConfig,
 ) -> Result<String> {
+    render_pipeline_with_stats(detector, camera, output, pipeline_config, false)
+}
+
+pub fn render_pipeline_with_stats(
+    detector: &ResolvedDetector,
+    camera: &CameraConfig,
+    output: &OutputSpec,
+    pipeline_config: &PipelineConfig,
+    stats_enabled: bool,
+) -> Result<String> {
     let uri = quote_gst(&camera.uri);
     let caps = quote_gst("video/x-raw");
     let model = quote_gst(&detector.model.to_string_lossy());
@@ -83,7 +93,19 @@ pub fn render_pipeline(
     let decoder_option3 = quote_gst(&detector.decoder_option3);
     let camera_dir = output.root.join(&camera.id);
     let label_filter = !output.label_filter.is_empty();
-    let needs_detections = output.metadata || label_filter;
+    let stats_detections = stats_enabled && crate::metadata::supports_detection_decoder(detector);
+    let needs_detections = output.metadata || label_filter || stats_detections;
+    let latency = if stats_enabled { " latency=1" } else { "" };
+    let sink_name = if stats_enabled {
+        " name=frame_sink"
+    } else {
+        ""
+    };
+    let raw_sink_name = if stats_enabled {
+        " name=raw_frame_sink"
+    } else {
+        ""
+    };
     let staging = output.naming == NamingMode::Timestamp || label_filter || output.raw_frames;
     let max_files = output
         .max_files
@@ -159,7 +181,7 @@ pub fn render_pipeline(
          ! videoscale n-threads=1 \
          ! video/x-raw,width={input_width},height={input_height},format=RGB \
          ! tensor_converter \
-         ! tensor_filter name=detector framework={framework} model={model}{custom}{shared_key}{transform} \
+         ! tensor_filter name=detector framework={framework} model={model}{custom}{shared_key}{latency}{transform} \
          ! tee name=det",
         detect_fps = camera.detect_fps,
         input_width = detector.input_width,
@@ -239,14 +261,14 @@ pub fn render_pipeline(
         let annotated_save = format!(
             "demux.src_0 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
              ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
-             ! {Q_DROP_50} ! multifilesink location={location}{sink_options}",
+             ! {Q_DROP_50} ! multifilesink location={location}{sink_options}{sink_name}",
             jpeg_quality = output.jpeg_quality,
         );
         let raw_save = format!(
             "demux.src_1 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
              ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
              ! {Q_DROP_50} ! multifilesink location={raw_location} \
-               index=1 post-messages=true",
+               index=1 post-messages=true{raw_sink_name}",
             jpeg_quality = output.jpeg_quality,
         );
         let metadata_line = if metadata_branch.is_empty() {
@@ -283,7 +305,7 @@ pub fn render_pipeline(
         let save = format!(
             "gate.src_0 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
              ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
-             ! {Q_DROP_50} ! multifilesink location={location}{sink_options}",
+             ! {Q_DROP_50} ! multifilesink location={location}{sink_options}{sink_name}",
             jpeg_quality = output.jpeg_quality,
         );
         let metadata_line = if metadata_branch.is_empty() {
@@ -302,7 +324,7 @@ pub fn render_pipeline(
              ! tensor_converter ! {Q_DROP_20} \
              ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
              ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
-             ! multifilesink location={location}{sink_options}",
+             ! multifilesink location={location}{sink_options}{sink_name}",
             jpeg_quality = output.jpeg_quality,
         );
         let metadata_line = if metadata_branch.is_empty() {
@@ -1285,6 +1307,74 @@ mod tests {
         assert!(!pipeline.contains("appsink"));
         assert!(!pipeline.contains("metadata_sink"));
         assert!(!pipeline.contains("post-messages"));
+        assert!(!pipeline.contains("shared-tensor-filter-key=\"pharus-detector\" latency=1"));
+        assert!(!pipeline.contains("frame_sink"));
+    }
+
+    #[test]
+    fn stats_enable_native_latency_and_the_detection_appsink_without_changing_output() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.max_files = Some(250);
+        let pipeline = render_pipeline_with_stats(
+            &detector,
+            &camera(),
+            &output,
+            &PipelineConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert!(pipeline.contains("shared-tensor-filter-key=\"pharus-detector\" latency=1"));
+        assert_eq!(pipeline.matches("appsink name=metadata_sink").count(), 1);
+        assert!(pipeline.contains(
+            "location=\"/tmp/detections with space/cam0/frame%08d.jpg\" \
+             index=7 max-files=250 name=frame_sink"
+        ));
+        assert!(!pipeline.contains("post-messages"));
+        assert!(!pipeline.contains("frame_pending"));
+        assert!(pipeline.contains("multifilesink"));
+    }
+
+    #[test]
+    fn stats_keep_one_appsink_when_metadata_filter_or_raw_frames_are_enabled() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
+        let mut output = output();
+        output.metadata = true;
+        output.label_filter = vec!["person".to_string()];
+        output.raw_frames = true;
+        output.naming = NamingMode::Timestamp;
+        let pipeline = render_pipeline_with_stats(
+            &detector,
+            &camera(),
+            &output,
+            &PipelineConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(pipeline.matches("appsink name=metadata_sink").count(), 1);
+        assert!(pipeline.contains("latency=1"));
+        assert!(pipeline.contains("post-messages=true"));
+        assert!(pipeline.contains("frame_pending%08d.jpg"));
+        assert!(pipeline.contains("frame_pending%08d_raw.jpg"));
+        assert!(pipeline.contains("name=frame_sink"));
+        assert!(pipeline.contains("name=raw_frame_sink"));
+    }
+
+    #[test]
+    fn stats_without_a_rust_detection_decoder_keep_native_latency_and_skip_the_appsink() {
+        let detector = detector("image_labeling", None, false, None);
+        let pipeline = render_pipeline_with_stats(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert!(pipeline.contains("latency=1"));
+        assert!(!pipeline.contains("appsink"));
+        assert!(!pipeline.contains("post-messages"));
+        assert!(pipeline.contains("name=frame_sink"));
     }
 
     #[test]

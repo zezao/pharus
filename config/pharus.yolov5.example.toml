@@ -35,6 +35,7 @@ display_mode = "tiled"         # one tiled window; "windows" uses display_sink p
 
 [supervision]
 stall_timeout_seconds = 15
+stats_interval_seconds = 60    # periodic per-camera stats logs; 0 disables
 
 [pipeline]
 compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves

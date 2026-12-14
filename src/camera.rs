@@ -10,16 +10,21 @@ use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::{CameraConfig, DisplayMode, NamingMode, OutputConfig, PipelineConfig};
+use crate::config::{
+    CameraConfig, DisplayMode, NamingMode, OutputConfig, PipelineConfig,
+    DEFAULT_STATS_INTERVAL_SECONDS,
+};
 use crate::metadata::{
-    write_metadata_sidecar, Detection, FrameMetadata, LabelFilter, MetadataCollector,
+    supports_detection_decoder, write_metadata_sidecar, Detection, FrameMetadata, LabelFilter,
+    MetadataCollector,
 };
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
     next_free_index, prune_camera_dir, remove_pending_frames, rename_to_counter,
-    rename_to_counter_pair, rename_to_timestamped, rename_to_timestamped_pair, render_pipeline,
-    saved_frame, DisplayTarget, OutputSpec, PipelineRunner,
+    rename_to_counter_pair, rename_to_timestamped, rename_to_timestamped_pair,
+    render_pipeline_with_stats, saved_frame, DisplayTarget, OutputSpec, PipelineRunner,
 };
+use crate::stats::{StatsSample, StatsTracker};
 
 const MAX_PENDING_PAIRS: usize = 256;
 
@@ -28,6 +33,7 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
 pub const CAP_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 pub const RETENTION_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_STATS_INTERVAL: Duration = Duration::from_secs(DEFAULT_STATS_INTERVAL_SECONDS);
 
 pub struct CameraTask {
     pub id: String,
@@ -42,6 +48,26 @@ pub fn spawn_camera(
     stall_timeout: Duration,
     shutdown: Arc<AtomicBool>,
 ) -> CameraTask {
+    spawn_camera_with_stats(
+        camera,
+        detector,
+        output,
+        pipeline_config,
+        stall_timeout,
+        Some(DEFAULT_STATS_INTERVAL),
+        shutdown,
+    )
+}
+
+pub fn spawn_camera_with_stats(
+    camera: CameraConfig,
+    detector: Arc<ResolvedDetector>,
+    output: OutputConfig,
+    pipeline_config: PipelineConfig,
+    stall_timeout: Duration,
+    stats_interval: Option<Duration>,
+    shutdown: Arc<AtomicBool>,
+) -> CameraTask {
     let id = camera.id.clone();
     let handle = thread::Builder::new()
         .name(format!("pharus-{id}"))
@@ -53,6 +79,7 @@ pub fn spawn_camera(
                 &output,
                 &pipeline_config,
                 stall_timeout,
+                stats_interval,
                 &shutdown,
             ) {
                 eprintln!("pharus[{}]: {error:#}", camera.id);
@@ -68,9 +95,13 @@ fn run_camera(
     output: &OutputConfig,
     pipeline_config: &PipelineConfig,
     stall_timeout: Duration,
+    stats_interval: Option<Duration>,
     shutdown: &AtomicBool,
 ) -> Result<()> {
     let mut backoff = INITIAL_BACKOFF;
+    let stats_enabled = stats_interval.is_some();
+    let stats_detector_supported = supports_detection_decoder(detector);
+    let mut stats = StatsTracker::new();
     let label_filter = LabelFilter::resolve(detector, &output.label_filter)?;
 
     loop {
@@ -97,6 +128,7 @@ fn run_camera(
             SystemTime::now(),
         )?;
         if removed > 0 {
+            stats.record_pruned(removed);
             eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id);
         }
         let start_index = next_free_index(&camera_dir)?;
@@ -120,7 +152,13 @@ fn run_camera(
             label_filter: output.label_filter.clone(),
             raw_frames: output.raw_frames,
         };
-        let description = render_pipeline(detector, camera, &output_spec, pipeline_config)?;
+        let description = render_pipeline_with_stats(
+            detector,
+            camera,
+            &output_spec,
+            pipeline_config,
+            stats_enabled,
+        )?;
 
         match output.naming {
             NamingMode::Counter => {
@@ -148,7 +186,8 @@ fn run_camera(
         };
 
         let needs_detections = output.metadata || label_filter.is_some();
-        let mut metadata = if needs_detections {
+        let collect_detections = needs_detections || (stats_enabled && stats_detector_supported);
+        let mut metadata = if collect_detections {
             match MetadataCollector::new(&runner, detector, camera) {
                 Ok(collector) => Some(collector),
                 Err(error) => {
@@ -169,6 +208,7 @@ fn run_camera(
             None
         };
 
+        stats.begin_pipeline();
         if let Err(error) = runner.play() {
             eprintln!("pharus[{}]: cannot start pipeline: {error:#}", camera.id);
             runner.stop();
@@ -186,6 +226,8 @@ fn run_camera(
             label_filter: label_filter.as_ref(),
             next_counter: start_index,
             pending: BTreeMap::new(),
+            saved: 0,
+            rejected: 0,
         };
         let reason = stream_until_stopped(
             &runner,
@@ -193,13 +235,23 @@ fn run_camera(
             stall_timeout,
             shutdown,
             metadata.as_mut(),
+            &mut stats,
+            stats_interval,
         );
         if let Some(collector) = metadata.as_mut() {
             collector.drain_available();
         }
+        if stats_enabled {
+            observe_stats(&runner, &handler, metadata.as_ref(), &mut stats);
+        }
         runner.stop();
         drain_saved_frames(&runner, &mut handler, metadata.as_mut());
-        prune_frames(camera, &camera_dir, output);
+        let pruned = prune_frames(camera, &camera_dir, output);
+        stats.record_pruned(pruned);
+        if stats_enabled {
+            observe_stats(&runner, &handler, metadata.as_ref(), &mut stats);
+            eprintln!("{}", stats.totals().format_log(&camera.id));
+        }
         match &reason {
             StopReason::Error(error) => {
                 eprintln!("pharus[{}]: pipeline stopped: {error}", camera.id)
@@ -222,16 +274,22 @@ fn run_camera(
     }
 }
 
-fn prune_frames(camera: &CameraConfig, camera_dir: &Path, output: &OutputConfig) {
+fn prune_frames(camera: &CameraConfig, camera_dir: &Path, output: &OutputConfig) -> usize {
     match prune_camera_dir(
         camera_dir,
         output.max_files_per_camera,
         output.retention_days,
         SystemTime::now(),
     ) {
-        Ok(0) => {}
-        Ok(removed) => eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id),
-        Err(error) => eprintln!("pharus[{}]: cleanup failed: {error:#}", camera.id),
+        Ok(0) => 0,
+        Ok(removed) => {
+            eprintln!("pharus[{}]: removed {removed} old frame(s)", camera.id);
+            removed
+        }
+        Err(error) => {
+            eprintln!("pharus[{}]: cleanup failed: {error:#}", camera.id);
+            0
+        }
     }
 }
 
@@ -247,6 +305,8 @@ struct SavedFrameHandler<'a> {
     label_filter: Option<&'a LabelFilter>,
     next_counter: u64,
     pending: BTreeMap<u64, PendingFrame>,
+    saved: u64,
+    rejected: u64,
 }
 
 impl SavedFrameHandler<'_> {
@@ -281,6 +341,9 @@ impl SavedFrameHandler<'_> {
     fn reset_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for (_, frame) in pending {
+            if frame.annotated.is_some() || frame.raw.is_some() {
+                self.rejected = self.rejected.saturating_add(1);
+            }
             self.discard_pending_frame(frame);
         }
     }
@@ -363,6 +426,7 @@ impl SavedFrameHandler<'_> {
 
         if let Some(filter) = self.label_filter {
             if !filter.matches(&detections) {
+                self.rejected = self.rejected.saturating_add(1);
                 self.discard_file(&annotated_source);
                 if let Some(raw) = raw_source.as_deref() {
                     self.discard_file(raw);
@@ -386,6 +450,7 @@ impl SavedFrameHandler<'_> {
             match renamed {
                 Ok((annotated, raw)) => (annotated, Some(raw)),
                 Err(error) => {
+                    self.rejected = self.rejected.saturating_add(1);
                     eprintln!(
                         "pharus[{}]: cannot rename saved frame: {error:#}",
                         self.camera.id
@@ -401,6 +466,7 @@ impl SavedFrameHandler<'_> {
                     match rename_to_timestamped(&annotated_source, self.camera_dir, now) {
                         Ok(target) => Some(target),
                         Err(error) => {
+                            self.rejected = self.rejected.saturating_add(1);
                             eprintln!(
                                 "pharus[{}]: cannot rename saved frame: {error:#}",
                                 self.camera.id
@@ -417,6 +483,7 @@ impl SavedFrameHandler<'_> {
                     ) {
                         Ok(target) => Some(target),
                         Err(error) => {
+                            self.rejected = self.rejected.saturating_add(1);
                             eprintln!(
                                 "pharus[{}]: cannot rename saved frame: {error:#}",
                                 self.camera.id
@@ -430,6 +497,7 @@ impl SavedFrameHandler<'_> {
             (target.unwrap_or(annotated_source), None)
         };
 
+        self.saved = self.saved.saturating_add(1);
         if self.output.metadata {
             let raw_sidecar_detections = raw_path.as_ref().map(|_| detections.clone());
             self.write_sidecar(&jpeg_path, now, detections);
@@ -481,10 +549,13 @@ fn stream_until_stopped(
     stall_timeout: Duration,
     shutdown: &AtomicBool,
     mut metadata: Option<&mut MetadataCollector>,
+    stats: &mut StatsTracker,
+    stats_interval: Option<Duration>,
 ) -> StopReason {
     let mut last_input = None;
     let mut last_input_change = Instant::now();
     let mut last_prune = Instant::now();
+    let mut last_stats = Instant::now();
     let prune_interval = if handler.output.max_files_per_camera.is_some() {
         CAP_PRUNE_INTERVAL
     } else {
@@ -547,10 +618,97 @@ fn stream_until_stopped(
         }
 
         if last_prune.elapsed() >= prune_interval {
-            prune_frames(handler.camera, handler.camera_dir, handler.output);
+            let removed = prune_frames(handler.camera, handler.camera_dir, handler.output);
+            stats.record_pruned(removed);
             last_prune = Instant::now();
         }
+
+        if let Some(interval) = stats_interval {
+            if last_stats.elapsed() >= interval {
+                observe_stats(runner, handler, metadata.as_deref(), stats);
+                eprintln!("{}", stats.totals().format_log(&handler.camera.id));
+                last_stats = Instant::now();
+            }
+        }
     }
+}
+
+fn observe_stats(
+    runner: &PipelineRunner,
+    handler: &SavedFrameHandler<'_>,
+    metadata: Option<&MetadataCollector>,
+    stats: &mut StatsTracker,
+) {
+    stats.observe(&collect_stats_sample(runner, handler, metadata));
+}
+
+fn collect_stats_sample(
+    runner: &PipelineRunner,
+    handler: &SavedFrameHandler<'_>,
+    metadata: Option<&MetadataCollector>,
+) -> StatsSample {
+    let pipeline = runner.pipeline();
+    let mut sample = StatsSample::default();
+    if let Some(rate) = pipeline.by_name("rate") {
+        sample.frames_in = read_u64_property(&rate, "in").unwrap_or(0);
+        sample.frames_out = read_u64_property(&rate, "out").unwrap_or(0);
+        sample.detect_dropped = read_u64_property(&rate, "drop").unwrap_or(0);
+    }
+    if let Some(save_rate) = pipeline.by_name("save_rate") {
+        sample.save_dropped = read_u64_property(&save_rate, "drop").unwrap_or(0);
+    }
+    sample.handler_saved = handler.saved;
+    sample.handler_rejected = handler.rejected;
+    sample.use_handler_saved = handler.needs_messages();
+    if let Some(sink) = pipeline.by_name("frame_sink") {
+        sample.sink_rendered = read_sink_rendered(&sink);
+    }
+    if let Some(collector) = metadata {
+        sample.detections = Some(collector.totals());
+    }
+    if let Some(detector) = pipeline.by_name("detector") {
+        sample.latency_us = read_i32_property(&detector, "latency");
+    }
+    sample.queue_max = read_queue_max(pipeline);
+    sample
+}
+
+fn read_sink_rendered(element: &gst::Element) -> u64 {
+    let value = element.property_value("stats");
+    value
+        .get::<gst::Structure>()
+        .ok()
+        .and_then(|stats| stats.get::<u64>("rendered").ok())
+        .unwrap_or(0)
+}
+
+fn read_i32_property(element: &gst::Element, name: &str) -> Option<i32> {
+    let value = element.property_value(name);
+    value.get::<i32>().ok().or_else(|| {
+        value
+            .get::<i64>()
+            .ok()
+            .and_then(|value| i32::try_from(value).ok())
+    })
+}
+
+fn read_queue_max(pipeline: &gst::Pipeline) -> u64 {
+    let mut max = 0u64;
+    for element in pipeline.iterate_elements() {
+        let Ok(element) = element else {
+            continue;
+        };
+        let is_queue = element
+            .factory()
+            .is_some_and(|factory| factory.name().as_str() == "queue");
+        if !is_queue {
+            continue;
+        }
+        if let Some(level) = read_u64_property(&element, "current-level-buffers") {
+            max = max.max(level);
+        }
+    }
+    max
 }
 
 fn read_u64_property(element: &gst::Element, name: &str) -> Option<u64> {

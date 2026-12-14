@@ -12,8 +12,9 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 1. Disk safeguards (A1, A2): done as optional output settings; the defaults
    still keep every frame.
 2. Demo/GIF polish (G2); the CI asset cache (G1) is done.
-3. Observability (B2); structured metadata (B1), Rust detection decoding (C1),
-   label filters (A4), and raw frames (A6) are done as opt-in features.
+3. Observability: structured metadata (B1), Rust detection decoding (C1),
+   label filters (A4), raw frames (A6), and per-camera statistics (B2) are done.
+   A metrics endpoint (B4) and event channel (B3) remain later work.
 4. Recording (D1) and everything on top of detection (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -34,7 +35,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | # | Item | Why later | Native hint |
 |---|---|---|---|
 | B1 | Structured metadata (JSON next to each JPEG) with labels, scores, boxes, time | **Done, optional:** `output.metadata = true` (default `false`) | Adds an `appsink` branch on the detector output and decodes tensors in Rust (see C1). Writes `<jpeg-stem>.json` in both counter and timestamp modes with labels/classes, scores, boxes, and UTC time; collision-safe across restarts and mode changes, removed with pruned frames, and never overwrites unrelated files. See [ADR 0006](adr/0006-structured-detection-metadata.md) |
-| B2 | Statistics and counters per camera (frames in, dropped, detections, latency) | Logging is enough for Phase 1 | `videorate` exposes `in`, `out`, `drop`; queue levels are readable properties |
+| B2 | Statistics and counters per camera (frames in, dropped, detections, latency) | **Done:** periodic and on-stop stats logs; `supervision.stats_interval_seconds = 60` by default, 0 disables | Native `videorate` `in`/`out`/`drop`, `queue` current levels, `tensor_filter` `latency=1`, and `multifilesink` sink stats; the supervisor reuses the detection `appsink` decoder for detection counts and accumulates deltas across pipeline restarts. See [ADR 0009](adr/0009-camera-statistics.md) |
 | B3 | Typed event model with a bounded non-blocking channel to a consumer | No consumer exists yet | Keep media callbacks non-blocking and `try_send` into a Tokio channel |
 | B4 | Metrics endpoint (Prometheus style) | Needs B2 | A tiny HTTP listener in Rust |
 | B5 | Benchmark table: CPU %, latency, and frame delivery for 1, 2, and 4 cameras on the Coral and on the CPU | **Done:** Spike 0001 has both full tables and the README has the summary | The `spikes/shared-detector` harness produced the 1 / 2 / 4 CPU runs; re-run it after upgrades |

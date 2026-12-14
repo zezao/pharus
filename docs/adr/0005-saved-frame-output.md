@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
-- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md), [ADR 0008](0008-raw-frames.md)
+- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md), [ADR 0008](0008-raw-frames.md), [ADR 0009](0009-camera-statistics.md)
 
 ## Context
 
@@ -257,3 +257,6 @@ and both naming modes instead.
   their pending file without advancing counters or writing sidecars.
 - Done: optional `output.raw_frames` saves raw siblings with paired staging,
   collision-safe naming, sidecars, caps, and retention.
+- Done: periodic per-camera statistics count saved logical frames (raw pairs
+  once) and pruned frames without changing saved-frame names or files
+  ([ADR 0009](0009-camera-statistics.md)).

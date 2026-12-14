@@ -44,6 +44,9 @@ nothing else.
   for the next file number), never during streaming.
 - Stall detection reads `videorate`'s `in` counter every few seconds. This is a
   property read, not a callback.
+- Per-camera statistics sample native `videorate`, queue, `tensor_filter`, and
+  `multifilesink` properties from the supervisor thread and add supervisor
+  event counts; no streaming callback is added ([ADR 0009](0009-camera-statistics.md)).
 - Logging goes through `tracing` or `log`. Phase 1 has no structured events.
 - Startup failures that retrying cannot fix (for example the detector cannot be
   opened) exit with a non-zero status and a clear message.

@@ -56,6 +56,9 @@ pulls samples from it between bus messages. All file writes happen in that
 supervisor thread, never in a GStreamer streaming callback. Label filtering
 uses the same decoded detections to keep or remove staged pending frames; only
 kept frames are renamed to final counter/timestamp names and get sidecars.
+Per-camera statistics also reuse this branch to count decoded frames and
+detections when enabled; sidecars are still written only when
+`output.metadata = true` ([ADR 0009](0009-camera-statistics.md)).
 
 ### Rust tensor handling (C1/B1)
 
@@ -225,5 +228,8 @@ Rejected to preserve existing output behavior. The feature is opt-in with
   a synthetic tensor test for it.
 - Done: optional label filters reuse this decoder/appsink path with staging and
   collision-safe finalization ([ADR 0007](0007-label-filters.md)).
+- Done: per-camera statistics reuse the detector appsink decoder for detection
+  counts without writing sidecars when metadata is off
+  ([ADR 0009](0009-camera-statistics.md)).
 - Structured events, metrics, tracking, and indexes remain roadmap work
-  (`B2`, `B3`, `C3`, `E1`).
+  (`B3`, `B4`, `C3`, `E1`).

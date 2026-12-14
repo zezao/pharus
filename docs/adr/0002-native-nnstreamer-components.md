@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
-- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md), [ADR 0008](0008-raw-frames.md)
+- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md), [ADR 0008](0008-raw-frames.md), [ADR 0009](0009-camera-statistics.md)
 
 ## Context
 
@@ -26,7 +26,10 @@ detector's tensors in Rust when `output.metadata = true` or
 [ADR 0007](0007-label-filters.md)). Optional raw frames (roadmap A6) add another
 native branch without the overlay, paired with the annotated frame through
 `tensor_mux`/`tensor_demux` and written by a second `jpegenc`/`multifilesink`
-([ADR 0008](0008-raw-frames.md)).
+([ADR 0008](0008-raw-frames.md)). Per-camera statistics prefer native element
+properties (`videorate` in/out/drop, queue levels, `tensor_filter` latency
+profiling, and `multifilesink` sink stats) and reuse the detection appsink only
+for detection counts ([ADR 0009](0009-camera-statistics.md)).
 
 ## Decision
 
@@ -47,6 +50,7 @@ frames, encodes, and writes the JPEG.
 | Encode and write | `tensor_decoder mode=direct_video`, `jpegenc`, `multifilesink` |
 | Optional structured metadata and label filters | `appsink` on `det.` + Rust tensor decoding; JPEGs stay native ([ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)) |
 | Optional raw frames | Source branch before overlay + `tensor_mux`/`tensor_demux` + second native `jpegenc`/`multifilesink` ([ADR 0008](0008-raw-frames.md)) |
+| Per-camera statistics | Native `videorate` counters, queue levels, `tensor_filter latency=1`, `multifilesink` stats; appsink tensor decoding only for detection counts ([ADR 0009](0009-camera-statistics.md)) |
 
 The chain is taken from the Python POC, with these changes:
 

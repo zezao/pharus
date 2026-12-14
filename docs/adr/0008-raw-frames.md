@@ -178,5 +178,7 @@ matched.
   ungated detectors, raw parsing/renaming/pruning units, and CPU integration
   tests for pairing, metadata, label filtering, restarts, naming transitions,
   caps, and retention.
+- Per-camera statistics count an annotated/raw pair as one saved frame and keep
+  raw naming/pairing unchanged ([ADR 0009](0009-camera-statistics.md)).
 - A6 does not change label-filter or metadata decoder requirements; those
   features continue to depend on the same supported detector decoder modes.

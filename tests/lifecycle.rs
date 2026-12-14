@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -651,6 +651,322 @@ fn run_daemon_to_exit(config: &Path) {
     let status = wait_for_exit(&mut child, Duration::from_secs(60))
         .expect("pharus did not stop after the short video");
     assert!(status.success(), "pharus failed: {status}");
+}
+
+fn run_daemon_capture_stderr(config: &Path) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(60))
+        .expect("pharus did not stop after the short video");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "pharus failed: {status}\n{stderr}");
+    stderr
+}
+
+fn stats_lines(stderr: &str, camera_id: &str) -> Vec<String> {
+    let prefix = format!("pharus[{camera_id}]: stats: ");
+    stderr
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .map(str::to_string)
+        .collect()
+}
+
+fn stats_field(line: &str, key: &str) -> String {
+    let prefix = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|part| part.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("stats line has no {key}: {line}"))
+        .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_stats_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    camera_id: &str,
+    extra_output: &str,
+    extra_camera: &str,
+    stats_interval: Option<u64>,
+) {
+    let stats_line = stats_interval
+        .map(|seconds| format!("stats_interval_seconds = {seconds}\n"))
+        .unwrap_or_default();
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-stats-test"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+{extra_output}
+
+[supervision]
+stall_timeout_seconds = 15
+{stats_line}
+
+[[cameras]]
+id = "{camera_id}"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+{extra_camera}
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn stats_logs_report_native_counters_detections_and_latency() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("stats.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let config = directory.path().join("stats.toml");
+    write_stats_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "stats",
+        "",
+        "",
+        None,
+    );
+    let stderr = run_daemon_capture_stderr(&config);
+
+    let camera_directory = output_root.join("stats");
+    let jpegs = managed_jpegs(&camera_directory);
+    assert!(!jpegs.is_empty(), "the stats run wrote no frames");
+    assert!(
+        managed_sidecars(&camera_directory).is_empty(),
+        "stats enabled metadata sidecars while metadata was disabled"
+    );
+    let lines = stats_lines(&stderr, "stats");
+    let line = lines.last().expect("no stats log line was written");
+    assert!(
+        stats_field(line, "frames_in").parse::<u64>().unwrap() > 0,
+        "{line}"
+    );
+    assert!(
+        stats_field(line, "frames_out").parse::<u64>().unwrap() > 0,
+        "{line}"
+    );
+    assert_eq!(
+        stats_field(line, "saved").parse::<u64>().unwrap(),
+        jpegs.len() as u64,
+        "{line}"
+    );
+    let detections = stats_field(line, "detections").parse::<u64>().unwrap();
+    assert!(detections > 0, "{line}");
+    let latency = stats_field(line, "latency_ms").parse::<f64>().unwrap();
+    assert!(latency > 0.0, "{line}");
+    assert_eq!(stats_field(line, "pruned"), "0", "{line}");
+}
+
+#[test]
+fn periodic_stats_logs_are_not_per_frame() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("loop.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("periodic");
+    let config = directory.path().join("periodic.toml");
+    write_stats_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "periodic",
+        "",
+        "loop = true",
+        Some(1),
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(4)
+        && pharus::next_free_index(&camera_directory).unwrap_or(1) <= 6
+    {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("pharus exited before logging periodic stats: {status}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let remaining = Duration::from_millis(2200).saturating_sub(started.elapsed());
+    std::thread::sleep(remaining);
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let status = wait_for_exit(&mut child, Duration::from_secs(20))
+        .expect("pharus did not stop after SIGINT");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        status.success(),
+        "pharus failed on SIGINT: {status}\n{stderr}"
+    );
+    let lines = stats_lines(&stderr, "periodic");
+    assert!(
+        lines.len() >= 2,
+        "expected periodic and final stats lines, got {lines:?}"
+    );
+    for line in &lines {
+        assert!(line.contains("frames_in="), "{line}");
+        assert!(line.contains("dropped="), "{line}");
+        assert!(line.contains("saved="), "{line}");
+        assert!(line.contains("detections="), "{line}");
+        assert!(line.contains("latency_ms="), "{line}");
+    }
+    assert!(
+        pharus::next_free_index(&camera_directory).unwrap() > 6,
+        "the looping stats pipeline wrote too few frames"
+    );
+}
+
+#[test]
+fn stats_logs_count_pruning_without_reducing_saved_frames() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("prune.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("prune");
+    let expired = write_frame(&camera_directory, 100);
+    let expired_sidecar = write_frame_sidecar(&expired);
+    let file = fs::OpenOptions::new().write(true).open(&expired).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60))
+        .unwrap();
+    let config = directory.path().join("prune.toml");
+    write_stats_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "prune",
+        "retention_days = 7",
+        "",
+        None,
+    );
+    let stderr = run_daemon_capture_stderr(&config);
+
+    assert!(!expired.exists(), "the expired frame survived pruning");
+    assert!(!expired_sidecar.exists());
+    let lines = stats_lines(&stderr, "prune");
+    let line = lines.last().expect("no stats log line was written");
+    assert_eq!(stats_field(line, "pruned"), "1", "{line}");
+    let saved = stats_field(line, "saved").parse::<u64>().unwrap();
+    assert!(saved > 0, "{line}");
+    let jpegs = managed_jpegs(&camera_directory);
+    assert_eq!(saved, jpegs.len() as u64, "{line}");
+}
+
+#[test]
+fn stats_interval_zero_disables_stats_logs_and_keeps_output() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("disabled.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let config = directory.path().join("disabled.toml");
+    write_stats_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "disabled",
+        "",
+        "",
+        Some(0),
+    );
+    let stderr = run_daemon_capture_stderr(&config);
+
+    assert!(
+        stats_lines(&stderr, "disabled").is_empty(),
+        "stats logs were written while disabled: {stderr}"
+    );
+    let camera_directory = output_root.join("disabled");
+    assert!(!managed_jpegs(&camera_directory).is_empty());
+    assert!(managed_sidecars(&camera_directory).is_empty());
 }
 
 fn write_metadata_config(
