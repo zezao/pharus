@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -190,13 +190,79 @@ pub struct MetadataDecoder {
     output_height: u32,
 }
 
-pub fn validate_metadata_detector(detector: &ResolvedDetector) -> Result<()> {
+fn validate_detector_decoder_for(detector: &ResolvedDetector, feature: &str) -> Result<()> {
     match detector.decoder_mode.as_str() {
         "mobilenet-ssd-postprocess" | "yolov5" | "yolov8" | "yolov10" => Ok(()),
         other => bail!(
-            "output.metadata does not support detector.decoder_mode {other:?}; \
+            "{feature} does not support detector.decoder_mode {other:?}; \
              supported modes are mobilenet-ssd-postprocess, yolov5, yolov8, and yolov10"
         ),
+    }
+}
+
+pub fn validate_metadata_detector(detector: &ResolvedDetector) -> Result<()> {
+    validate_detector_decoder_for(detector, "output.metadata")
+}
+
+pub fn validate_label_filter_detector(detector: &ResolvedDetector) -> Result<()> {
+    validate_detector_decoder_for(detector, "output.label_filter")
+}
+
+#[derive(Debug, Clone)]
+pub struct LabelFilter {
+    allowed_class_ids: HashSet<u32>,
+    allowed_labels: Vec<String>,
+}
+
+impl LabelFilter {
+    pub fn resolve(detector: &ResolvedDetector, names: &[String]) -> Result<Option<Self>> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        validate_label_filter_detector(detector)?;
+        let labels = load_labels(&detector.labels)?;
+        let mut allowed_class_ids = HashSet::new();
+        let mut allowed_labels = Vec::new();
+        for name in names {
+            if name.trim().is_empty() {
+                bail!("output.label_filter entries must not be empty");
+            }
+            let mut found = false;
+            for (index, label) in labels.iter().enumerate() {
+                if label == name {
+                    allowed_class_ids.insert(index as u32);
+                    found = true;
+                }
+            }
+            if !found {
+                bail!(
+                    "output.label_filter label {:?} is not in {}",
+                    name,
+                    detector.labels.display()
+                );
+            }
+            if !allowed_labels.contains(name) {
+                allowed_labels.push(name.clone());
+            }
+        }
+        Ok(Some(Self {
+            allowed_class_ids,
+            allowed_labels,
+        }))
+    }
+
+    pub fn matches(&self, detections: &[Detection]) -> bool {
+        detections
+            .iter()
+            .any(|detection| self.allowed_class_ids.contains(&detection.class_id))
+    }
+
+    pub fn allows_class(&self, class_id: u32) -> bool {
+        self.allowed_class_ids.contains(&class_id)
+    }
+
+    pub fn allowed_labels(&self) -> &[String] {
+        &self.allowed_labels
     }
 }
 
@@ -1074,6 +1140,61 @@ mod tests {
         queue.push(200, Vec::new());
         assert!(queue.take_for_pts(190).is_some());
         assert!(queue.take_for_pts(100).is_none());
+    }
+
+    #[test]
+    fn label_filter_resolves_labels_and_matches_detections() {
+        let mut detector = detector("mobilenet-ssd-postprocess", "0:1:2:3,60", 0.6);
+        let directory = tempfile::tempdir().unwrap();
+        let labels_path = directory.path().join("labels.txt");
+        fs::write(&labels_path, "person\ncar\nperson\ndog\n").unwrap();
+        detector.labels = labels_path;
+        let filter = LabelFilter::resolve(&detector, &["person".to_string()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(filter.allowed_labels(), ["person"]);
+        assert!(filter.allows_class(0));
+        assert!(filter.allows_class(2));
+        assert!(!filter.allows_class(1));
+        let detection = |class_id: u32| Detection {
+            label: "x".to_string(),
+            class_id,
+            score: 0.9,
+            box_: BoxMetadata {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            normalized_box: NormalizedBox {
+                xmin: 0.0,
+                ymin: 0.0,
+                xmax: 0.1,
+                ymax: 0.1,
+            },
+        };
+        assert!(!filter.matches(&[]));
+        assert!(!filter.matches(&[detection(1)]));
+        assert!(filter.matches(&[detection(1), detection(2)]));
+        assert!(LabelFilter::resolve(&detector, &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn label_filter_rejects_unknown_labels_and_decoder_modes() {
+        let mut detector = detector("mobilenet-ssd-postprocess", "0:1:2:3,60", 0.6);
+        let directory = tempfile::tempdir().unwrap();
+        let labels_path = directory.path().join("labels.txt");
+        fs::write(&labels_path, "person\ncar\n").unwrap();
+        detector.labels = labels_path;
+        let error = LabelFilter::resolve(&detector, &["bicycle".to_string()]).unwrap_err();
+        assert!(error.to_string().contains("bicycle"), "{error:#}");
+
+        detector.decoder_mode = "image_labeling".to_string();
+        let error = LabelFilter::resolve(&detector, &["person".to_string()]).unwrap_err();
+        assert!(
+            error.to_string().contains("output.label_filter"),
+            "{error:#}"
+        );
     }
 
     #[test]

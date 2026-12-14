@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 8)
+- Status: Accepted (revision 9)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -10,6 +10,7 @@
   - [ADR 0004](../adr/0004-detector-backends-and-hardware.md)
   - [ADR 0005](../adr/0005-saved-frame-output.md)
   - [ADR 0006](../adr/0006-structured-detection-metadata.md)
+  - [ADR 0007](../adr/0007-label-filters.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -27,8 +28,10 @@ Three rules shape the design:
 1. **Native first.** GStreamer and NNStreamer elements do the decoding,
    detection, box drawing, gating, and saving. Rust reads the config, builds
    the pipelines, and keeps them alive. Rust never touches a video frame or
-   JPEG; optional structured metadata decodes only the detector's output
-   tensors through an `appsink` branch ([ADR 0006](../adr/0006-structured-detection-metadata.md)).
+   JPEG; optional structured metadata and label filtering decode only the
+   detector's output tensors through an `appsink` branch
+   ([ADR 0006](../adr/0006-structured-detection-metadata.md),
+   [ADR 0007](../adr/0007-label-filters.md)).
 2. **Finish a thin slice.** One camera end to end, then many. A demoable result
    beats an ambitious design.
 3. **Runnable by a stranger.** Someone with no camera and no Coral can run
@@ -50,6 +53,9 @@ Anything not in this document is in the [roadmap](../roadmap.md).
   names are an optional mode.
 - Optionally save a JSON metadata sidecar next to each saved JPEG with the
   labels/classes, scores, boxes, and UTC capture time, in both naming modes.
+- Optionally filter saved frames by label, for example `person` or `car` only,
+  using the decoded detections while keeping the native drawing, score gate,
+  and JPEG writer.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -61,7 +67,6 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 Everything below is deferred to the [roadmap](../roadmap.md):
 
 - Structured events, metrics, and downstream consumers.
-- Label filters.
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
 - MQTT, HTTP API, web UI, Home Assistant.
@@ -69,12 +74,12 @@ Everything below is deferred to the [roadmap](../roadmap.md):
 - Custom GStreamer plugins.
 - Runtime add/remove of cameras and config reload.
 
-Save cooldowns, disk caps, age retention, optional timestamped names, and
-optional JSON metadata sidecars are available as settings. Counter names remain
-the default, and the cooldown, disk safeguards, and metadata stay off until
-configured. The optional metadata path is the one place Rust decodes detector
-tensors (C1/B1); the native chain still draws boxes, gates, encodes, and writes
-the JPEG.
+Save cooldowns, disk caps, age retention, optional timestamped names, optional
+JSON metadata sidecars, and optional label filters are available as settings.
+Counter names remain the default, and the cooldown, disk safeguards, metadata,
+and label filtering stay off until configured. The optional metadata/label
+filter path is the one place Rust decodes detector tensors (C1/B1/A4); the
+native chain still draws boxes, gates, encodes, and writes the JPEG.
 
 ## 3. Decisions at a Glance
 
@@ -83,6 +88,7 @@ the JPEG.
 | D1 | Output is an annotated JPEG per detection frame, counter- or timestamp-named, one directory per camera, with optional JSON sidecar | [ADR 0005](../adr/0005-saved-frame-output.md) | Accepted |
 | D2 | Native NNStreamer components for detection, decoding, gating, and saving | [ADR 0002](../adr/0002-native-nnstreamer-components.md) | Accepted |
 | D6 | Optional JSON metadata sidecar from detector tensors read through an appsink and decoded in Rust | [ADR 0006](../adr/0006-structured-detection-metadata.md) | Accepted |
+| D7 | Optional label filter from the same decoded detections; native drawing/gating/saving stay, staging is finalized or discarded by the supervisor | [ADR 0007](../adr/0007-label-filters.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -106,6 +112,7 @@ the JPEG.
 | Deciding whether to keep a frame | NNStreamer `tensor_if` |
 | JPEG encoding and writing | GStreamer `jpegenc` and `multifilesink` |
 | Optional metadata sidecar decoding and writing | Rust via `appsink` on the detector output and the supervisor thread |
+| Optional label filter decision and staging finalize/discard | Rust via the same `appsink` detections; native pipeline still draws, gates, encodes, and writes staging JPEGs |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -135,7 +142,8 @@ the JPEG.
  │  │                          tensor_if (top score ≥ threshold)           │
  │  │                                           │ yes                      │
  │  │                          tensor_decoder ─► jpegenc ─► multifilesink  │
- │  │   det. ─► appsink metadata_sink (optional output.metadata)           │
+ │  │   det. ─► appsink metadata_sink (optional metadata or label filter)   │
+ │  │   filtered modes stage frame_pending names; supervisor keeps/discards │
  │  └───────────────────────────────────────────────┘                      │
  │                                                                         │
  │  All tensor_filter elements target the same model and share the Coral.  │
@@ -216,7 +224,8 @@ det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time
 det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
      ! mux.sink_0
 
-# Optional metadata branch, only when output.metadata is true.
+# Optional detection branch, only when output.metadata is true or
+# output.label_filter is non-empty (one branch when either is enabled).
 det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
      ! appsink name=metadata_sink sync=false async=false emit-signals=false
                max-buffers=16 leaky-type=downstream
@@ -256,6 +265,10 @@ gate.src_0
 #     ! multifilesink location={output_root}/{camera_id}/frame_pending%08d.jpg
 #                     index=1 post-messages=true
 # The supervisor renames each completed file to the UTC timestamp name.
+# A non-empty output.label_filter also uses the staging sink in both naming
+# modes (without max-files) and the appsink branch; the supervisor renames
+# frames whose decoded detections contain an allowed label and removes the
+# rejected pending files.
 ```
 
 The template follows the Python POC's native chain, which already ran on the
@@ -299,21 +312,26 @@ in a path or URI.
   the first value of the scores tensor and passes tensor 4 only when it is at
   or above the threshold. Otherwise the frame is skipped.
 - **Save.** `tensor_decoder mode=direct_video` turns the tensor back into video.
-  `jpegenc` and `multifilesink` write counter or staging names. In counter mode
-  the files are `frame00000001.jpg`, `frame00000002.jpg`, and so on. In
-  timestamp mode the supervisor handles the `GstMultiFileSink` completion
-  messages and renames each `frame_pendingNNNNNNNN.jpg` to a UTC timestamp
-  name. See section 7.
-- **Optional metadata branch.** When `output.metadata = true`, `det.` also
-  feeds a leaky queue and `appsink name=metadata_sink`. The camera supervisor
-  drains samples from it without streaming-thread callbacks, copies the small
-  detector output tensors into Rust (four float tensors for SSD, one for
-  YOLO), and decodes labels/classes, scores, and boxes. Detection buffers are
-  keyed by PTS in a bounded queue. The sink's completion message carries the
-  saved buffer's PTS; the supervisor matches it to the decoded detections and
-  writes a JSON sidecar next to the final JPEG. Counter mode enables
-  `post-messages=true` only when metadata is enabled. See section 7 and
-  [ADR 0006](../adr/0006-structured-detection-metadata.md).
+  `jpegenc` and `multifilesink` write counter or staging names. In un-filtered
+  counter mode the files are `frame00000001.jpg`, `frame00000002.jpg`, and so
+  on. In timestamp mode or when a label filter is active, the supervisor
+  handles the `GstMultiFileSink` completion messages and either renames each
+  `frame_pendingNNNNNNNN.jpg` to a final counter/timestamp name or removes it
+  when the label filter rejects it. See section 7.
+- **Optional detection branch.** When `output.metadata = true` or
+  `output.label_filter` is non-empty, `det.` also feeds a leaky queue and
+  `appsink name=metadata_sink` (one branch even if both are enabled). The
+  camera supervisor drains samples from it without streaming-thread callbacks,
+  copies the small detector output tensors into Rust (four float tensors for
+  SSD, one for YOLO), and decodes labels/classes, scores, and boxes. Detection
+  buffers are keyed by PTS in a bounded queue. The sink's completion message
+  carries the saved buffer's PTS; the supervisor matches it to the decoded
+  detections and either writes a JSON sidecar next to the final JPEG, keeps a
+  label-matching staged frame and renames it, or removes a rejected staged
+  frame. Un-filtered counter mode enables `post-messages=true` only when
+  metadata is enabled. See sections 7 and 7.1,
+  [ADR 0006](../adr/0006-structured-detection-metadata.md), and
+  [ADR 0007](../adr/0007-label-filters.md).
 - **Leaky queues** between stages drop the oldest frames when something is
   slow, so a slow detector never stalls decoding. Queue sizes are the POC's
   values scaled down. Memory is bounded: 30 frames of 1280x720 video is about
@@ -330,8 +348,8 @@ in a path or URI.
 | `threshold` | detector `score_threshold` (for example `0.6`) |
 | `threshold_percent` | `round(score_threshold * 100)` (for example `60`) |
 | `scores_index` | third number of `output_order` (`0:1:2:3` gives `2`; `3:2:1:0` gives `1`) |
-| `jpeg_quality`, `output_root`, `naming`, `metadata` | output config |
-| `start_index` | counter mode: one more than the highest existing counter file number or counter sidecar number in the camera's directory, or `1` if there is none |
+| `jpeg_quality`, `output_root`, `naming`, `metadata`, `label_filter` | output config |
+| `start_index` | counter mode: one more than the highest existing counter file number or counter sidecar number in the camera's directory, or `1` if there is none; also the next counter index used by supervisor finalization for label-filtered staged frames |
 | `file_pacing` | `identity sync=true ! ` when `uri` starts with `file://`, else empty |
 
 The threshold is set once in the config. It appears twice in the pipeline, in
@@ -481,6 +499,37 @@ Sidecars are written with exclusive creation and are never overwritten.
   enabled. Schema details and alternatives are in
   [ADR 0006](../adr/0006-structured-detection-metadata.md).
 
+### 7.2 Optional label filter
+
+With `output.label_filter = ["person", "car"]`, Pharus saves a frame only when
+at least one decoded detection above the configured threshold has an allowed
+label. The list defaults to empty, so existing output is unchanged unless it is
+configured. Every listed label must exist in the detector's label file and the
+detector decoder mode must be one of the Rust-supported modes
+(`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, or `yolov10`); unknown labels
+or unsupported modes fail at startup.
+
+- The native `tensor_if` score gate, box overlay, `compositor`, `jpegenc`, and
+  `multifilesink` stay in place. Label filtering is frame-level: all detections
+  at or above the threshold remain drawn on the saved frame and listed in the
+  metadata sidecar.
+- When label filtering is active, both naming modes write
+  `frame_pending%08d.jpg` with `index=1 post-messages=true` (no `max-files` on
+  the staging sink; the supervisor handles caps). The supervisor decodes the
+  same `appsink` detections as metadata and matches them to the completion
+  message PTS.
+- A matching frame is renamed collision-safely to the next `frameNNNNNNNN.jpg`
+  in counter mode or to the UTC timestamp name in timestamp mode, and gets its
+  JSON sidecar when `output.metadata = true`. A non-matching frame is removed
+  from its pending name: it never reaches a final name, does not consume a
+  counter number, and writes no sidecar.
+- Stale pending files are removed at startup when timestamp naming or label
+  filtering is active. Pruning ignores pending files; caps and retention count
+  and order only final frames and remove their matching sidecars. Rejected
+  frames may briefly pass through the native staging writer before the
+  supervisor removes them. Design details are in
+  [ADR 0007](../adr/0007-label-filters.md).
+
 Rationale and alternatives: [ADR 0005](../adr/0005-saved-frame-output.md).
 
 ## 8. Camera Lifecycle and Supervision
@@ -492,7 +541,8 @@ runtime). It runs this loop:
 loop:
     start_index = next free counter number in <root>/<camera-id>/   (counter mode)
     render the template, build the pipeline, set it to PLAYING
-    drain metadata appsink samples and handle saved-frame messages while waiting
+    drain detection appsink samples and handle saved-frame messages while waiting
+        (rename/discard staged frames for timestamp or label filter; write sidecars)
     wait until one of:
         - the bus reports an ERROR                  → restart
         - EOS, and loop = false                     → stop this camera
@@ -502,7 +552,7 @@ loop:
         - shutdown requested                        → stop
     handle timestamp/metadata save messages while waiting
     set the pipeline to NULL
-    drain remaining save messages, write last sidecars, prune, then stop
+    drain remaining save messages, finalize last staged frames, write last sidecars, prune, then stop
     wait for the backoff delay (1 s, doubling, up to 30 s;
         reset to 1 s after 60 s of continuous streaming)
 ```
@@ -540,6 +590,7 @@ root = "detections"
 jpeg_quality = 85
 naming = "counter"             # "counter" (default) or "timestamp"
 # metadata = true              # optional; JSON sidecar next to each saved JPEG (default false)
+# label_filter = ["person", "car"]  # optional; save only frames with these labels (default empty)
 display = false
 display_mode = "tiled"         # "tiled" (one window) or "windows"
 display_sink = "ximagesink"
@@ -581,6 +632,9 @@ Validation:
 - `naming` is `counter` or `timestamp` and defaults to `counter`;
 - `metadata` is a boolean and defaults to `false`; when true the detector's
   decoder mode must have a Rust metadata decoder;
+- `label_filter` is a list of non-empty label strings and defaults to empty;
+  each label must exist in the detector label file, and when non-empty the
+  detector's decoder mode must have a Rust metadata decoder;
 - `display_mode` is `tiled` or `windows`, and `display_columns`,
   `max_files_per_camera`, `retention_days`, and `cooldown_seconds` are positive
   when set;
@@ -631,6 +685,12 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   adds the `appsink name=metadata_sink` branch and `post-messages=true` in
   both naming modes without changing locations, indexes, caps, or cooldown;
   invalid types are rejected; unsupported detector modes fail when enabled.
+- Label filter config and rendering: `label_filter` defaults to empty; entries
+  must be non-empty, exist in the label file, and use a supported decoder mode;
+  enabling it adds the single detection appsink branch, stages pending frames in
+  both naming modes, keeps gate/drawing/cooldown unchanged, and omits sink
+  `max-files`; counter rename avoids existing frames and sidecars and skips
+  sidecar-occupied numbers; pending files are ignored by pruning.
 - Metadata decoding: SSD four-tensor decoding honors `output_order`, labels,
   threshold, score, and pixel/normalized boxes; YOLO decoding and NMS; JSON
   schema, UTC timestamp/unix time, sidecar naming, and no-overwrite behavior;
@@ -668,6 +728,11 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   write no sidecars.
 - Disk caps and retention remove expired/pruned sidecars with their frames and
   keep unrelated JSON files.
+- A label-filtered CPU pipeline keeps only frames whose decoded detections
+  contain an allowed label, discards non-matching staged frames without counter
+  gaps or sidecars, works in both naming modes with metadata on and off,
+  survives restarts and mode transitions without overwriting earlier frames,
+  and respects retention/caps without touching unrelated JSON files.
 - A `loop = true` file source keeps producing frames after EOS.
 - The tiled display stays alive before cameras start and with two inter-video
   channels; it skips when the `inter` plugin is unavailable.
@@ -689,8 +754,8 @@ Each milestone ends with something that runs. M0 through M5 are complete. M6
 is complete except a redistributable demo clip: the setup guide, sample
 instructions, final example configs, and README are in place. The demo media
 stays local because large assets are not committed. Optional structured
-detection metadata (roadmap C1/B1) is implemented and documented as an
-additional opt-in output feature.
+detection metadata (roadmap C1/B1) and label filters (roadmap A4) are
+implemented and documented as additional opt-in output features.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -749,6 +814,13 @@ additional opt-in output feature.
    from the detector through `tensor_mux` to `multifilesink`; a bounded exact/
    nearest PTS queue covers cooldown/gate skips, and the queue is cleared on
    loop seeks.
+8c. **Label filter coupling and staging.** Optional label filters reuse the same
+    Rust decoder and PTS pairing as metadata and share its supported decoder
+    modes and startup validation. Filtering is frame-level: other labels stay
+    drawn and in the sidecar. Rejected frames are written to a staging pending
+    name by the native sink before the supervisor removes them; they never
+    reach a final name or consume a counter number. A future streaming-thread
+    label gate would need a native element or plugin and its own review.
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.

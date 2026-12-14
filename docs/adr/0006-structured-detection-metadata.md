@@ -7,6 +7,7 @@
   - [ADR 0001](0001-one-pipeline-per-camera.md)
   - [ADR 0002](0002-native-nnstreamer-components.md)
   - [ADR 0005](0005-saved-frame-output.md)
+  - [ADR 0007](0007-label-filters.md)
 
 ## Context
 
@@ -28,13 +29,15 @@ moving frames or JPEG bytes through Rust.
 Add `output.metadata`, a boolean that defaults to `false`. The default keeps
 the existing pipeline, names, files, cooldowns, caps, and retention unchanged.
 Setting `output.metadata = true` writes one JSON sidecar next to every saved
-JPEG in both counter and timestamp naming modes. The one-pipeline-per-camera
+JPEG in both counter and timestamp naming modes. Optional `output.label_filter`
+reuses this decoder on the same `appsink` branch to decide which staged frames
+are saved ([ADR 0007](0007-label-filters.md)). The one-pipeline-per-camera
 topology and the shared detector key do not change.
 
 ### Native pipeline branch
 
-When metadata is enabled, the camera pipeline gains one optional branch from
-`det.`:
+When metadata or label filtering is enabled, the camera pipeline gains one
+optional branch from `det.` (only once even if both are enabled):
 
 ```text
 det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
@@ -49,7 +52,9 @@ the completion message in both modes when metadata is enabled.
 
 The appsink has no signal callbacks and touches no disk. The camera supervisor
 pulls samples from it between bus messages. All file writes happen in that
-supervisor thread, never in a GStreamer streaming callback.
+supervisor thread, never in a GStreamer streaming callback. Label filtering
+uses the same decoded detections to keep or remove staged pending frames; only
+kept frames are renamed to final counter/timestamp names and get sidecars.
 
 ### Rust tensor handling (C1/B1)
 
@@ -149,7 +154,9 @@ sensor timestamps.
 - Pruning removes the matching `.json` sidecar when it deletes a managed JPEG
   in either naming style. Caps and retention still count and order frames, not
   sidecars. Pending files, orphan sidecars, and unrelated `.json` files are
-  never touched.
+  never touched. Label-filtered frames are only given final names and sidecars
+  after the filter accepts them; rejected pending files are removed without a
+  sidecar.
 - Mode transitions use the same per-camera directory and the same rules as
   JPEGs: timestamp names are ignored by the counter scan, and counter names and
   sidecars do not collide with timestamp names.
@@ -211,5 +218,7 @@ Rejected to preserve existing output behavior. The feature is opt-in with
   handling, and pruning are covered by unit and CPU integration tests.
 - Extend `src/metadata.rs` when a new `detector.decoder_mode` is added, and add
   a synthetic tensor test for it.
+- Done: optional label filters reuse this decoder/appsink path with staging and
+  collision-safe finalization ([ADR 0007](0007-label-filters.md)).
 - Structured events, metrics, tracking, and indexes remain roadmap work
   (`B2`, `B3`, `C3`, `E1`).

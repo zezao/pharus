@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -162,6 +163,61 @@ height = 360
         })
         .count();
     assert_eq!(sidecars, 0, "metadata sidecars were written by default");
+}
+
+#[test]
+fn an_unknown_label_filter_fails_fast() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let config = directory.path().join("pharus.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-unknown-label"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+label_filter = ["not_a_label"]
+
+[[cameras]]
+id = "unknown"
+uri = "file:///does/not/matter.mp4"
+detect_fps = 2
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            directory.path().join("detections").display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(30))
+        .expect("pharus did not fail fast on an unknown label filter");
+    assert!(!status.success(), "pharus accepted an unknown label filter");
 }
 
 #[test]
@@ -837,4 +893,421 @@ fn metadata_sidecars_survive_restarts_and_mode_transitions() {
     assert_snapshot(&timestamp_jpeg_snapshot);
     assert_snapshot(&timestamp_sidecar_snapshot);
     assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_label_filter_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    naming: &str,
+    metadata: bool,
+    label_filter: &[&str],
+) {
+    let labels_toml = label_filter
+        .iter()
+        .map(|label| format!("\"{label}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-label-filter-test"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+naming = "{naming}"
+metadata = {metadata}
+label_filter = [{labels_toml}]
+
+[[cameras]]
+id = "filtered"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+fn sidecar_labels(camera_directory: &Path, jpeg: &str) -> Vec<String> {
+    let stem = jpeg.strip_suffix(".jpg").unwrap();
+    let sidecar = camera_directory.join(format!("{stem}.json"));
+    let text = fs::read_to_string(&sidecar)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", sidecar.display()));
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["detections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|detection| detection["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn discover_detected_labels(
+    directory: &Path,
+    model: &Path,
+    labels: &Path,
+    video: &Path,
+) -> HashSet<String> {
+    let output_root = directory.join("baseline-detections");
+    let config = directory.join("baseline.toml");
+    write_metadata_config(&config, model, labels, &output_root, video, "counter");
+    run_daemon_to_exit(&config);
+    let camera_directory = output_root.join("meta");
+    let mut found = HashSet::new();
+    for jpeg in managed_jpegs(&camera_directory) {
+        found.extend(sidecar_labels(&camera_directory, &jpeg));
+    }
+    found
+}
+
+fn has_pending_files(directory: &Path) -> bool {
+    fs::read_dir(directory)
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("frame_pending"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+#[test]
+fn label_filter_keeps_only_frames_with_allowed_labels_and_discards_others() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("filter.webm");
+    make_short_video(&video);
+
+    let detected = discover_detected_labels(directory.path(), &model, &labels, &video);
+    assert!(
+        !detected.is_empty(),
+        "the baseline run produced no detections"
+    );
+    let allowed = detected.iter().next().unwrap().clone();
+    let rejected = (0..80)
+        .map(|index| format!("label{index}"))
+        .find(|label| !detected.contains(label))
+        .expect("all 80 labels were detected");
+
+    let allowed_root = directory.path().join("allowed-detections");
+    let allowed_config = directory.path().join("allowed.toml");
+    write_label_filter_config(
+        &allowed_config,
+        &model,
+        &labels,
+        &allowed_root,
+        &video,
+        "counter",
+        true,
+        &[&allowed],
+    );
+    run_daemon_to_exit(&allowed_config);
+    let allowed_directory = allowed_root.join("filtered");
+    let allowed_jpegs = managed_jpegs(&allowed_directory);
+    let allowed_sidecars = managed_sidecars(&allowed_directory);
+    assert!(
+        !allowed_jpegs.is_empty(),
+        "the label filter wrote no frames"
+    );
+    assert_eq!(allowed_jpegs.len(), allowed_sidecars.len());
+    assert!(!has_pending_files(&allowed_directory));
+    for jpeg in &allowed_jpegs {
+        let found = sidecar_labels(&allowed_directory, jpeg);
+        assert!(
+            found.iter().any(|label| label == &allowed),
+            "{jpeg} does not contain the allowed label {allowed}: {found:?}"
+        );
+    }
+
+    let rejected_root = directory.path().join("rejected-detections");
+    let rejected_config = directory.path().join("rejected.toml");
+    write_label_filter_config(
+        &rejected_config,
+        &model,
+        &labels,
+        &rejected_root,
+        &video,
+        "counter",
+        true,
+        &[&rejected],
+    );
+    run_daemon_to_exit(&rejected_config);
+    let rejected_directory = rejected_root.join("filtered");
+    assert!(
+        managed_jpegs(&rejected_directory).is_empty(),
+        "a non-matching label filter saved frames"
+    );
+    assert!(
+        managed_sidecars(&rejected_directory).is_empty(),
+        "a non-matching label filter wrote sidecars"
+    );
+    assert!(!has_pending_files(&rejected_directory));
+
+    let no_metadata_root = directory.path().join("no-metadata-detections");
+    let no_metadata_config = directory.path().join("no-metadata.toml");
+    write_label_filter_config(
+        &no_metadata_config,
+        &model,
+        &labels,
+        &no_metadata_root,
+        &video,
+        "counter",
+        false,
+        &[&allowed],
+    );
+    run_daemon_to_exit(&no_metadata_config);
+    let no_metadata_directory = no_metadata_root.join("filtered");
+    assert!(
+        !managed_jpegs(&no_metadata_directory).is_empty(),
+        "label filtering without metadata wrote no frames"
+    );
+    assert!(
+        managed_sidecars(&no_metadata_directory).is_empty(),
+        "metadata sidecars were written with metadata disabled"
+    );
+    assert!(!has_pending_files(&no_metadata_directory));
+}
+
+#[test]
+fn label_filter_survives_restarts_and_naming_mode_transitions() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("filter.webm");
+    make_short_video(&video);
+    let detected = discover_detected_labels(directory.path(), &model, &labels, &video);
+    assert!(
+        !detected.is_empty(),
+        "the baseline run produced no detections"
+    );
+    let allowed = detected.iter().next().unwrap().clone();
+
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("filtered");
+    let config = directory.path().join("pharus.toml");
+    write_label_filter_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "counter",
+        true,
+        &[&allowed],
+    );
+
+    let snapshot = |names: &[String]| -> Vec<(String, Vec<u8>)> {
+        names
+            .iter()
+            .map(|name| (name.clone(), fs::read(camera_directory.join(name)).unwrap()))
+            .collect()
+    };
+    let assert_snapshot = |snapshot: &[(String, Vec<u8>)]| {
+        for (name, bytes) in snapshot {
+            assert_eq!(
+                &fs::read(camera_directory.join(name)).unwrap(),
+                bytes,
+                "{name} was overwritten"
+            );
+        }
+    };
+
+    run_daemon_to_exit(&config);
+    let first_jpegs = managed_jpegs(&camera_directory);
+    let first_sidecars = managed_sidecars(&camera_directory);
+    assert!(!first_jpegs.is_empty(), "the filtered run wrote no frames");
+    assert_eq!(first_jpegs.len(), first_sidecars.len());
+    for jpeg in &first_jpegs {
+        assert!(sidecar_labels(&camera_directory, jpeg).contains(&allowed));
+    }
+    let first_jpeg_snapshot = snapshot(&first_jpegs);
+    let first_sidecar_snapshot = snapshot(&first_sidecars);
+
+    run_daemon_to_exit(&config);
+    let second_jpegs = managed_jpegs(&camera_directory);
+    let second_sidecars = managed_sidecars(&camera_directory);
+    assert!(
+        second_jpegs.len() > first_jpegs.len(),
+        "the filtered restart wrote no new frames"
+    );
+    assert_eq!(second_jpegs.len(), second_sidecars.len());
+    assert_snapshot(&first_jpeg_snapshot);
+    assert_snapshot(&first_sidecar_snapshot);
+    for jpeg in &second_jpegs {
+        assert!(sidecar_labels(&camera_directory, jpeg).contains(&allowed));
+    }
+    assert!(!has_pending_files(&camera_directory));
+
+    write_label_filter_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "timestamp",
+        true,
+        &[&allowed],
+    );
+    run_daemon_to_exit(&config);
+    let timestamp_jpegs = managed_jpegs(&camera_directory)
+        .into_iter()
+        .filter(|name| parse_timestamped_frame_name(name).is_some())
+        .collect::<Vec<_>>();
+    let timestamp_sidecars = managed_sidecars(&camera_directory)
+        .into_iter()
+        .filter(|name| {
+            let jpeg = format!("{}.jpg", name.strip_suffix(".json").unwrap());
+            parse_timestamped_frame_name(&jpeg).is_some()
+        })
+        .collect::<Vec<_>>();
+    assert!(!timestamp_jpegs.is_empty());
+    assert_eq!(timestamp_jpegs.len(), timestamp_sidecars.len());
+    assert_snapshot(&first_jpeg_snapshot);
+    assert_snapshot(&first_sidecar_snapshot);
+    let timestamp_jpeg_snapshot = snapshot(&timestamp_jpegs);
+    let timestamp_sidecar_snapshot = snapshot(&timestamp_sidecars);
+    for jpeg in &timestamp_jpegs {
+        assert!(sidecar_labels(&camera_directory, jpeg).contains(&allowed));
+    }
+
+    run_daemon_to_exit(&config);
+    let timestamp_jpegs_after = managed_jpegs(&camera_directory)
+        .into_iter()
+        .filter(|name| parse_timestamped_frame_name(name).is_some())
+        .collect::<Vec<_>>();
+    assert!(timestamp_jpegs_after.len() > timestamp_jpegs.len());
+    assert_snapshot(&timestamp_jpeg_snapshot);
+    assert_snapshot(&timestamp_sidecar_snapshot);
+    assert!(!has_pending_files(&camera_directory));
+}
+
+#[test]
+fn label_filter_respects_retention_and_caps() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("filter.webm");
+    make_short_video(&video);
+    let detected = discover_detected_labels(directory.path(), &model, &labels, &video);
+    assert!(
+        !detected.is_empty(),
+        "the baseline run produced no detections"
+    );
+    let allowed = detected.iter().next().unwrap().clone();
+
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("filtered");
+    for number in 1..=5 {
+        let frame = write_frame(&camera_directory, number);
+        write_frame_sidecar(&frame);
+        let file = fs::OpenOptions::new().write(true).open(&frame).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60))
+            .unwrap();
+    }
+    let expired = write_frame(&camera_directory, 100);
+    let expired_sidecar = write_frame_sidecar(&expired);
+    let file = fs::OpenOptions::new().write(true).open(&expired).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60))
+        .unwrap();
+    let unrelated = camera_directory.join("notes.json");
+    fs::write(&unrelated, b"keep").unwrap();
+
+    let config = directory.path().join("pharus-retention.toml");
+    let labels_toml = format!("\"{allowed}\"");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-label-filter-retention"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+metadata = true
+label_filter = [{labels_toml}]
+max_files_per_camera = 2
+retention_days = 7
+
+[[cameras]]
+id = "filtered"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+    run_daemon_to_exit(&config);
+
+    assert!(!expired.exists(), "an expired frame survived pruning");
+    assert!(
+        !expired_sidecar.exists(),
+        "an expired sidecar survived pruning"
+    );
+    assert!(unrelated.exists(), "an unrelated JSON file was removed");
+    let jpegs = managed_jpegs(&camera_directory);
+    let sidecars = managed_sidecars(&camera_directory);
+    assert!(!jpegs.is_empty(), "the filtered run wrote no frames");
+    assert!(jpegs.len() <= 2, "the per-camera cap left {jpegs:?}");
+    assert_eq!(jpegs.len(), sidecars.len());
+    for jpeg in &jpegs {
+        assert!(sidecar_labels(&camera_directory, jpeg).contains(&allowed));
+    }
+    assert!(!has_pending_files(&camera_directory));
 }

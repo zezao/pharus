@@ -21,6 +21,7 @@ root = "detections"
 jpeg_quality = 85
 naming = "counter"            # "counter" (frame%08d.jpg) or "timestamp" (UTC frame_...Z.jpg)
 metadata = false               # true writes a JSON sidecar next to each saved JPEG
+# label_filter = ["person", "car"]  # optional; save only frames containing one of these labels
 display = false                # true opens a video window for testing
 display_sink = "ximagesink"   # WSLg/X11; use autovideosink or waylandsink elsewhere
 display_mode = "tiled"         # one tiled window; "windows" uses display_sink per camera

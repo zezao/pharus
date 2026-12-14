@@ -119,6 +119,7 @@ fn real_video_does_not_explode_the_saved_frame_count() {
         max_files: None,
         cooldown_seconds: None,
         metadata: false,
+        label_filter: Vec::new(),
     };
     let detector = Arc::new(cpu_detector(model, labels));
     let description =

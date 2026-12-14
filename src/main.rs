@@ -41,6 +41,7 @@ fn main() -> Result<()> {
     if config.output.metadata {
         pharus::validate_metadata_detector(&detector)?;
     }
+    pharus::LabelFilter::resolve(&detector, &config.output.label_filter)?;
     fs::create_dir_all(&config.output.root)
         .with_context(|| format!("cannot create {}", config.output.root.display()))?;
 

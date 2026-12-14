@@ -12,8 +12,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 1. Disk safeguards (A1, A2): done as optional output settings; the defaults
    still keep every frame.
 2. Demo/GIF polish (G2); the CI asset cache (G1) is done.
-3. Better output (A4, A6) and observability (B2); structured metadata (B1) and
-   Rust detection decoding (C1) are done as opt-in features.
+3. Better output (A6) and observability (B2); structured metadata (B1), Rust
+   detection decoding (C1), and label filters (A4) are done as opt-in features.
 4. Recording (D1) and everything on top of detection (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -25,7 +25,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | A1 | Disk cap per camera | **Done, optional:** `output.max_files_per_camera` | `multifilesink max-files=N` caps files written by the current run. The supervisor also prunes on startup, every second while capped, and on stop, which covers earlier runs. Caps count frames; matching `.json` sidecars are removed with deleted frames |
 | A2 | Retention (age or total size, across restarts) | **Done for age, optional:** `output.retention_days` | The supervisor scans the camera directory at startup, every 60 s while retention is the only limit, and on stop; only `frame*.jpg` files and their matching `.json` sidecars are touched |
 | A3 | Cooldown between saved frames | **Done, optional:** `output.cooldown_seconds` | The save branch's `videorate` target becomes `1/N`; detection and display rates are unchanged |
-| A4 | Label filters (for example `person`, `car` only) | Needs a way to look at class IDs | `tensor_if` can compare class values, but only for a fixed position; general filters probably need Rust (B3 or C1). C1 now provides decoded detections in Rust when `output.metadata` is enabled |
+| A4 | Label filters (for example `person`, `car` only) | **Done, optional:** `output.label_filter = ["person", "car"]` | Reuses the C1 Rust decoder and `appsink` branch; the native score gate, drawing, encoding, and sink stay in place. Filtered modes stage `frame_pending%08d.jpg`; the supervisor renames matching frames to collision-safe counter/timestamp names and removes rejected pending files. Unknown labels and unsupported decoder modes fail at startup; metadata sidecars stay opt-in. See [ADR 0007](adr/0007-label-filters.md) |
 | A5 | Timestamped file names | **Done, optional:** `output.naming = "timestamp"`; counter names remain the default | `multifilesink post-messages=true` writes a staging counter, and the supervisor renames each completed file to a UTC `frame_YYYYMMDDTHHMMSS.NNNNNNNNNZ.jpg` with a collision suffix. Caps and retention recognize both naming styles. Optional metadata sidecars share the stem and collision suffix. See [ADR 0005](adr/0005-saved-frame-output.md) |
 | A6 | Raw frames in addition to annotated ones | Phase 1 draws boxes into the JPEG | Another `tee` branch to a second `multifilesink`, without the overlay |
 
@@ -43,7 +43,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 
 | # | Item | Why later | Native hint |
 |---|---|---|---|
-| C1 | Detection decoding in Rust (structured detections) | **Done:** `src/metadata.rs` decodes SSD four-tensor output plus YOLOv5/v8/v10 tensors from an `appsink` branch when `output.metadata = true`; unit-tested | Supervisor-owned appsink with no streaming-thread callbacks; static tensor memories or flexible `GstTensorMetaInfo` headers copied into Rust `Vec<f32>`. Prerequisite for most of B and C |
+| C1 | Detection decoding in Rust (structured detections) | **Done:** `src/metadata.rs` decodes SSD four-tensor output plus YOLOv5/v8/v10 tensors from an `appsink` branch when `output.metadata = true` or `output.label_filter` is set; unit-tested | Supervisor-owned appsink with no streaming-thread callbacks; static tensor memories or flexible `GstTensorMetaInfo` headers copied into Rust `Vec<f32>`. Prerequisite for most of B and C |
 | C2 | Motion gating (run the detector only when something moves) | Large feature on its own | Frame differencing on a downscaled copy; the detect branch is the place to add it |
 | C3 | Object tracking and object lifecycle | Needs C1 | Rust, or a native tracker if one fits |
 | C4 | Zones, masks, object filters | Needs C1 | Rust, applied to the decoded boxes |

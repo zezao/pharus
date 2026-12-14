@@ -19,8 +19,10 @@ builds one NNStreamer pipeline per camera in one process, shares one EdgeTPU
 model through the patched `shared-tensor-filter-key` subplugin, and saves
 annotated detection frames with counter or UTC timestamp names. Optional
 `output.metadata = true` adds a JSON sidecar next to each saved JPEG with
-labels/classes, scores, boxes, and UTC time. The CPU backend and the
-single-pipeline fallback remain available.
+labels/classes, scores, boxes, and UTC time. Optional
+`output.label_filter = ["person", "car"]` keeps only frames whose decoded
+detections contain an allowed label. The CPU backend and the single-pipeline
+fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -68,7 +70,8 @@ cargo run --release -- config/pharus.coral-rtsp-demo.example.toml
 ```
 RTSP camera or video file
    ─► decode ─► rate limit ─► detect (shared Coral, or CPU)
-   ─► frame has a detection above the threshold?
+   ─► frame passes the native score gate and, when configured, an allowed
+      label filter?
           yes ─► draw boxes ─► JPEG ─► detections/<camera-id>/frame00000001.jpg
                                       or frame_20261213T161845.123456789Z.jpg
                                       + matching .json sidecar when metadata = true
@@ -97,6 +100,16 @@ RTSP camera or video file
   YOLO modes); the native pipeline still draws boxes, gates, encodes, and
   writes the JPEG. The default is `false`, so output is unchanged unless it is
   enabled.
+- Optional `output.label_filter = ["person", "car"]` saves only frames whose
+  decoded detections include one of the listed labels. It uses the same Rust
+  decoder/appsink path as metadata and the same supported decoder modes; unknown
+  labels or unsupported modes fail at startup. The native score gate, drawing,
+  encoding, and saving remain in place. Filtered modes write
+  `frame_pendingNNNNNNNN.jpg` staging files; the supervisor renames matching
+  frames to collision-safe counter or timestamp names and removes rejected
+  pending files, so rejected frames do not consume counter numbers or write
+  sidecars. The filter is frame-level: all detections above the threshold stay
+  drawn and listed in any metadata sidecar.
 - Optional `output.max_files_per_camera` and `output.retention_days` limit disk
   use across restarts and both naming styles. Pruning removes matching `.json`
   sidecars with their frames; caps still count frames. `output.cooldown_seconds`
@@ -114,7 +127,7 @@ src/
   model.rs        # TFLite inspection and detector resolution
   pipeline.rs     # renders the template, start index, and frame pruning
   camera.rs       # one supervisor thread per camera
-  metadata.rs     # optional sidecar decoding, PTS pairing, JSON writing
+  metadata.rs     # optional sidecar decoding, label filters, PTS pairing, JSON writing
   display.rs      # one tiled display pipeline over inter-video channels
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
@@ -175,6 +188,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0004: Detector Backends and Hardware](docs/adr/0004-detector-backends-and-hardware.md)
 - [ADR 0005: Saved-Frame Output](docs/adr/0005-saved-frame-output.md)
 - [ADR 0006: Structured Detection Metadata](docs/adr/0006-structured-detection-metadata.md)
+- [ADR 0007: Label Filters](docs/adr/0007-label-filters.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -213,11 +227,15 @@ Package names and versions are in the [setup guide](docs/setup.md).
   the supervisor has a bus backlog. Counter names use the file modification
   time for retention. Metadata sidecars use the same file-completion UTC time
   in both naming modes; they are not sensor timestamps.
-- Metadata sidecars require one of the supported decoder modes
-  (`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, or `yolov10`). Enabling
-  metadata with another mode fails at startup. The JSON schema and Rust tensor
-  handling are documented in
-  [ADR 0006](docs/adr/0006-structured-detection-metadata.md).
+- Metadata sidecars and label filters require one of the supported decoder
+  modes (`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, or `yolov10`).
+  Enabling either with another mode fails at startup, and unknown
+  `output.label_filter` labels fail at startup. The JSON schema, Rust tensor
+  handling, and label filtering design are documented in
+  [ADR 0006](docs/adr/0006-structured-detection-metadata.md) and
+  [ADR 0007](docs/adr/0007-label-filters.md). Label filtering is frame-level;
+  it does not hide boxes of other labels in a saved frame, and rejected frames
+  briefly pass through the native staging writer before removal.
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -234,14 +252,16 @@ JPEG, that is about 40 GB per day per camera in the worst case.
 Set `output.max_files_per_camera`, `output.retention_days`, and
 `output.cooldown_seconds` to bound this, and keep `detect_fps` low (1 or 2 is
 plenty for snapshots). Metadata sidecars add a small JSON file per saved frame
-when `output.metadata = true`. Without limits, watch the disk and delete old
-folders by hand.
+when `output.metadata = true`. Label filters can cut the number of saved frames,
+but rejected frames still pass through the native staging writer before removal.
+Without limits, watch the disk and delete old folders by hand.
 
 ## Immediate next steps
 
 1. Submit the EdgeTPU shared-model patch upstream, then re-run the setup guide
    against the packaged NNStreamer.
 2. Extend `src/metadata.rs` when adding a new detector decoder mode, and add a
-   synthetic tensor test for it (roadmap C1/B1).
+   synthetic tensor test for it (roadmap C1/B1; metadata and label filters share
+   the decoder).
 3. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
    upgrades, and retest the tiled display on WSLg.

@@ -101,6 +101,8 @@ pub struct OutputConfig {
     pub cooldown_seconds: Option<u32>,
     #[serde(default)]
     pub metadata: bool,
+    #[serde(default)]
+    pub label_filter: Vec<String>,
 }
 
 fn default_display_sink() -> String {
@@ -126,6 +128,13 @@ impl OutputConfig {
         }
         if self.cooldown_seconds == Some(0) {
             bail!("output.cooldown_seconds must be positive");
+        }
+        if self
+            .label_filter
+            .iter()
+            .any(|label| label.trim().is_empty())
+        {
+            bail!("output.label_filter entries must not be empty");
         }
         if self.display {
             if self.display_sink.trim().is_empty() {
@@ -334,6 +343,7 @@ mod tests {
         assert_eq!(output.retention_days, None);
         assert_eq!(output.cooldown_seconds, None);
         assert!(!output.metadata);
+        assert!(output.label_filter.is_empty());
         output.validate().unwrap();
     }
 
@@ -350,6 +360,28 @@ mod tests {
         let invalid: Result<OutputConfig, _> =
             toml::from_str("root = \"/tmp/out\"\njpeg_quality = 85\nmetadata = \"yes\"\n");
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn label_filter_parses_and_rejects_empty_labels() {
+        let empty = output("root = \"/tmp/out\"\njpeg_quality = 85\n");
+        assert!(empty.label_filter.is_empty());
+        empty.validate().unwrap();
+
+        let filtered = output(
+            "root = \"/tmp/out\"\njpeg_quality = 85\n\
+             label_filter = [\"person\", \"car\"]\n",
+        );
+        assert_eq!(filtered.label_filter, vec!["person", "car"]);
+        filtered.validate().unwrap();
+
+        let invalid: Result<OutputConfig, _> =
+            toml::from_str("root = \"/tmp/out\"\njpeg_quality = 85\nlabel_filter = \"person\"\n");
+        assert!(invalid.is_err());
+
+        let blank =
+            output("root = \"/tmp/out\"\njpeg_quality = 85\nlabel_filter = [\"person\", \" \"]\n");
+        assert!(blank.validate().is_err());
     }
 
     #[test]

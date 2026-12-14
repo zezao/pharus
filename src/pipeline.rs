@@ -35,6 +35,7 @@ pub struct OutputSpec {
     pub max_files: Option<u32>,
     pub cooldown_seconds: Option<u32>,
     pub metadata: bool,
+    pub label_filter: Vec<String>,
 }
 
 pub fn quote_gst(value: &str) -> String {
@@ -79,28 +80,29 @@ pub fn render_pipeline(
     let decoder_mode = quote_gst(&detector.decoder_mode);
     let decoder_option3 = quote_gst(&detector.decoder_option3);
     let camera_dir = output.root.join(&camera.id);
+    let label_filter = !output.label_filter.is_empty();
+    let needs_detections = output.metadata || label_filter;
     let max_files = output
         .max_files
         .map(|files| format!(" max-files={files}"))
         .unwrap_or_default();
-    let (location, sink_options) = match output.naming {
-        NamingMode::Counter => {
-            let post_messages = if output.metadata {
-                " post-messages=true"
-            } else {
-                ""
-            };
-            (
-                quote_gst(&camera_dir.join("frame%08d.jpg").to_string_lossy()),
-                format!(" index={}{max_files}{post_messages}", output.start_index),
-            )
-        }
-        NamingMode::Timestamp => (
+    let (location, sink_options) = if output.naming == NamingMode::Timestamp || label_filter {
+        (
             quote_gst(&camera_dir.join("frame_pending%08d.jpg").to_string_lossy()),
             " index=1 post-messages=true".to_string(),
-        ),
+        )
+    } else {
+        let post_messages = if output.metadata {
+            " post-messages=true"
+        } else {
+            ""
+        };
+        (
+            quote_gst(&camera_dir.join("frame%08d.jpg").to_string_lossy()),
+            format!(" index={}{max_files}{post_messages}", output.start_index),
+        )
     };
-    let metadata_branch = if output.metadata {
+    let metadata_branch = if needs_detections {
         format!(
             "det. ! {Q_DROP_20} ! appsink name=metadata_sink sync=false async=false \
              emit-signals=false max-buffers=16 leaky-type=downstream"
@@ -490,6 +492,40 @@ pub fn rename_to_timestamped(
                 suffix = suffix
                     .checked_add(1)
                     .context("too many timestamped frame name collisions")?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot rename {} to {}", source.display(), target.display())
+                })
+            }
+        }
+    }
+}
+
+pub fn rename_to_counter(
+    source: &Path,
+    camera_dir: &Path,
+    next_index: &mut u64,
+) -> Result<PathBuf> {
+    loop {
+        let target = camera_dir.join(format!("frame{:08}.jpg", *next_index));
+        if metadata_sidecar_path(&target).exists() {
+            *next_index = next_index
+                .checked_add(1)
+                .context("too many counter frame name collisions")?;
+            continue;
+        }
+        match move_without_overwrite(source, &target) {
+            Ok(()) => {
+                *next_index = next_index
+                    .checked_add(1)
+                    .context("too many counter frame name collisions")?;
+                return Ok(target);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                *next_index = next_index
+                    .checked_add(1)
+                    .context("too many counter frame name collisions")?;
             }
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -905,6 +941,7 @@ mod tests {
             max_files: None,
             cooldown_seconds: None,
             metadata: false,
+            label_filter: Vec::new(),
         }
     }
 
@@ -1096,6 +1133,88 @@ mod tests {
         let unlimited =
             render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
         assert!(!unlimited.contains("max-files"));
+    }
+
+    #[test]
+    fn label_filter_stages_frames_for_rust_filtering_in_counter_mode() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
+        let mut output = output();
+        output.label_filter = vec!["person".to_string()];
+        output.max_files = Some(250);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains(
+            "location=\"/tmp/detections with space/cam0/frame_pending%08d.jpg\" \
+             index=1 post-messages=true"
+        ));
+        assert!(!pipeline.contains("frame%08d.jpg"));
+        assert!(!pipeline.contains("max-files"));
+        assert!(pipeline.contains("appsink name=metadata_sink"));
+        assert!(pipeline.contains("compared-value-option=0:0:0:0,2"));
+        assert!(pipeline.contains("then-option=4"));
+        assert!(pipeline.contains("option1=\"mobilenet-ssd-postprocess\""));
+    }
+
+    #[test]
+    fn label_filter_with_metadata_uses_one_appsink_branch_in_both_modes() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.label_filter = vec!["person".to_string(), "car".to_string()];
+        output.metadata = true;
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert_eq!(pipeline.matches("appsink name=metadata_sink").count(), 1);
+        assert_eq!(pipeline.matches("multifilesink").count(), 1);
+        assert!(pipeline.contains("frame_pending%08d.jpg"));
+        assert!(!pipeline.contains("tensor_if"));
+
+        output.naming = NamingMode::Timestamp;
+        let timestamped =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert_eq!(timestamped.matches("appsink name=metadata_sink").count(), 1);
+        assert!(timestamped.contains("frame_pending%08d.jpg"));
+        assert!(timestamped.contains("index=1 post-messages=true"));
+    }
+
+    #[test]
+    fn renaming_to_counter_never_overwrites_frames_or_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("frame00000007.jpg"), b"old").unwrap();
+        fs::write(directory.path().join("frame00000008.json"), b"keep").unwrap();
+        let source = directory.path().join("frame_pending00000001.jpg");
+        fs::write(&source, b"new").unwrap();
+        let mut next_index = 7;
+        let target = rename_to_counter(&source, directory.path(), &mut next_index).unwrap();
+        assert_eq!(next_index, 10);
+        assert_eq!(target, directory.path().join("frame00000009.jpg"));
+        assert_eq!(
+            fs::read(directory.path().join("frame00000007.jpg")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            fs::read(directory.path().join("frame00000008.json")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn prune_ignores_pending_staging_frames_and_removes_kept_frames_with_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let pending = directory.path().join("frame_pending00000001.jpg");
+        fs::write(&pending, b"pending").unwrap();
+        let old = write_frame(directory.path(), 2);
+        fs::write(metadata_sidecar_path(&old), b"meta").unwrap();
+        let kept = write_frame(directory.path(), 3);
+        fs::write(metadata_sidecar_path(&kept), b"meta").unwrap();
+        let removed = prune_camera_dir(directory.path(), Some(1), None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(pending.exists());
+        assert!(!old.exists());
+        assert!(!metadata_sidecar_path(&old).exists());
+        assert!(kept.exists());
+        assert!(metadata_sidecar_path(&kept).exists());
     }
 
     #[test]
@@ -1515,6 +1634,7 @@ mod latency_tests {
             max_files: None,
             cooldown_seconds: None,
             metadata: false,
+            label_filter: Vec::new(),
         };
         let config = PipelineConfig {
             compositor_latency_ms: 250,

@@ -259,6 +259,7 @@ fn two_rtsp_pipelines_use_the_real_videos() {
         max_files: None,
         cooldown_seconds: None,
         metadata: false,
+        label_filter: Vec::new(),
     };
     let first_runner = PipelineRunner::build(
         &render_pipeline(
@@ -344,6 +345,7 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         max_files: None,
         cooldown_seconds: None,
         metadata: false,
+        label_filter: Vec::new(),
     };
     let second_output = first_output.clone();
     let first_runner = PipelineRunner::build(
@@ -398,6 +400,7 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         max_files: None,
         cooldown_seconds: None,
         metadata: false,
+        label_filter: Vec::new(),
     };
     let restarted_runner = PipelineRunner::build(
         &render_pipeline(

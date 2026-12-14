@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
-- Related ADR: [ADR 0006](0006-structured-detection-metadata.md)
+- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)
 
 ## Context
 
@@ -21,8 +21,10 @@ with that:
 
 The first three are fixed by the current implementation. Earlier revisions
 added optional timestamped names while keeping the counter layout as the
-default. This revision adds optional JSON metadata sidecars with the same
-collision-safe naming rules ([ADR 0006](0006-structured-detection-metadata.md)).
+default. This revision adds optional JSON metadata sidecars and optional label
+filters with the same collision-safe naming rules
+([ADR 0006](0006-structured-detection-metadata.md),
+[ADR 0007](0007-label-filters.md)).
 
 ## Decision
 
@@ -62,6 +64,12 @@ Timestamp names (`output.naming = "timestamp"`):
   UTC timestamp. It is off by default and follows the same naming and collision
   rules in both modes. See [ADR 0006](0006-structured-detection-metadata.md)
   and RFC section 7 for the schema.
+- With `output.label_filter` set, both naming modes stage
+  `frame_pending%08d.jpg` files. The supervisor keeps frames whose decoded
+  detections include an allowed label, renames them collision-safely to the
+  counter or timestamp final name, and removes rejected pending files. Counter
+  numbers advance only for kept frames, and metadata sidecars are written only
+  for kept frames. See [ADR 0007](0007-label-filters.md).
 
 ### Timestamp accuracy
 
@@ -98,7 +106,8 @@ design was accepted.
   occupied name, so a sidecar is never overwritten. The parser accepts the
   suffix, so these frames still count for caps and retention.
 - On startup, stale `frame_pendingNNNNNNNN.jpg` files from an interrupted run
-  are removed. Pending files are never treated as saved frames.
+  are removed (timestamp mode or label filtering). Pending files are never
+  treated as saved frames.
 - On stop, the supervisor drains the remaining bus messages before pruning, so
   the last frame is renamed and flushed.
 - Bus messages are handled only by the camera's own supervisor thread. The
@@ -111,9 +120,12 @@ existing `frameNNNNNNNN.jpg` (or orphaned `frameNNNNNNNN.json` sidecar), and
 passes `index = highest + 1` (or `1` when the directory is empty) to
 `multifilesink`. `multifilesink` uses the index as-is for the first file, so
 starting at `1` produces `frame00000001.jpg`, not `frame00000000.jpg`. This also
-applies after a reconnect, so numbering continues across restarts. Timestamp
-names do not participate in the counter scan, so switching to timestamp mode
-and back never overwrites either kind.
+applies after a reconnect, so numbering continues across restarts. When label
+filtering stages counter frames, the supervisor uses the same scanned index and
+collision-safe renames, considering matching sidecars too, so kept frames
+continue numbering and rejected frames do not advance it. Timestamp names do
+not participate in the counter scan, so switching to timestamp mode and back
+never overwrites either kind.
 
 ### Optional disk and rate limits
 
@@ -155,6 +167,8 @@ Positive:
   unbounded growth in one directory.
 - Optional metadata sidecars share the same stems and collision handling, so
   pruning removes them with their frames and restarts never overwrite them.
+- Optional label filtering reuses the staging sink and rename handler, so
+  rejected frames never appear under final names or consume counter numbers.
 
 Negative:
 
@@ -168,6 +182,8 @@ Negative:
 - Without `output.metadata`, there are no labels or scores outside the picture.
 - The metadata sidecar uses file-completion time like timestamp names, not the
   camera exposure time.
+- Label-filtered frames are encoded and written to a staging pending file before
+  the supervisor decides to keep or remove them.
 - The daemon is only safe to leave running unattended when at least one disk
   limit is configured. Sidecars add a small per-frame size overhead when
   metadata is enabled.
@@ -222,3 +238,6 @@ and both naming modes instead.
 - Done: optional `output.metadata = true` writes JSON sidecars with the same
   stems in both modes; sidecars never overwrite existing files and are removed
   with their pruned frames.
+- Done: optional `output.label_filter` stages frames for Rust decoding in both
+  naming modes; kept frames rename collision-safely and rejected frames remove
+  their pending file without advancing counters or writing sidecars.

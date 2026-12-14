@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
-- Related ADR: [ADR 0006](0006-structured-detection-metadata.md)
+- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)
 
 ## Context
 
@@ -18,18 +18,21 @@ real code, and its main benefit (structured data) was deferred. Optional UTC
 timestamp names use the native sink's completion message and a small Rust
 rename handler instead ([ADR 0005](0005-saved-frame-output.md)).
 
-Structured metadata (roadmap C1/B1) is now available as an opt-in feature. To
-keep the native media path unchanged, it adds one small `appsink` branch from
-the detector output and decodes the detector's tensors in Rust when
-`output.metadata = true` ([ADR 0006](0006-structured-detection-metadata.md)).
+Structured metadata (roadmap C1/B1) and label filters (roadmap A4) are now
+available as opt-in features. To keep the native media path unchanged, they
+share one small `appsink` branch from the detector output and decode the
+detector's tensors in Rust when `output.metadata = true` or
+`output.label_filter` is set ([ADR 0006](0006-structured-detection-metadata.md),
+[ADR 0007](0007-label-filters.md)).
 
 ## Decision
 
 Use native GStreamer and NNStreamer elements for everything between the camera
 and the file. Rust never touches a video frame or JPEG. When optional
 `output.metadata` is enabled, Rust reads only the detector's output tensors
-through a separate leaked `appsink` branch and writes a JSON sidecar; the
-native chain still draws boxes, gates frames, encodes, and writes the JPEG.
+through a separate leaked `appsink` branch and writes a JSON sidecar or decides
+whether a staged frame is kept; the native chain still draws boxes, gates
+frames, encodes, and writes the JPEG.
 
 | Step | Element |
 |---|---|
@@ -39,7 +42,7 @@ native chain still draws boxes, gates frames, encodes, and writes the JPEG.
 | Pair detections with the annotated frame | `tensor_mux` |
 | Keep only frames with a detection | `tensor_if` |
 | Encode and write | `tensor_decoder mode=direct_video`, `jpegenc`, `multifilesink` |
-| Optional structured metadata | `appsink` on `det.` + Rust tensor decoding; JPEGs stay native ([ADR 0006](0006-structured-detection-metadata.md)) |
+| Optional structured metadata and label filters | `appsink` on `det.` + Rust tensor decoding; JPEGs stay native ([ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)) |
 
 The chain is taken from the Python POC, with these changes:
 
@@ -71,7 +74,9 @@ than by testing for an exact floating-point multiple of `0.01`.
   checks it.
 - The index of the scores tensor depends on the model's output order. Pharus
   derives it from `output_order` (the third number).
-- There is no per-label filter and no cooldown (see the roadmap).
+- The native gate has no per-label filter. Optional `output.label_filter`
+  applies allowed labels in Rust using the same decoded detections; optional
+  cooldown uses `videorate` on the save branch ([ADR 0007](0007-label-filters.md)).
 
 ## Consequences
 
@@ -87,13 +92,15 @@ Positive:
 
 Negative:
 
-- Structured data is optional and decoded in Rust on a separate `appsink`
-  branch; it is not available by default, and each supported decoder mode has
-  a matching Rust tensor decoder.
+- Structured data and label filtering are optional and decoded in Rust on a
+  separate `appsink` branch; they are not available by default, and each
+  supported decoder mode has a matching Rust tensor decoder.
 - File names are counters by default. UTC timestamp names are optional and use
   a small rename handler on the sink's native completion messages.
-- Optional metadata adds one small tensor-copy per detection frame and depends
-  on NNStreamer's tensor caps and buffer layout.
+- Optional metadata and label filtering add one small tensor-copy per detection
+  frame and depend on NNStreamer's tensor caps and buffer layout. Filtered
+  frames are staged as pending JPEGs before the supervisor keeps or removes
+  them.
 - The chain has several moving parts (`compositor`, `tensor_mux`, `tensor_if`)
   whose timing in live pipelines needs checking (RFC risk 4).
 - The gate looks at one score only.
@@ -134,3 +141,5 @@ draws them. Raw frames in addition to annotated ones are on the roadmap (A6).
 - Done: optional structured metadata uses an `appsink` branch and Rust tensor
   decoding without moving frames or JPEGs into Rust
   ([ADR 0006](0006-structured-detection-metadata.md)).
+- Done: optional label filters reuse that decoder and keep native drawing, score
+  gating, encoding, and sink writing ([ADR 0007](0007-label-filters.md)).

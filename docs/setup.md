@@ -166,6 +166,11 @@ saved JPEG also has a same-stem `.json` sidecar:
 find detections/demo -name 'frame*.json' | head
 ```
 
+With `output.label_filter = ["person", "car"]`, only frames whose decoded
+detections include at least one listed label are kept. Matching frames use the
+same counter/timestamp names and sidecar rules; rejected staging files are
+removed and do not consume counter numbers.
+
 The CPU backend is slower than the Coral. Start with `detect_fps = 1` or `2`.
 
 ## 7. RTSP demo without cameras
@@ -201,16 +206,17 @@ windows; set `display_mode = "windows"` to choose that path explicitly.
 For the same demo on the Coral, start from
 `config/pharus.coral-rtsp-demo.example.toml`.
 
-### Metadata sidecars and disk safeguards
+### Metadata sidecars, label filters, and disk safeguards
 
 Saved-frame names default to counters (`frame%08d.jpg`). Set `naming`,
-`metadata`, and the optional safeguards to bound the detection frames and save
-structured metadata:
+`metadata`, `label_filter`, and the optional safeguards to bound the detection
+frames and save structured metadata:
 
 ```toml
 [output]
 naming = "counter"           # or "timestamp"
 metadata = false             # true writes a JSON sidecar next to each JPEG
+label_filter = ["person", "car"]  # optional; save only frames with these labels
 max_files_per_camera = 5000  # delete the oldest frame when a camera exceeds this
 retention_days = 7           # delete frames older than this
 cooldown_seconds = 2         # keep at least this many seconds between saves
@@ -241,6 +247,19 @@ unless enabled. Decoding uses an `appsink` on the detector output and supports
 `mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, and `yolov10`; other detector
 decoder modes are rejected at startup when metadata is enabled. See
 [ADR 0006](adr/0006-structured-detection-metadata.md) for the tensor details.
+
+With `label_filter` unset (the default), output is unchanged. When it is set,
+every label must exist in the detector's label file and the detector decoder
+mode must be one of the Rust-supported modes (`mobilenet-ssd-postprocess`,
+`yolov5`, `yolov8`, `yolov10`); unknown labels and unsupported modes fail at
+startup. The native score gate, box drawing, JPEG encoding, and sink stay in
+place. Filtered modes write `frame_pendingNNNNNNNN.jpg` staging files and the
+supervisor renames accepted frames to collision-safe counter or timestamp names
+and deletes rejected pending files. Rejected frames do not consume counter
+numbers and get no sidecars. Pending files are removed at startup when either
+timestamp naming or label filtering is active. Label filtering is frame-level:
+a saved frame still shows and lists every detection at or above the threshold.
+See [ADR 0007](adr/0007-label-filters.md).
 
 The file and age limits default to unlimited; the cooldown is off by default.
 Limits are applied at startup, while streaming, and again when a camera stops,
@@ -298,3 +317,8 @@ disabled in CI.
   (`mobilenet-ssd-postprocess`, `yolov5`, `yolov8`, `yolov10`). Sidecars use
   the same stem as the JPEG and are written after the sink completion message;
   see [ADR 0006](adr/0006-structured-detection-metadata.md).
+- **Label filters save nothing or startup rejects a label.** Check that every
+  `output.label_filter` entry matches a line in the label file exactly, and use
+  one of the supported detector decoder modes. Filtering is frame-level and
+  uses the same decoded detections as metadata; see
+  [ADR 0007](adr/0007-label-filters.md).
