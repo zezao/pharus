@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
-- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)
+- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md), [ADR 0008](0008-raw-frames.md)
 
 ## Context
 
@@ -70,6 +70,14 @@ Timestamp names (`output.naming = "timestamp"`):
   counter or timestamp final name, and removes rejected pending files. Counter
   numbers advance only for kept frames, and metadata sidecars are written only
   for kept frames. See [ADR 0007](0007-label-filters.md).
+- With `output.raw_frames = true`, each kept frame gets an unannotated sibling
+  `<stem>_raw.jpg` in the same directory. Both branches stage as
+  `frame_pending%08d.jpg` and `frame_pending%08d_raw.jpg`; the supervisor pairs
+  their completion messages by PTS, renames the pair together with matching
+  collision suffixes, and removes both if a label filter rejects the frame.
+  `output.metadata = true` writes a matching `.json` sidecar for both JPEGs.
+  Caps and retention count annotated/raw pairs as one logical frame and delete
+  both JPEGs and both sidecars together. See [ADR 0008](0008-raw-frames.md).
 
 ### Timestamp accuracy
 
@@ -105,8 +113,9 @@ design was accepted.
   so on before `.jpg`. A matching companion `.json` sidecar also counts as an
   occupied name, so a sidecar is never overwritten. The parser accepts the
   suffix, so these frames still count for caps and retention.
-- On startup, stale `frame_pendingNNNNNNNN.jpg` files from an interrupted run
-  are removed (timestamp mode or label filtering). Pending files are never
+- On startup, stale `frame_pendingNNNNNNNN.jpg` and
+  `frame_pendingNNNNNNNN_raw.jpg` files from an interrupted run are removed
+  (timestamp mode, label filtering, or raw frames). Pending files are never
   treated as saved frames.
 - On stop, the supervisor drains the remaining bus messages before pruning, so
   the last frame is renamed and flushed.
@@ -121,11 +130,11 @@ passes `index = highest + 1` (or `1` when the directory is empty) to
 `multifilesink`. `multifilesink` uses the index as-is for the first file, so
 starting at `1` produces `frame00000001.jpg`, not `frame00000000.jpg`. This also
 applies after a reconnect, so numbering continues across restarts. When label
-filtering stages counter frames, the supervisor uses the same scanned index and
-collision-safe renames, considering matching sidecars too, so kept frames
-continue numbering and rejected frames do not advance it. Timestamp names do
-not participate in the counter scan, so switching to timestamp mode and back
-never overwrites either kind.
+filtering or raw frames stage counter frames, the supervisor uses the same
+scanned index and collision-safe renames, considering matching sidecars and raw
+siblings too, so kept frames continue numbering and rejected frames do not
+advance it. Timestamp names do not participate in the counter scan, so switching
+to timestamp mode and back never overwrites either kind.
 
 ### Optional disk and rate limits
 
@@ -169,6 +178,9 @@ Positive:
   pruning removes them with their frames and restarts never overwrite them.
 - Optional label filtering reuses the staging sink and rename handler, so
   rejected frames never appear under final names or consume counter numbers.
+- Optional raw frames pair the raw and annotated siblings through staging and
+  finalization, keeping names, timestamps, sidecars, caps, and retention
+  aligned.
 
 Negative:
 
@@ -184,6 +196,8 @@ Negative:
   camera exposure time.
 - Label-filtered frames are encoded and written to a staging pending file before
   the supervisor decides to keep or remove them.
+- Raw frames double JPEG encode/write work and disk use while enabled, and add
+  pending staging even in plain counter mode.
 - The daemon is only safe to leave running unattended when at least one disk
   limit is configured. Sidecars add a small per-frame size overhead when
   metadata is enabled.
@@ -241,3 +255,5 @@ and both naming modes instead.
 - Done: optional `output.label_filter` stages frames for Rust decoding in both
   naming modes; kept frames rename collision-safely and rejected frames remove
   their pending file without advancing counters or writing sidecars.
+- Done: optional `output.raw_frames` saves raw siblings with paired staging,
+  collision-safe naming, sidecars, caps, and retention.

@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-11, revised 2026-12-14
 - Related RFC: [RFC 0001](../rfc/0001-phase1-detection-frames.md)
-- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)
+- Related ADRs: [ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md), [ADR 0008](0008-raw-frames.md)
 
 ## Context
 
@@ -23,7 +23,10 @@ available as opt-in features. To keep the native media path unchanged, they
 share one small `appsink` branch from the detector output and decode the
 detector's tensors in Rust when `output.metadata = true` or
 `output.label_filter` is set ([ADR 0006](0006-structured-detection-metadata.md),
-[ADR 0007](0007-label-filters.md)).
+[ADR 0007](0007-label-filters.md)). Optional raw frames (roadmap A6) add another
+native branch without the overlay, paired with the annotated frame through
+`tensor_mux`/`tensor_demux` and written by a second `jpegenc`/`multifilesink`
+([ADR 0008](0008-raw-frames.md)).
 
 ## Decision
 
@@ -43,6 +46,7 @@ frames, encodes, and writes the JPEG.
 | Keep only frames with a detection | `tensor_if` |
 | Encode and write | `tensor_decoder mode=direct_video`, `jpegenc`, `multifilesink` |
 | Optional structured metadata and label filters | `appsink` on `det.` + Rust tensor decoding; JPEGs stay native ([ADR 0006](0006-structured-detection-metadata.md), [ADR 0007](0007-label-filters.md)) |
+| Optional raw frames | Source branch before overlay + `tensor_mux`/`tensor_demux` + second native `jpegenc`/`multifilesink` ([ADR 0008](0008-raw-frames.md)) |
 
 The chain is taken from the Python POC, with these changes:
 
@@ -95,6 +99,8 @@ Negative:
 - Structured data and label filtering are optional and decoded in Rust on a
   separate `appsink` branch; they are not available by default, and each
   supported decoder mode has a matching Rust tensor decoder.
+- Raw frames are optional and double JPEG encode/write work and disk use while
+  enabled; staging and pair finalization add supervisor file bookkeeping.
 - File names are counters by default. UTC timestamp names are optional and use
   a small rename handler on the sink's native completion messages.
 - Optional metadata and label filtering add one small tensor-copy per detection
@@ -128,9 +134,10 @@ Rust only renames it ([ADR 0005](0005-saved-frame-output.md)).
 
 ### Raw frames without overlay
 
-Simpler pipeline, with no `compositor` and no overlay decoder. Rejected for
-Phase 1 because a frame without boxes is much less useful, and the POC already
-draws them. Raw frames in addition to annotated ones are on the roadmap (A6).
+Simpler pipeline, with no `compositor` and no overlay decoder. Rejected for the
+original Phase 1 because a frame without boxes is much less useful, and the POC
+already draws them. Optional raw frames in addition to the annotated ones are
+now implemented as a second native branch ([ADR 0008](0008-raw-frames.md)).
 
 ## Follow-up
 
@@ -143,3 +150,5 @@ draws them. Raw frames in addition to annotated ones are on the roadmap (A6).
   ([ADR 0006](0006-structured-detection-metadata.md)).
 - Done: optional label filters reuse that decoder and keep native drawing, score
   gating, encoding, and sink writing ([ADR 0007](0007-label-filters.md)).
+- Done: optional raw frames save an unannotated sibling from a native branch
+  through the same gate, encoding, and sink path ([ADR 0008](0008-raw-frames.md)).

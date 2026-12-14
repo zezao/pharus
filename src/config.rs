@@ -103,6 +103,8 @@ pub struct OutputConfig {
     pub metadata: bool,
     #[serde(default)]
     pub label_filter: Vec<String>,
+    #[serde(default)]
+    pub raw_frames: bool,
 }
 
 fn default_display_sink() -> String {
@@ -344,6 +346,7 @@ mod tests {
         assert_eq!(output.cooldown_seconds, None);
         assert!(!output.metadata);
         assert!(output.label_filter.is_empty());
+        assert!(!output.raw_frames);
         output.validate().unwrap();
     }
 
@@ -382,6 +385,20 @@ mod tests {
         let blank =
             output("root = \"/tmp/out\"\njpeg_quality = 85\nlabel_filter = [\"person\", \" \"]\n");
         assert!(blank.validate().is_err());
+    }
+
+    #[test]
+    fn raw_frames_parses_and_defaults_to_off() {
+        let disabled = output("root = \"/tmp/out\"\njpeg_quality = 85\n");
+        assert!(!disabled.raw_frames);
+
+        let enabled = output("root = \"/tmp/out\"\njpeg_quality = 85\nraw_frames = true\n");
+        assert!(enabled.raw_frames);
+        enabled.validate().unwrap();
+
+        let invalid: Result<OutputConfig, _> =
+            toml::from_str("root = \"/tmp/out\"\njpeg_quality = 85\nraw_frames = \"yes\"\n");
+        assert!(invalid.is_err());
     }
 
     #[test]

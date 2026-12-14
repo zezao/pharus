@@ -21,8 +21,9 @@ annotated detection frames with counter or UTC timestamp names. Optional
 `output.metadata = true` adds a JSON sidecar next to each saved JPEG with
 labels/classes, scores, boxes, and UTC time. Optional
 `output.label_filter = ["person", "car"]` keeps only frames whose decoded
-detections contain an allowed label. The CPU backend and the single-pipeline
-fallback remain available.
+detections contain an allowed label. Optional `output.raw_frames = true` saves
+an unannotated `<stem>_raw.jpg` alongside each annotated frame. The CPU backend
+and the single-pipeline fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -75,6 +76,7 @@ RTSP camera or video file
           yes ─► draw boxes ─► JPEG ─► detections/<camera-id>/frame00000001.jpg
                                       or frame_20261213T161845.123456789Z.jpg
                                       + matching .json sidecar when metadata = true
+                                      + frame..._raw.jpg sibling when raw_frames = true
 ```
 
 - Primary topology: one pipeline per camera, so a failing camera reconnects
@@ -110,6 +112,16 @@ RTSP camera or video file
   pending files, so rejected frames do not consume counter numbers or write
   sidecars. The filter is frame-level: all detections above the threshold stay
   drawn and listed in any metadata sidecar.
+- Optional `output.raw_frames = true` also saves an unannotated sibling
+  `<stem>_raw.jpg` next to each annotated frame (`frame00000001_raw.jpg` or
+  `frame_...Z_raw.jpg`). The raw branch comes from the source before the overlay
+  and shares the native score gate, save rate/cooldown, label filter, and
+  annotated/raw pairing through `tensor_mux`/`tensor_demux`. Raw modes stage both
+  files as pending and the supervisor renames or discards the pair together, so
+  names and collision suffixes match. With `output.metadata = true`, raw JPEGs
+  also get matching `_raw.json` sidecars; caps and retention count annotated/raw
+  pairs as one frame and delete both with their sidecars. The default is
+  `false`, so existing output is unchanged.
 - Optional `output.max_files_per_camera` and `output.retention_days` limit disk
   use across restarts and both naming styles. Pruning removes matching `.json`
   sidecars with their frames; caps still count frames. `output.cooldown_seconds`
@@ -189,6 +201,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0005: Saved-Frame Output](docs/adr/0005-saved-frame-output.md)
 - [ADR 0006: Structured Detection Metadata](docs/adr/0006-structured-detection-metadata.md)
 - [ADR 0007: Label Filters](docs/adr/0007-label-filters.md)
+- [ADR 0008: Raw Frames](docs/adr/0008-raw-frames.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -236,6 +249,12 @@ Package names and versions are in the [setup guide](docs/setup.md).
   [ADR 0007](docs/adr/0007-label-filters.md). Label filtering is frame-level;
   it does not hide boxes of other labels in a saved frame, and rejected frames
   briefly pass through the native staging writer before removal.
+- `output.raw_frames = true` doubles JPEG encoding/writing and disk use while
+  enabled. Raw mode always stages annotated and raw pending files and pairs
+  their completion messages by PTS; caps and retention count annotated/raw
+  pairs as one logical frame, so bytes per logical frame can be about twice the
+  cap before sidecars. See
+  [ADR 0008](docs/adr/0008-raw-frames.md).
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -252,8 +271,11 @@ JPEG, that is about 40 GB per day per camera in the worst case.
 Set `output.max_files_per_camera`, `output.retention_days`, and
 `output.cooldown_seconds` to bound this, and keep `detect_fps` low (1 or 2 is
 plenty for snapshots). Metadata sidecars add a small JSON file per saved frame
-when `output.metadata = true`. Label filters can cut the number of saved frames,
-but rejected frames still pass through the native staging writer before removal.
+when `output.metadata = true`. `output.raw_frames = true` writes a second JPEG
+and optional sidecar for every kept frame, doubling disk use; caps count
+annotated/raw pairs as one frame. Label filters can cut the number of saved
+frames, but rejected frames still pass through the native staging writer before
+removal.
 Without limits, watch the disk and delete old folders by hand.
 
 ## Immediate next steps

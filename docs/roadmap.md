@@ -12,8 +12,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 1. Disk safeguards (A1, A2): done as optional output settings; the defaults
    still keep every frame.
 2. Demo/GIF polish (G2); the CI asset cache (G1) is done.
-3. Better output (A6) and observability (B2); structured metadata (B1), Rust
-   detection decoding (C1), and label filters (A4) are done as opt-in features.
+3. Observability (B2); structured metadata (B1), Rust detection decoding (C1),
+   label filters (A4), and raw frames (A6) are done as opt-in features.
 4. Recording (D1) and everything on top of detection (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -27,7 +27,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | A3 | Cooldown between saved frames | **Done, optional:** `output.cooldown_seconds` | The save branch's `videorate` target becomes `1/N`; detection and display rates are unchanged |
 | A4 | Label filters (for example `person`, `car` only) | **Done, optional:** `output.label_filter = ["person", "car"]` | Reuses the C1 Rust decoder and `appsink` branch; the native score gate, drawing, encoding, and sink stay in place. Filtered modes stage `frame_pending%08d.jpg`; the supervisor renames matching frames to collision-safe counter/timestamp names and removes rejected pending files. Unknown labels and unsupported decoder modes fail at startup; metadata sidecars stay opt-in. See [ADR 0007](adr/0007-label-filters.md) |
 | A5 | Timestamped file names | **Done, optional:** `output.naming = "timestamp"`; counter names remain the default | `multifilesink post-messages=true` writes a staging counter, and the supervisor renames each completed file to a UTC `frame_YYYYMMDDTHHMMSS.NNNNNNNNNZ.jpg` with a collision suffix. Caps and retention recognize both naming styles. Optional metadata sidecars share the stem and collision suffix. See [ADR 0005](adr/0005-saved-frame-output.md) |
-| A6 | Raw frames in addition to annotated ones | Phase 1 draws boxes into the JPEG | Another `tee` branch to a second `multifilesink`, without the overlay |
+| A6 | Raw frames in addition to annotated ones | **Done, optional:** `output.raw_frames = true` | Adds a native raw branch from the source before the overlay, paired with the annotated branch through `tensor_mux`/`tensor_demux` and saved as `<stem>_raw.jpg` by a second `jpegenc`/`multifilesink`. The supervisor pairs staging completion messages by PTS, renames or discards pairs together, writes matching raw sidecars when metadata is on, and counts annotated/raw pairs as one logical frame for caps/retention. See [ADR 0008](adr/0008-raw-frames.md) |
 
 ## B. Observability
 

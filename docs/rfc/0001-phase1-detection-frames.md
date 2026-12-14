@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 9)
+- Status: Accepted (revision 10)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -11,6 +11,7 @@
   - [ADR 0005](../adr/0005-saved-frame-output.md)
   - [ADR 0006](../adr/0006-structured-detection-metadata.md)
   - [ADR 0007](../adr/0007-label-filters.md)
+  - [ADR 0008](../adr/0008-raw-frames.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -56,6 +57,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 - Optionally filter saved frames by label, for example `person` or `car` only,
   using the decoded detections while keeping the native drawing, score gate,
   and JPEG writer.
+- Optionally save unannotated raw frames alongside the annotated frames, paired
+  by the same gate, save rate, label filter, and naming rules.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -75,11 +78,12 @@ Everything below is deferred to the [roadmap](../roadmap.md):
 - Runtime add/remove of cameras and config reload.
 
 Save cooldowns, disk caps, age retention, optional timestamped names, optional
-JSON metadata sidecars, and optional label filters are available as settings.
-Counter names remain the default, and the cooldown, disk safeguards, metadata,
-and label filtering stay off until configured. The optional metadata/label
-filter path is the one place Rust decodes detector tensors (C1/B1/A4); the
-native chain still draws boxes, gates, encodes, and writes the JPEG.
+JSON metadata sidecars, optional label filters, and optional raw frames are
+available as settings. Counter names remain the default, and the cooldown, disk
+safeguards, metadata, label filtering, and raw frames stay off until configured.
+The optional metadata/label filter path is the one place Rust decodes detector
+tensors (C1/B1/A4); the native chain still draws boxes, gates, encodes, and
+writes the JPEG (and the paired raw JPEG when enabled, A6).
 
 ## 3. Decisions at a Glance
 
@@ -89,6 +93,7 @@ native chain still draws boxes, gates, encodes, and writes the JPEG.
 | D2 | Native NNStreamer components for detection, decoding, gating, and saving | [ADR 0002](../adr/0002-native-nnstreamer-components.md) | Accepted |
 | D6 | Optional JSON metadata sidecar from detector tensors read through an appsink and decoded in Rust | [ADR 0006](../adr/0006-structured-detection-metadata.md) | Accepted |
 | D7 | Optional label filter from the same decoded detections; native drawing/gating/saving stay, staging is finalized or discarded by the supervisor | [ADR 0007](../adr/0007-label-filters.md) | Accepted |
+| D8 | Optional raw frames saved next to annotated frames through native mux/demux branches and paired staging | [ADR 0008](../adr/0008-raw-frames.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -113,6 +118,7 @@ native chain still draws boxes, gates, encodes, and writes the JPEG.
 | JPEG encoding and writing | GStreamer `jpegenc` and `multifilesink` |
 | Optional metadata sidecar decoding and writing | Rust via `appsink` on the detector output and the supervisor thread |
 | Optional label filter decision and staging finalize/discard | Rust via the same `appsink` detections; native pipeline still draws, gates, encodes, and writes staging JPEGs |
+| Optional raw frame branch and pair finalization | Native source branch, `tensor_mux`/`tensor_demux`, second `jpegenc`/`multifilesink`; Rust pairs PTS completion messages and renames/discards annotated+raw together |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -144,6 +150,7 @@ native chain still draws boxes, gates, encodes, and writes the JPEG.
  │  │                          tensor_decoder ─► jpegenc ─► multifilesink  │
  │  │   det. ─► appsink metadata_sink (optional metadata or label filter)   │
  │  │   filtered modes stage frame_pending names; supervisor keeps/discards │
+ │  │   optional raw branch pairs <stem>_raw.jpg with annotated frames     │
  │  └───────────────────────────────────────────────┘                      │
  │                                                                         │
  │  All tensor_filter elements target the same model and share the Coral.  │
@@ -269,6 +276,14 @@ gate.src_0
 # modes (without max-files) and the appsink branch; the supervisor renames
 # frames whose decoded detections contain an allowed label and removes the
 # rejected pending files.
+# raw_frames = true adds a second save branch without the overlay:
+#   raw. ! queue ! videorate name=save_rate_raw drop-only=true
+#        ! video/x-raw,framerate={save_framerate} ! tensor_converter
+#        ! queue ! mux.sink_2
+# mux selects annotated+raw tensors through tensor_if (when gated) and
+# tensor_demux, then each branch has jpegenc + multifilesink to staging names
+# frame_pending%08d.jpg and frame_pending%08d_raw.jpg; the supervisor pairs the
+# completion messages and finalizes/discards both together.
 ```
 
 The template follows the Python POC's native chain, which already ran on the
@@ -318,6 +333,17 @@ in a path or URI.
   handles the `GstMultiFileSink` completion messages and either renames each
   `frame_pendingNNNNNNNN.jpg` to a final counter/timestamp name or removes it
   when the label filter rejects it. See section 7.
+- **Optional raw branch (A6).** When `output.raw_frames = true`, `raw.` (before
+  the overlay) also feeds a `videorate name=save_rate_raw` at the same save
+  rate, `tensor_converter`, and `mux.sink_2`. The mux carries detection tensors
+  (indexes 0..N-1), the annotated frame tensor (index N), and the raw frame
+  tensor (index N+1). With the score gate, `tensor_if` picks indexes N and N+1
+  on a passing frame; `tensor_demux` splits them onto `src_0` (annotated) and
+  `src_1` (raw). Without a score gate, `tensor_mux` feeds `tensor_demux`
+  directly with `tensorpick=N,N+1`. Each branch has its own native
+  `jpegenc`/`multifilesink`; the raw branch has no overlay. Both write staging
+  pending files and the supervisor pairs/finalizes or discards them together
+  (section 7.3). See [ADR 0008](../adr/0008-raw-frames.md).
 - **Optional detection branch.** When `output.metadata = true` or
   `output.label_filter` is non-empty, `det.` also feeds a leaky queue and
   `appsink name=metadata_sink` (one branch even if both are enabled). The
@@ -348,7 +374,7 @@ in a path or URI.
 | `threshold` | detector `score_threshold` (for example `0.6`) |
 | `threshold_percent` | `round(score_threshold * 100)` (for example `60`) |
 | `scores_index` | third number of `output_order` (`0:1:2:3` gives `2`; `3:2:1:0` gives `1`) |
-| `jpeg_quality`, `output_root`, `naming`, `metadata`, `label_filter` | output config |
+| `jpeg_quality`, `output_root`, `naming`, `metadata`, `label_filter`, `raw_frames` | output config |
 | `start_index` | counter mode: one more than the highest existing counter file number or counter sidecar number in the camera's directory, or `1` if there is none; also the next counter index used by supervisor finalization for label-filtered staged frames |
 | `file_pacing` | `identity sync=true ! ` when `uri` starts with `file://`, else empty |
 
@@ -404,8 +430,15 @@ Timestamp names (`output.naming = "timestamp"`):
 ...
 ```
 
-- JPEGs have the boxes drawn on them, at `width` x `height`. Both naming modes
-  use the same per-camera directory.
+With `output.raw_frames = true`, each kept frame also has an unannotated
+`<stem>_raw.jpg` sibling (for example `frame00000001_raw.jpg` or
+`frame_20261213T161845.123456789Z_raw.jpg`), named with the same counter or UTC
+timestamp stem and collision suffix. With `metadata = true`, both JPEGs get
+their matching `<stem>.json` / `<stem>_raw.json` sidecars. See section 7.3.
+
+- Annotated JPEGs have the boxes drawn on them, at `width` x `height`; optional
+  raw siblings are unannotated at the same size. Both naming modes use the same
+  per-camera directory.
 - Counter names keep the existing behavior. The capture time is the file's
   modification time, accurate to the pipeline latency. Rust creates
   `<root>/<camera-id>/` before starting a pipeline, and sets `start_index` so
@@ -440,8 +473,10 @@ Timestamp names (`output.naming = "timestamp"`):
 
 With `output.metadata = true`, each saved JPEG `<stem>.jpg` gets a JSON sidecar
 `<stem>.json` in the same camera directory, in both counter and timestamp
-naming modes. Collision suffixes belong to the stem, so timestamp collisions
-produce matching pairs such as `frame_...Z_1.jpg` and `frame_...Z_1.json`.
+naming modes. When `output.raw_frames = true`, each raw `<stem>_raw.jpg` also
+gets `<stem>_raw.json` with the same schema, completion time, and detections.
+Collision suffixes belong to the stem, so timestamp collisions produce matching
+pairs such as `frame_...Z_1.jpg` and `frame_...Z_1.json`.
 Sidecars are written with exclusive creation and are never overwritten.
 
 ```json
@@ -530,6 +565,35 @@ or unsupported modes fail at startup.
   supervisor removes them. Design details are in
   [ADR 0007](../adr/0007-label-filters.md).
 
+### 7.3 Optional raw frames
+
+With `output.raw_frames = true`, each saved frame also has an unannotated
+`<stem>_raw.jpg` sibling in the same camera directory. The option defaults to
+`false`, so existing output is unchanged unless enabled.
+
+- The raw branch comes from `raw.` before `compositor` and is paired with the
+  annotated branch through `tensor_mux`/`tensor_demux` and the same detector
+  score gate, save rate/cooldown, and label filter. With `gate = false`,
+  `tensor_mux`/`tensor_demux` still keep the two video branches synchronized.
+- Raw mode always writes staging pending files (`frame_pending%08d.jpg` and
+  `frame_pending%08d_raw.jpg` with `index=1 post-messages=true`) in both naming
+  modes. The supervisor pairs their completion messages by saved PTS (bounded
+  256-frame pending map). A label-rejected pair removes both pending files and
+  consumes no counter number. A kept pair is renamed together with matching
+  counter or timestamp name and collision suffix (`rename_to_counter_pair` /
+  `rename_to_timestamped_pair`), avoiding existing annotated/raw frames and both
+  matching sidecars. With `metadata = true`, both final JPEGs get sidecars with
+  the same UTC timestamp and detections.
+- Counter scanning includes raw counter frames and raw sidecars; pending
+  cleanup removes both annotated and raw staging names at startup when raw
+  frames, timestamp naming, or label filtering is active. Pruning treats an
+  annotated/raw pair as one logical frame for caps and retention and deletes
+  both JPEGs and both sidecars together; orphan raw frames are managed by their
+  raw name/time. Unrelated and pending files are never touched.
+- Every kept frame is encoded and written twice while raw frames are enabled,
+  and raw mode uses supervisor finalization even in plain counter mode. See
+  [ADR 0008](../adr/0008-raw-frames.md).
+
 Rationale and alternatives: [ADR 0005](../adr/0005-saved-frame-output.md).
 
 ## 8. Camera Lifecycle and Supervision
@@ -542,7 +606,7 @@ loop:
     start_index = next free counter number in <root>/<camera-id>/   (counter mode)
     render the template, build the pipeline, set it to PLAYING
     drain detection appsink samples and handle saved-frame messages while waiting
-        (rename/discard staged frames for timestamp or label filter; write sidecars)
+        (rename/discard staged frames or annotated+raw pairs for timestamp/raw/label filter; write sidecars)
     wait until one of:
         - the bus reports an ERROR                  → restart
         - EOS, and loop = false                     → stop this camera
@@ -552,7 +616,7 @@ loop:
         - shutdown requested                        → stop
     handle timestamp/metadata save messages while waiting
     set the pipeline to NULL
-    drain remaining save messages, finalize last staged frames, write last sidecars, prune, then stop
+    drain remaining save messages, finalize last staged frames/pairs, write last sidecars, prune, then stop
     wait for the backoff delay (1 s, doubling, up to 30 s;
         reset to 1 s after 60 s of continuous streaming)
 ```
@@ -591,6 +655,7 @@ jpeg_quality = 85
 naming = "counter"             # "counter" (default) or "timestamp"
 # metadata = true              # optional; JSON sidecar next to each saved JPEG (default false)
 # label_filter = ["person", "car"]  # optional; save only frames with these labels (default empty)
+raw_frames = false             # optional; true also saves unannotated <stem>_raw.jpg frames
 display = false
 display_mode = "tiled"         # "tiled" (one window) or "windows"
 display_sink = "ximagesink"
@@ -635,6 +700,9 @@ Validation:
 - `label_filter` is a list of non-empty label strings and defaults to empty;
   each label must exist in the detector label file, and when non-empty the
   detector's decoder mode must have a Rust metadata decoder;
+- `raw_frames` is a boolean and defaults to `false`; when true every kept frame
+  also saves an unannotated `<stem>_raw.jpg` sibling and pairs its naming,
+  sidecars, caps, and retention with the annotated frame;
 - `display_mode` is `tiled` or `windows`, and `display_columns`,
   `max_files_per_camera`, `retention_days`, and `cooldown_seconds` are positive
   when set;
@@ -691,6 +759,14 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   both naming modes, keeps gate/drawing/cooldown unchanged, and omits sink
   `max-files`; counter rename avoids existing frames and sidecars and skips
   sidecar-occupied numbers; pending files are ignored by pruning.
+- Raw frame config and rendering: `raw_frames` defaults to `false`; enabling it
+  adds the pre-overlay raw branch to `mux.sink_2`, keeps the score gate, picks
+  annotated+raw tensors (or direct demux when ungated), and stages both pending
+  names with completion messages without `max-files`; raw names parse back to
+  annotated counter/timestamp identities, pair renames avoid frames/raw/sidecar
+  collisions, pending cleanup covers raw staging, start-index scanning covers
+  raw counters/sidecars, and caps/retention remove raw pairs and orphans with
+  their sidecars while ignoring pending/unrelated files.
 - Metadata decoding: SSD four-tensor decoding honors `output_order`, labels,
   threshold, score, and pixel/normalized boxes; YOLO decoding and NMS; JSON
   schema, UTC timestamp/unix time, sidecar naming, and no-overwrite behavior;
@@ -733,6 +809,11 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   gaps or sidecars, works in both naming modes with metadata on and off,
   survives restarts and mode transitions without overwriting earlier frames,
   and respects retention/caps without touching unrelated JSON files.
+- A raw-frames CPU pipeline writes matching annotated/raw pairs (gate on and
+  off), pairs sidecars when metadata is on and writes none when off, applies
+  label filters to pairs, survives restarts and counter/timestamp transitions
+  without overwriting earlier pairs, and prunes expired/over-cap pairs and
+  sidecars without touching unrelated files.
 - A `loop = true` file source keeps producing frames after EOS.
 - The tiled display stays alive before cameras start and with two inter-video
   channels; it skips when the `inter` plugin is unavailable.
@@ -754,8 +835,9 @@ Each milestone ends with something that runs. M0 through M5 are complete. M6
 is complete except a redistributable demo clip: the setup guide, sample
 instructions, final example configs, and README are in place. The demo media
 stays local because large assets are not committed. Optional structured
-detection metadata (roadmap C1/B1) and label filters (roadmap A4) are
-implemented and documented as additional opt-in output features.
+detection metadata (roadmap C1/B1), label filters (roadmap A4), and raw frames
+(roadmap A6) are implemented and documented as additional opt-in output
+features.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -821,6 +903,13 @@ implemented and documented as additional opt-in output features.
     name by the native sink before the supervisor removes them; they never
     reach a final name or consume a counter number. A future streaming-thread
     label gate would need a native element or plugin and its own review.
+8d. **Raw frame pairing and cost.** Optional raw frames add a second native JPEG
+    branch before the overlay, paired through `tensor_mux`/`tensor_demux`. Raw
+    mode always stages annotated and raw pending files and the supervisor pairs
+    their PTS completion messages before finalizing/discarding both. This
+    doubles JPEG encode/write work and disk bytes while enabled; caps and
+    retention count annotated/raw pairs as one logical frame. An incomplete pair
+    left by an abrupt exit is cleaned up as pending on the next start.
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.

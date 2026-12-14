@@ -107,6 +107,7 @@ fn main() -> Result<()> {
             cooldown_seconds: config.output.cooldown_seconds,
             metadata: config.output.metadata,
             label_filter: config.output.label_filter.clone(),
+            raw_frames: config.output.raw_frames,
         };
         let description = render_pipeline(&detector, camera, &output, &config.pipeline)?;
         let runner = PipelineRunner::build(&description)

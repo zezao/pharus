@@ -36,6 +36,7 @@ pub struct OutputSpec {
     pub cooldown_seconds: Option<u32>,
     pub metadata: bool,
     pub label_filter: Vec<String>,
+    pub raw_frames: bool,
 }
 
 pub fn quote_gst(value: &str) -> String {
@@ -62,6 +63,7 @@ pub fn nnstreamer_available() -> bool {
         "tensor_decoder",
         "tensor_mux",
         "tensor_if",
+        "tensor_demux",
     ]
     .iter()
     .all(|name| gst::ElementFactory::find(name).is_some())
@@ -82,11 +84,12 @@ pub fn render_pipeline(
     let camera_dir = output.root.join(&camera.id);
     let label_filter = !output.label_filter.is_empty();
     let needs_detections = output.metadata || label_filter;
+    let staging = output.naming == NamingMode::Timestamp || label_filter || output.raw_frames;
     let max_files = output
         .max_files
         .map(|files| format!(" max-files={files}"))
         .unwrap_or_default();
-    let (location, sink_options) = if output.naming == NamingMode::Timestamp || label_filter {
+    let (location, sink_options) = if staging {
         (
             quote_gst(&camera_dir.join("frame_pending%08d.jpg").to_string_lossy()),
             " index=1 post-messages=true".to_string(),
@@ -102,6 +105,11 @@ pub fn render_pipeline(
             format!(" index={}{max_files}{post_messages}", output.start_index),
         )
     };
+    let raw_location = quote_gst(
+        &camera_dir
+            .join("frame_pending%08d_raw.jpg")
+            .to_string_lossy(),
+    );
     let metadata_branch = if needs_detections {
         format!(
             "det. ! {Q_DROP_20} ! appsink name=metadata_sink sync=false async=false \
@@ -194,6 +202,64 @@ pub fn render_pipeline(
         ),
         None => (String::new(), compositor_prefix),
     };
+
+    if output.raw_frames {
+        let frame_tensor = detector.output_tensors;
+        let raw_tensor = frame_tensor + 1;
+        let detector_to_mux = format!("det. ! {Q_DROP_20} ! mux.sink_0");
+        let annotated_to_mux = format!(
+            "{save_head} ! {Q_DROP_20} ! videorate name=save_rate drop-only=true \
+             ! video/x-raw,framerate={save_framerate} ! tensor_converter \
+             ! {Q_DROP_20} ! mux.sink_1"
+        );
+        let raw_to_mux = format!(
+            "raw. ! {Q_DROP_20} ! videorate name=save_rate_raw drop-only=true \
+             ! video/x-raw,framerate={save_framerate} ! tensor_converter \
+             ! {Q_DROP_20} ! mux.sink_2"
+        );
+        let mux_chain = if detector.gate {
+            let score_tensor = detector
+                .gate_score_tensor
+                .context("the detector gate has no score tensor")?;
+            format!(
+                "tensor_mux name=mux \
+                 ! tensor_if name=gate compared-value=A_VALUE \
+                   compared-value-option=0:0:0:0,{score_tensor} \
+                   supplied-value={threshold} operator=GE \
+                   then=TENSORPICK then-option={frame_tensor},{raw_tensor} else=SKIP\n\
+                 gate.src_0 ! tensor_demux name=demux tensorpick=0,1",
+                threshold = detector.score_threshold,
+            )
+        } else {
+            format!(
+                "tensor_mux name=mux \
+                 ! tensor_demux name=demux tensorpick={frame_tensor},{raw_tensor}"
+            )
+        };
+        let annotated_save = format!(
+            "demux.src_0 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
+             ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
+             ! {Q_DROP_50} ! multifilesink location={location}{sink_options}",
+            jpeg_quality = output.jpeg_quality,
+        );
+        let raw_save = format!(
+            "demux.src_1 ! {Q_DROP_20} ! tensor_decoder mode=direct_video \
+             ! videoconvert n-threads=1 ! jpegenc quality={jpeg_quality} \
+             ! {Q_DROP_50} ! multifilesink location={raw_location} \
+               index=1 post-messages=true",
+            jpeg_quality = output.jpeg_quality,
+        );
+        let metadata_line = if metadata_branch.is_empty() {
+            String::new()
+        } else {
+            format!("\n{metadata_branch}")
+        };
+        return Ok(format!(
+            "{source}\n{detect_branch}\n{mux_chain}\n{detector_to_mux}\n\
+             {compositor_defs}{annotated_to_mux}\n{raw_to_mux}\n{video_branch}\n\
+             {overlay_branch}{metadata_line}\n{annotated_save}\n{raw_save}"
+        ));
+    }
 
     if detector.gate {
         let score_tensor = detector
@@ -291,8 +357,10 @@ pub fn next_free_index(camera_dir: &Path) -> Result<u64> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if let Some(number) =
-            parse_frame_number(name).or_else(|| parse_counter_sidecar_number(name))
+        if let Some(number) = parse_frame_number(name)
+            .or_else(|| parse_counter_sidecar_number(name))
+            .or_else(|| parse_raw_counter_number(name, ".jpg"))
+            .or_else(|| parse_raw_counter_number(name, ".json"))
         {
             highest = highest.max(number);
         }
@@ -314,6 +382,33 @@ fn parse_counter_name(name: &str, extension: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+fn parse_raw_counter_number(name: &str, extension: &str) -> Option<u64> {
+    let suffix = format!("_raw{extension}");
+    let stem = name.strip_suffix(&suffix)?;
+    parse_counter_name(&format!("{stem}.jpg"), ".jpg")
+}
+
+pub fn raw_frame_path(frame: &Path) -> PathBuf {
+    let Some(name) = frame.file_name().and_then(|name| name.to_str()) else {
+        return frame.with_extension("raw.jpg");
+    };
+    match name.strip_suffix(".jpg") {
+        Some(stem) => frame.with_file_name(format!("{stem}_raw.jpg")),
+        None => frame.with_extension("raw.jpg"),
+    }
+}
+
+fn annotated_path_from_raw_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix("_raw.jpg")?;
+    Some(path.with_file_name(format!("{stem}.jpg")))
+}
+
+pub fn parse_raw_frame_name(name: &str) -> Option<FrameName> {
+    let stem = name.strip_suffix("_raw.jpg")?;
+    parse_frame_name(&format!("{stem}.jpg"))
 }
 
 pub fn metadata_sidecar_path(frame: &Path) -> PathBuf {
@@ -457,7 +552,7 @@ pub fn unique_timestamped_frame_path(camera_dir: &Path, time: SystemTime) -> Pat
         } else {
             camera_dir.join(format!("{stem}_{suffix}.jpg"))
         };
-        if !candidate.exists() && !metadata_sidecar_path(&candidate).exists() {
+        if !frame_pair_is_occupied(&candidate) {
             return candidate;
         }
         suffix += 1;
@@ -530,6 +625,116 @@ pub fn rename_to_counter(
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("cannot rename {} to {}", source.display(), target.display())
+                })
+            }
+        }
+    }
+}
+
+fn frame_pair_is_occupied(annotated: &Path) -> bool {
+    let raw = raw_frame_path(annotated);
+    annotated.exists()
+        || raw.exists()
+        || metadata_sidecar_path(annotated).exists()
+        || metadata_sidecar_path(&raw).exists()
+}
+
+fn move_pair_without_overwrite(
+    annotated_source: &Path,
+    annotated_target: &Path,
+    raw_source: &Path,
+    raw_target: &Path,
+) -> io::Result<()> {
+    move_without_overwrite(annotated_source, annotated_target)?;
+    match move_without_overwrite(raw_source, raw_target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = move_without_overwrite(annotated_target, annotated_source);
+            Err(error)
+        }
+    }
+}
+
+pub fn rename_to_timestamped_pair(
+    annotated_source: &Path,
+    raw_source: &Path,
+    camera_dir: &Path,
+    time: SystemTime,
+) -> Result<(PathBuf, PathBuf)> {
+    let base = timestamped_frame_name(time);
+    let stem = base
+        .strip_suffix(".jpg")
+        .context("the timestamped frame name has no .jpg suffix")?;
+    let mut suffix = 0u64;
+    loop {
+        let target = if suffix == 0 {
+            camera_dir.join(&base)
+        } else {
+            camera_dir.join(format!("{stem}_{suffix}.jpg"))
+        };
+        let raw_target = raw_frame_path(&target);
+        if frame_pair_is_occupied(&target) {
+            suffix = suffix
+                .checked_add(1)
+                .context("too many timestamped frame name collisions")?;
+            continue;
+        }
+        match move_pair_without_overwrite(annotated_source, &target, raw_source, &raw_target) {
+            Ok(()) => return Ok((target, raw_target)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                suffix = suffix
+                    .checked_add(1)
+                    .context("too many timestamped frame name collisions")?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot rename {} and {} to {}",
+                        annotated_source.display(),
+                        raw_source.display(),
+                        target.display()
+                    )
+                })
+            }
+        }
+    }
+}
+
+pub fn rename_to_counter_pair(
+    annotated_source: &Path,
+    raw_source: &Path,
+    camera_dir: &Path,
+    next_index: &mut u64,
+) -> Result<(PathBuf, PathBuf)> {
+    loop {
+        let target = camera_dir.join(format!("frame{:08}.jpg", *next_index));
+        let raw_target = raw_frame_path(&target);
+        if frame_pair_is_occupied(&target) {
+            *next_index = next_index
+                .checked_add(1)
+                .context("too many counter frame name collisions")?;
+            continue;
+        }
+        match move_pair_without_overwrite(annotated_source, &target, raw_source, &raw_target) {
+            Ok(()) => {
+                *next_index = next_index
+                    .checked_add(1)
+                    .context("too many counter frame name collisions")?;
+                return Ok((target, raw_target));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                *next_index = next_index
+                    .checked_add(1)
+                    .context("too many counter frame name collisions")?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "cannot rename {} and {} to {}",
+                        annotated_source.display(),
+                        raw_source.display(),
+                        target.display()
+                    )
                 })
             }
         }
@@ -626,10 +831,11 @@ pub fn remove_pending_frames(camera_dir: &Path) -> Result<usize> {
 }
 
 fn is_pending_frame_name(name: &str) -> bool {
-    let Some(digits) = name
-        .strip_prefix("frame_pending")
-        .and_then(|rest| rest.strip_suffix(".jpg"))
-    else {
+    let Some(rest) = name.strip_suffix(".jpg") else {
+        return false;
+    };
+    let rest = rest.strip_suffix("_raw").unwrap_or(rest);
+    let Some(digits) = rest.strip_prefix("frame_pending") else {
         return false;
     };
     digits.len() == 8 && digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -637,6 +843,7 @@ fn is_pending_frame_name(name: &str) -> bool {
 
 struct FrameFile {
     path: PathBuf,
+    raw: Option<PathBuf>,
     name: FrameName,
     modified: Option<SystemTime>,
 }
@@ -675,26 +882,50 @@ pub fn prune_camera_dir(
         }
     };
 
-    let mut frames = Vec::new();
+    let mut annotated = std::collections::HashMap::new();
+    let mut raw_entries = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(name) = parse_frame_name(name) else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
         let metadata = match entry.metadata() {
             Ok(metadata) if metadata.is_file() => metadata,
             _ => continue,
         };
-        frames.push(FrameFile {
-            path: entry.path(),
-            name,
-            modified: metadata.modified().ok(),
-        });
+        if let Some(frame_name) = parse_frame_name(name) {
+            annotated.insert(
+                entry.path(),
+                FrameFile {
+                    path: entry.path(),
+                    raw: None,
+                    name: frame_name,
+                    modified: metadata.modified().ok(),
+                },
+            );
+        } else if let Some(raw_name) = parse_raw_frame_name(name) {
+            raw_entries.push((entry.path(), raw_name, metadata.modified().ok()));
+        }
     }
+    for (raw_path, raw_name, raw_modified) in raw_entries {
+        if let Some(annotated_path) = annotated_path_from_raw_path(&raw_path) {
+            if let Some(frame) = annotated.get_mut(&annotated_path) {
+                frame.raw = Some(raw_path);
+                continue;
+            }
+        }
+        annotated.insert(
+            raw_path.clone(),
+            FrameFile {
+                path: raw_path,
+                raw: None,
+                name: raw_name,
+                modified: raw_modified,
+            },
+        );
+    }
+    let frames: Vec<FrameFile> = annotated.into_values().collect();
 
     let mut remove = vec![false; frames.len()];
     if let Some(days) = retention_days {
@@ -750,6 +981,16 @@ pub fn prune_camera_dir(
             }
         }
         remove_sidecar_if_file(&frame.path)?;
+        if let Some(raw) = &frame.raw {
+            match fs::remove_file(raw) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot remove {}", raw.display()))
+                }
+            }
+            remove_sidecar_if_file(raw)?;
+        }
     }
     Ok(deleted)
 }
@@ -942,6 +1183,7 @@ mod tests {
             cooldown_seconds: None,
             metadata: false,
             label_filter: Vec::new(),
+            raw_frames: false,
         }
     }
 
@@ -1577,6 +1819,219 @@ mod tests {
     }
 
     #[test]
+    fn raw_frames_stage_annotated_and_raw_branches_with_the_native_gate() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
+        let mut output = output();
+        output.raw_frames = true;
+        output.max_files = Some(250);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains("videorate name=save_rate_raw drop-only=true"));
+        assert!(pipeline.contains("mux.sink_2"));
+        assert!(pipeline.contains("then-option=4,5"));
+        assert!(pipeline.contains("tensor_demux name=demux tensorpick=0,1"));
+        assert!(pipeline.contains(
+            "location=\"/tmp/detections with space/cam0/frame_pending%08d.jpg\" \
+             index=1 post-messages=true"
+        ));
+        assert!(pipeline.contains(
+            "location=\"/tmp/detections with space/cam0/frame_pending%08d_raw.jpg\" \
+             index=1 post-messages=true"
+        ));
+        assert!(pipeline.contains("compared-value-option=0:0:0:0,2"));
+        assert!(!pipeline.contains("max-files"));
+        assert!(!pipeline.contains("frame%08d.jpg"));
+        let raw_branch_start = pipeline
+            .find(
+                "raw. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 \
+                 max-size-time=0 ! videorate name=save_rate_raw",
+            )
+            .expect("the raw save branch is missing");
+        let raw_branch_end = pipeline[raw_branch_start..]
+            .find("mux.sink_2")
+            .map(|offset| raw_branch_start + offset)
+            .expect("the raw save branch has no mux sink");
+        let raw_branch = &pipeline[raw_branch_start..raw_branch_end];
+        assert!(!raw_branch.contains("comp.sink"));
+        assert!(!raw_branch.contains("compositor"));
+    }
+
+    #[test]
+    fn raw_frames_without_a_score_gate_still_use_mux_and_demux() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.raw_frames = true;
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output, &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains("tensor_mux name=mux"));
+        assert!(pipeline.contains("tensor_demux name=demux tensorpick=1,2"));
+        assert!(!pipeline.contains("tensor_if"));
+        assert!(pipeline.contains("mux.sink_2"));
+        assert!(pipeline.contains("frame_pending%08d_raw.jpg"));
+    }
+
+    #[test]
+    fn raw_frame_names_and_parse_helpers_round_trip() {
+        assert_eq!(
+            raw_frame_path(Path::new("/tmp/frame00000001.jpg")),
+            PathBuf::from("/tmp/frame00000001_raw.jpg")
+        );
+        assert_eq!(
+            parse_raw_frame_name("frame00000001_raw.jpg"),
+            Some(FrameName::Counter(1))
+        );
+        assert_eq!(parse_frame_name("frame00000001_raw.jpg"), None);
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let name = timestamped_frame_name(time);
+        let stem = name.strip_suffix(".jpg").unwrap();
+        let raw_name = format!("{stem}_raw.jpg");
+        assert_eq!(
+            parse_raw_frame_name(&raw_name),
+            Some(FrameName::Timestamp(time))
+        );
+        assert_eq!(
+            parse_raw_frame_name(&format!("{stem}_1_raw.jpg")),
+            Some(FrameName::Timestamp(time))
+        );
+        assert_eq!(parse_raw_frame_name("frame_pending00000001_raw.jpg"), None);
+        assert_eq!(parse_frame_name("notes_raw.jpg"), None);
+    }
+
+    #[test]
+    fn start_index_skips_raw_counter_files_and_raw_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("frame00000001.jpg"), b"x").unwrap();
+        fs::write(directory.path().join("frame00000012_raw.jpg"), b"x").unwrap();
+        fs::write(directory.path().join("frame00000020_raw.json"), b"x").unwrap();
+        assert_eq!(next_free_index(directory.path()).unwrap(), 21);
+    }
+
+    #[test]
+    fn renaming_raw_pairs_to_counter_never_overwrites_and_advances_together() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("frame00000007.jpg"), b"old").unwrap();
+        fs::write(directory.path().join("frame00000008_raw.jpg"), b"keep").unwrap();
+        fs::write(directory.path().join("frame00000009_raw.json"), b"keep").unwrap();
+        let annotated_source = directory.path().join("frame_pending00000001.jpg");
+        let raw_source = directory.path().join("frame_pending00000001_raw.jpg");
+        fs::write(&annotated_source, b"annotated").unwrap();
+        fs::write(&raw_source, b"raw").unwrap();
+        let mut next_index = 7;
+        let (annotated, raw) = rename_to_counter_pair(
+            &annotated_source,
+            &raw_source,
+            directory.path(),
+            &mut next_index,
+        )
+        .unwrap();
+        assert_eq!(next_index, 11);
+        assert_eq!(annotated, directory.path().join("frame00000010.jpg"));
+        assert_eq!(raw, directory.path().join("frame00000010_raw.jpg"));
+        assert_eq!(fs::read(&annotated).unwrap(), b"annotated");
+        assert_eq!(fs::read(&raw).unwrap(), b"raw");
+        assert_eq!(
+            fs::read(directory.path().join("frame00000007.jpg")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            fs::read(directory.path().join("frame00000008_raw.jpg")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            fs::read(directory.path().join("frame00000009_raw.json")).unwrap(),
+            b"keep"
+        );
+        assert!(!annotated_source.exists());
+        assert!(!raw_source.exists());
+    }
+
+    #[test]
+    fn renaming_raw_pairs_to_timestamp_skips_raw_sidecar_collisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let time = UNIX_EPOCH + Duration::new(1_700_000_000, 9);
+        let base = timestamped_frame_path(directory.path(), time);
+        let base_raw_sidecar = metadata_sidecar_path(&raw_frame_path(&base));
+        fs::write(&base_raw_sidecar, b"keep").unwrap();
+        let annotated_source = directory.path().join("frame_pending00000001.jpg");
+        let raw_source = directory.path().join("frame_pending00000001_raw.jpg");
+        fs::write(&annotated_source, b"annotated").unwrap();
+        fs::write(&raw_source, b"raw").unwrap();
+        let (annotated, raw) =
+            rename_to_timestamped_pair(&annotated_source, &raw_source, directory.path(), time)
+                .unwrap();
+        assert_eq!(raw, raw_frame_path(&annotated));
+        assert!(annotated
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("_1.jpg"));
+        assert_eq!(fs::read(&base_raw_sidecar).unwrap(), b"keep");
+        assert_eq!(fs::read(&annotated).unwrap(), b"annotated");
+        assert_eq!(fs::read(&raw).unwrap(), b"raw");
+    }
+
+    #[test]
+    fn pending_removal_covers_raw_staging_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let pending = directory.path().join("frame_pending00000001.jpg");
+        let raw_pending = directory.path().join("frame_pending00000001_raw.jpg");
+        fs::write(&pending, b"x").unwrap();
+        fs::write(&raw_pending, b"x").unwrap();
+        let kept = write_frame(directory.path(), 1);
+        let removed = remove_pending_frames(directory.path()).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!pending.exists());
+        assert!(!raw_pending.exists());
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn prune_caps_raw_pairs_and_removes_their_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = write_frame(directory.path(), 1);
+        let old_raw = raw_frame_path(&old);
+        fs::write(&old_raw, b"raw").unwrap();
+        fs::write(metadata_sidecar_path(&old), b"meta").unwrap();
+        fs::write(metadata_sidecar_path(&old_raw), b"rawmeta").unwrap();
+        let kept = write_frame(directory.path(), 2);
+        let kept_raw = raw_frame_path(&kept);
+        fs::write(&kept_raw, b"raw").unwrap();
+        fs::write(metadata_sidecar_path(&kept), b"meta").unwrap();
+        fs::write(metadata_sidecar_path(&kept_raw), b"rawmeta").unwrap();
+        let pending = directory.path().join("frame_pending00000003_raw.jpg");
+        fs::write(&pending, b"pending").unwrap();
+
+        let removed = prune_camera_dir(directory.path(), Some(1), None, SystemTime::now()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!old.exists());
+        assert!(!old_raw.exists());
+        assert!(!metadata_sidecar_path(&old).exists());
+        assert!(!metadata_sidecar_path(&old_raw).exists());
+        assert!(kept.exists());
+        assert!(kept_raw.exists());
+        assert!(metadata_sidecar_path(&kept).exists());
+        assert!(metadata_sidecar_path(&kept_raw).exists());
+        assert!(pending.exists());
+    }
+
+    #[test]
+    fn prune_removes_orphan_raw_frames_and_sidecars_under_retention() {
+        let directory = tempfile::tempdir().unwrap();
+        let orphan = directory.path().join("frame00000005_raw.jpg");
+        fs::write(&orphan, b"raw").unwrap();
+        let orphan_sidecar = metadata_sidecar_path(&orphan);
+        fs::write(&orphan_sidecar, b"rawmeta").unwrap();
+        let now = SystemTime::now();
+        set_modified(&orphan, now - Duration::from_secs(10 * 24 * 60 * 60));
+
+        let removed = prune_camera_dir(directory.path(), None, Some(5), now).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!orphan.exists());
+        assert!(!orphan_sidecar.exists());
+    }
+
+    #[test]
     fn prune_is_a_no_op_when_both_limits_are_unset() {
         let directory = tempfile::tempdir().unwrap();
         write_frame(directory.path(), 1);
@@ -1635,6 +2090,7 @@ mod latency_tests {
             cooldown_seconds: None,
             metadata: false,
             label_filter: Vec::new(),
+            raw_frames: false,
         };
         let config = PipelineConfig {
             compositor_latency_ms: 250,

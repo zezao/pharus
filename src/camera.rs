@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -10,12 +11,17 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use crate::config::{CameraConfig, DisplayMode, NamingMode, OutputConfig, PipelineConfig};
-use crate::metadata::{write_metadata_sidecar, FrameMetadata, LabelFilter, MetadataCollector};
+use crate::metadata::{
+    write_metadata_sidecar, Detection, FrameMetadata, LabelFilter, MetadataCollector,
+};
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
     next_free_index, prune_camera_dir, remove_pending_frames, rename_to_counter,
-    rename_to_timestamped, render_pipeline, saved_frame, DisplayTarget, OutputSpec, PipelineRunner,
+    rename_to_counter_pair, rename_to_timestamped, rename_to_timestamped_pair, render_pipeline,
+    saved_frame, DisplayTarget, OutputSpec, PipelineRunner,
 };
+
+const MAX_PENDING_PAIRS: usize = 256;
 
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -75,7 +81,7 @@ fn run_camera(
         let camera_dir = output.root.join(&camera.id);
         fs::create_dir_all(&camera_dir)
             .with_context(|| format!("cannot create {}", camera_dir.display()))?;
-        if output.naming == NamingMode::Timestamp || label_filter.is_some() {
+        if output.naming == NamingMode::Timestamp || label_filter.is_some() || output.raw_frames {
             let removed = remove_pending_frames(&camera_dir)?;
             if removed > 0 {
                 eprintln!(
@@ -112,6 +118,7 @@ fn run_camera(
             cooldown_seconds: output.cooldown_seconds,
             metadata: output.metadata,
             label_filter: output.label_filter.clone(),
+            raw_frames: output.raw_frames,
         };
         let description = render_pipeline(detector, camera, &output_spec, pipeline_config)?;
 
@@ -178,6 +185,7 @@ fn run_camera(
             camera_dir: &camera_dir,
             label_filter: label_filter.as_ref(),
             next_counter: start_index,
+            pending: BTreeMap::new(),
         };
         let reason = stream_until_stopped(
             &runner,
@@ -227,12 +235,18 @@ fn prune_frames(camera: &CameraConfig, camera_dir: &Path, output: &OutputConfig)
     }
 }
 
+struct PendingFrame {
+    annotated: Option<PathBuf>,
+    raw: Option<PathBuf>,
+}
+
 struct SavedFrameHandler<'a> {
     camera: &'a CameraConfig,
     output: &'a OutputConfig,
     camera_dir: &'a Path,
     label_filter: Option<&'a LabelFilter>,
     next_counter: u64,
+    pending: BTreeMap<u64, PendingFrame>,
 }
 
 impl SavedFrameHandler<'_> {
@@ -240,28 +254,105 @@ impl SavedFrameHandler<'_> {
         self.output.naming == NamingMode::Timestamp
             || self.output.metadata
             || self.label_filter.is_some()
+            || self.output.raw_frames
     }
 
-    fn handle(&mut self, message: &gst::Message, mut metadata: Option<&mut MetadataCollector>) {
+    fn discard_file(&self, path: &Path) {
+        if let Err(error) = fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "pharus[{}]: cannot discard frame {}: {error:#}",
+                    self.camera.id,
+                    path.display()
+                );
+            }
+        }
+    }
+
+    fn discard_pending_frame(&self, frame: PendingFrame) {
+        if let Some(path) = frame.annotated.as_deref() {
+            self.discard_file(path);
+        }
+        if let Some(path) = frame.raw.as_deref() {
+            self.discard_file(path);
+        }
+    }
+
+    fn reset_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (_, frame) in pending {
+            self.discard_pending_frame(frame);
+        }
+    }
+
+    fn handle(&mut self, message: &gst::Message, metadata: Option<&mut MetadataCollector>) {
         if !self.needs_messages() {
             return;
         }
         let Some(saved) = saved_frame(message) else {
             return;
         };
+        if self.output.raw_frames {
+            let pts_ns = saved.timestamp_ns;
+            let is_raw = saved
+                .filename
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_raw.jpg"));
+            let entry = self.pending.entry(pts_ns).or_insert_with(|| PendingFrame {
+                annotated: None,
+                raw: None,
+            });
+            if is_raw {
+                entry.raw = Some(saved.filename);
+            } else {
+                entry.annotated = Some(saved.filename);
+            }
+            while self.pending.len() > MAX_PENDING_PAIRS {
+                let Some((_, oldest)) = self.pending.pop_first() else {
+                    break;
+                };
+                self.discard_pending_frame(oldest);
+            }
+            let complete = self
+                .pending
+                .get(&pts_ns)
+                .is_some_and(|frame| frame.annotated.is_some() && frame.raw.is_some());
+            if !complete {
+                return;
+            }
+            let frame = self.pending.remove(&pts_ns).expect("pending frame exists");
+            self.process_frame(
+                frame.annotated.expect("annotated pending frame exists"),
+                frame.raw,
+                pts_ns,
+                metadata,
+            );
+        } else {
+            self.process_frame(saved.filename, None, saved.timestamp_ns, metadata);
+        }
+    }
+
+    fn process_frame(
+        &mut self,
+        annotated_source: PathBuf,
+        raw_source: Option<PathBuf>,
+        pts_ns: u64,
+        mut metadata: Option<&mut MetadataCollector>,
+    ) {
         let now = SystemTime::now();
         let needs_detections = self.output.metadata || self.label_filter.is_some();
         let detections = if needs_detections {
             match metadata
                 .as_mut()
-                .and_then(|collector| collector.take_for_pts(saved.timestamp_ns))
+                .and_then(|collector| collector.take_for_pts(pts_ns))
             {
                 Some(detections) => detections,
                 None => {
                     eprintln!(
                         "pharus[{}]: no detection metadata matched saved frame {}",
                         self.camera.id,
-                        saved.filename.display()
+                        annotated_source.display()
                     );
                     Vec::new()
                 }
@@ -272,63 +363,96 @@ impl SavedFrameHandler<'_> {
 
         if let Some(filter) = self.label_filter {
             if !filter.matches(&detections) {
-                if let Err(error) = fs::remove_file(&saved.filename) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!(
-                            "pharus[{}]: cannot discard filtered frame {}: {error:#}",
-                            self.camera.id,
-                            saved.filename.display()
-                        );
-                    }
+                self.discard_file(&annotated_source);
+                if let Some(raw) = raw_source.as_deref() {
+                    self.discard_file(raw);
                 }
                 return;
             }
         }
 
-        let staging = self.output.naming == NamingMode::Timestamp || self.label_filter.is_some();
-        let target = match self.output.naming {
-            NamingMode::Timestamp => {
-                match rename_to_timestamped(&saved.filename, self.camera_dir, now) {
-                    Ok(target) => Some(target),
-                    Err(error) => {
-                        eprintln!(
-                            "pharus[{}]: cannot rename saved frame: {error:#}",
-                            self.camera.id
-                        );
-                        return;
-                    }
+        let (jpeg_path, raw_path) = if let Some(raw_source) = raw_source.as_deref() {
+            let renamed = match self.output.naming {
+                NamingMode::Timestamp => {
+                    rename_to_timestamped_pair(&annotated_source, raw_source, self.camera_dir, now)
+                }
+                NamingMode::Counter => rename_to_counter_pair(
+                    &annotated_source,
+                    raw_source,
+                    self.camera_dir,
+                    &mut self.next_counter,
+                ),
+            };
+            match renamed {
+                Ok((annotated, raw)) => (annotated, Some(raw)),
+                Err(error) => {
+                    eprintln!(
+                        "pharus[{}]: cannot rename saved frame: {error:#}",
+                        self.camera.id
+                    );
+                    return;
                 }
             }
-            NamingMode::Counter if staging => {
-                match rename_to_counter(&saved.filename, self.camera_dir, &mut self.next_counter) {
-                    Ok(target) => Some(target),
-                    Err(error) => {
-                        eprintln!(
-                            "pharus[{}]: cannot rename saved frame: {error:#}",
-                            self.camera.id
-                        );
-                        return;
+        } else {
+            let staging =
+                self.output.naming == NamingMode::Timestamp || self.label_filter.is_some();
+            let target = match self.output.naming {
+                NamingMode::Timestamp => {
+                    match rename_to_timestamped(&annotated_source, self.camera_dir, now) {
+                        Ok(target) => Some(target),
+                        Err(error) => {
+                            eprintln!(
+                                "pharus[{}]: cannot rename saved frame: {error:#}",
+                                self.camera.id
+                            );
+                            return;
+                        }
                     }
                 }
-            }
-            NamingMode::Counter => None,
+                NamingMode::Counter if staging => {
+                    match rename_to_counter(
+                        &annotated_source,
+                        self.camera_dir,
+                        &mut self.next_counter,
+                    ) {
+                        Ok(target) => Some(target),
+                        Err(error) => {
+                            eprintln!(
+                                "pharus[{}]: cannot rename saved frame: {error:#}",
+                                self.camera.id
+                            );
+                            return;
+                        }
+                    }
+                }
+                NamingMode::Counter => None,
+            };
+            (target.unwrap_or(annotated_source), None)
         };
+
         if self.output.metadata {
-            let jpeg_path = target.as_deref().unwrap_or(&saved.filename);
-            let frame_metadata = FrameMetadata::new(
-                self.camera.id.clone(),
-                jpeg_path,
-                now,
-                self.camera.width,
-                self.camera.height,
-                detections,
-            );
-            if let Err(error) = write_metadata_sidecar(jpeg_path, &frame_metadata) {
-                eprintln!(
-                    "pharus[{}]: cannot write metadata sidecar: {error:#}",
-                    self.camera.id
-                );
+            let raw_sidecar_detections = raw_path.as_ref().map(|_| detections.clone());
+            self.write_sidecar(&jpeg_path, now, detections);
+            if let (Some(raw_path), Some(raw_detections)) = (raw_path, raw_sidecar_detections) {
+                self.write_sidecar(&raw_path, now, raw_detections);
             }
+        }
+    }
+
+    fn write_sidecar(&self, jpeg_path: &Path, now: SystemTime, detections: Vec<Detection>) {
+        let frame_metadata = FrameMetadata::new(
+            self.camera.id.clone(),
+            jpeg_path,
+            now,
+            self.camera.width,
+            self.camera.height,
+            detections,
+        );
+        if let Err(error) = write_metadata_sidecar(jpeg_path, &frame_metadata) {
+            eprintln!(
+                "pharus[{}]: cannot write metadata sidecar: {error:#}",
+                self.camera.id
+            );
         }
     }
 }
@@ -386,6 +510,7 @@ fn stream_until_stopped(
                         if let Some(collector) = metadata.as_mut() {
                             collector.clear();
                         }
+                        handler.reset_pending();
                         last_input = None;
                         last_input_change = Instant::now();
                         continue;

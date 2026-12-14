@@ -6,7 +6,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
-use pharus::{metadata_sidecar_path, parse_timestamped_frame_name, quote_gst, PipelineRunner};
+use pharus::{
+    metadata_sidecar_path, parse_frame_name, parse_raw_frame_name, parse_timestamped_frame_name,
+    quote_gst, PipelineRunner,
+};
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1308,6 +1311,370 @@ height = 240
     assert_eq!(jpegs.len(), sidecars.len());
     for jpeg in &jpegs {
         assert!(sidecar_labels(&camera_directory, jpeg).contains(&allowed));
+    }
+    assert!(!has_pending_files(&camera_directory));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_raw_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    naming: &str,
+    metadata: bool,
+    label_filter: &[&str],
+    extra_output: &str,
+) {
+    let labels_toml = label_filter
+        .iter()
+        .map(|label| format!("\"{label}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-raw-frames-test"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+naming = "{naming}"
+metadata = {metadata}
+raw_frames = true
+label_filter = [{labels_toml}]
+{extra_output}
+
+[[cameras]]
+id = "raw"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+fn split_raw_jpegs(directory: &Path) -> (Vec<String>, Vec<String>) {
+    let mut annotated = Vec::new();
+    let mut raw = Vec::new();
+    for name in managed_jpegs(directory) {
+        if name.ends_with("_raw.jpg") {
+            raw.push(name);
+        } else {
+            annotated.push(name);
+        }
+    }
+    (annotated, raw)
+}
+
+fn raw_name_for(annotated: &str) -> String {
+    format!("{}_raw.jpg", annotated.strip_suffix(".jpg").unwrap())
+}
+
+fn snapshot_files(directory: &Path, names: &[String]) -> Vec<(String, Vec<u8>)> {
+    names
+        .iter()
+        .map(|name| (name.clone(), fs::read(directory.join(name)).unwrap()))
+        .collect()
+}
+
+fn assert_snapshot_files(directory: &Path, snapshot: &[(String, Vec<u8>)]) {
+    for (name, bytes) in snapshot {
+        assert_eq!(
+            &fs::read(directory.join(name)).unwrap(),
+            bytes,
+            "{name} was overwritten"
+        );
+    }
+}
+
+#[test]
+fn raw_frames_pair_with_annotated_frames_and_metadata() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("raw.webm");
+    make_short_video(&video);
+    let detected = discover_detected_labels(directory.path(), &model, &labels, &video);
+    assert!(
+        !detected.is_empty(),
+        "the baseline run produced no detections"
+    );
+    let allowed = detected.iter().next().unwrap().clone();
+
+    let output_root = directory.path().join("raw-filtered");
+    let config = directory.path().join("raw-filtered.toml");
+    write_raw_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "counter",
+        true,
+        &[&allowed],
+        "",
+    );
+    run_daemon_to_exit(&config);
+    let camera_directory = output_root.join("raw");
+    let (annotated, raw) = split_raw_jpegs(&camera_directory);
+    assert!(!annotated.is_empty(), "the raw-frames run wrote no frames");
+    assert_eq!(annotated.len(), raw.len());
+    for jpeg in &annotated {
+        let expected_raw = raw_name_for(jpeg);
+        assert!(
+            raw.contains(&expected_raw),
+            "{jpeg} has no raw counterpart {expected_raw}"
+        );
+        let annotated_stem = jpeg.strip_suffix(".jpg").unwrap();
+        let raw_stem = expected_raw.strip_suffix(".jpg").unwrap();
+        let annotated_sidecar = camera_directory.join(format!("{annotated_stem}.json"));
+        let raw_sidecar = camera_directory.join(format!("{raw_stem}.json"));
+        assert!(annotated_sidecar.exists(), "{jpeg} has no sidecar");
+        assert!(raw_sidecar.exists(), "{expected_raw} has no sidecar");
+        assert_eq!(
+            parse_raw_frame_name(&expected_raw),
+            parse_frame_name(jpeg),
+            "raw and annotated names do not share a frame identity"
+        );
+        let raw_value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&raw_sidecar).unwrap()).unwrap();
+        assert_eq!(raw_value["filename"], expected_raw.as_str());
+        assert!(sidecar_labels(&camera_directory, jpeg).contains(&allowed));
+        assert!(sidecar_labels(&camera_directory, &expected_raw).contains(&allowed));
+    }
+    for raw_jpeg in &raw {
+        let annotated_name = format!("{}.jpg", raw_jpeg.strip_suffix("_raw.jpg").unwrap());
+        assert_eq!(
+            parse_raw_frame_name(raw_jpeg),
+            parse_frame_name(&annotated_name),
+            "{raw_jpeg} did not parse as a raw frame"
+        );
+    }
+    let differs = annotated.iter().any(|jpeg| {
+        fs::read(camera_directory.join(jpeg)).unwrap()
+            != fs::read(camera_directory.join(raw_name_for(jpeg))).unwrap()
+    });
+    assert!(differs, "annotated and raw frames were never different");
+    assert!(!has_pending_files(&camera_directory));
+
+    let no_metadata_root = directory.path().join("raw-no-metadata");
+    let no_metadata_config = directory.path().join("raw-no-metadata.toml");
+    write_raw_config(
+        &no_metadata_config,
+        &model,
+        &labels,
+        &no_metadata_root,
+        &video,
+        "counter",
+        false,
+        &[],
+        "",
+    );
+    run_daemon_to_exit(&no_metadata_config);
+    let no_metadata_directory = no_metadata_root.join("raw");
+    let (no_metadata_annotated, no_metadata_raw) = split_raw_jpegs(&no_metadata_directory);
+    assert!(!no_metadata_annotated.is_empty());
+    assert_eq!(no_metadata_annotated.len(), no_metadata_raw.len());
+    assert!(
+        managed_sidecars(&no_metadata_directory).is_empty(),
+        "metadata sidecars were written for raw frames while metadata was disabled"
+    );
+    assert!(!has_pending_files(&no_metadata_directory));
+}
+
+#[test]
+fn raw_frames_survive_restarts_and_naming_mode_transitions() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("raw.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("raw");
+    let config = directory.path().join("pharus.toml");
+    write_raw_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "counter",
+        true,
+        &[],
+        "",
+    );
+
+    run_daemon_to_exit(&config);
+    let (first_annotated, first_raw) = split_raw_jpegs(&camera_directory);
+    assert!(!first_annotated.is_empty());
+    assert_eq!(first_annotated.len(), first_raw.len());
+    let counter_files = managed_jpegs(&camera_directory)
+        .into_iter()
+        .chain(managed_sidecars(&camera_directory))
+        .collect::<Vec<_>>();
+    let counter_snapshot = snapshot_files(&camera_directory, &counter_files);
+
+    run_daemon_to_exit(&config);
+    let (second_annotated, second_raw) = split_raw_jpegs(&camera_directory);
+    assert!(second_annotated.len() > first_annotated.len());
+    assert_eq!(second_annotated.len(), second_raw.len());
+    assert_snapshot_files(&camera_directory, &counter_snapshot);
+    assert!(!has_pending_files(&camera_directory));
+
+    write_raw_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "timestamp",
+        true,
+        &[],
+        "",
+    );
+    run_daemon_to_exit(&config);
+    let (all_annotated, all_raw) = split_raw_jpegs(&camera_directory);
+    let timestamp_annotated = all_annotated
+        .iter()
+        .filter(|name| parse_timestamped_frame_name(name).is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!timestamp_annotated.is_empty());
+    assert_eq!(
+        all_raw
+            .iter()
+            .filter(|name| parse_raw_frame_name(name).is_some())
+            .count(),
+        all_raw.len()
+    );
+    for jpeg in &timestamp_annotated {
+        let expected_raw = raw_name_for(jpeg);
+        assert!(all_raw.contains(&expected_raw));
+        let annotated_time = parse_timestamped_frame_name(jpeg).unwrap();
+        assert_eq!(
+            parse_raw_frame_name(&expected_raw),
+            Some(pharus::FrameName::Timestamp(annotated_time)),
+            "timestamp raw pairing mismatch"
+        );
+    }
+    assert_snapshot_files(&camera_directory, &counter_snapshot);
+    let timestamp_files = managed_jpegs(&camera_directory)
+        .into_iter()
+        .chain(managed_sidecars(&camera_directory))
+        .collect::<Vec<_>>();
+    let timestamp_snapshot = snapshot_files(&camera_directory, &timestamp_files);
+
+    run_daemon_to_exit(&config);
+    let (after_annotated, after_raw) = split_raw_jpegs(&camera_directory);
+    let after_timestamp = after_annotated
+        .iter()
+        .filter(|name| parse_timestamped_frame_name(name).is_some())
+        .count();
+    assert!(after_timestamp > timestamp_annotated.len());
+    assert_eq!(after_annotated.len(), after_raw.len());
+    assert_snapshot_files(&camera_directory, &timestamp_snapshot);
+    assert!(!has_pending_files(&camera_directory));
+}
+
+#[test]
+fn raw_frames_respect_retention_and_caps_with_sidecars() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("raw.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("raw");
+    let expired = write_frame(&camera_directory, 1);
+    let expired_raw = pharus::raw_frame_path(&expired);
+    fs::write(&expired_raw, b"raw").unwrap();
+    let expired_sidecar = write_frame_sidecar(&expired);
+    let expired_raw_sidecar = metadata_sidecar_path(&expired_raw);
+    fs::write(&expired_raw_sidecar, b"{}").unwrap();
+    for path in [&expired, &expired_raw] {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60))
+            .unwrap();
+    }
+    let unrelated = camera_directory.join("notes.json");
+    fs::write(&unrelated, b"keep").unwrap();
+    let unrelated_rawish = camera_directory.join("notes_raw.jpg");
+    fs::write(&unrelated_rawish, b"keep").unwrap();
+
+    let config = directory.path().join("raw-retention.toml");
+    write_raw_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        "counter",
+        true,
+        &[],
+        "max_files_per_camera = 2\nretention_days = 7",
+    );
+    run_daemon_to_exit(&config);
+
+    assert!(!expired.exists(), "the expired annotated frame survived");
+    assert!(!expired_raw.exists(), "the expired raw frame survived");
+    assert!(!expired_sidecar.exists());
+    assert!(!expired_raw_sidecar.exists());
+    assert!(unrelated.exists(), "an unrelated JSON file was removed");
+    assert!(unrelated_rawish.exists(), "an unrelated file was removed");
+    let (annotated, raw) = split_raw_jpegs(&camera_directory);
+    assert!(!annotated.is_empty());
+    assert!(
+        annotated.len() <= 2,
+        "the per-camera cap left {annotated:?}"
+    );
+    assert_eq!(annotated.len(), raw.len());
+    for jpeg in &annotated {
+        let expected_raw = raw_name_for(jpeg);
+        assert!(raw.contains(&expected_raw));
+        let stem = jpeg.strip_suffix(".jpg").unwrap();
+        assert!(camera_directory.join(format!("{stem}.json")).exists());
+        let raw_stem = expected_raw.strip_suffix(".jpg").unwrap();
+        assert!(camera_directory.join(format!("{raw_stem}.json")).exists());
     }
     assert!(!has_pending_files(&camera_directory));
 }

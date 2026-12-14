@@ -8,6 +8,7 @@
   - [ADR 0002](0002-native-nnstreamer-components.md)
   - [ADR 0005](0005-saved-frame-output.md)
   - [ADR 0007](0007-label-filters.md)
+  - [ADR 0008](0008-raw-frames.md)
 
 ## Context
 
@@ -99,7 +100,9 @@ thread; no cross-camera state exists.
 
 The sidecar path replaces `.jpg` with `.json`, so both naming modes keep their
 existing JPEG names. A collision suffix belongs to the JPEG stem and therefore
-to the sidecar too:
+to the sidecar too. When `output.raw_frames = true`, the raw sibling
+`<stem>_raw.jpg` gets its own `<stem>_raw.json` sidecar with the same schema,
+completion timestamp, and detections ([ADR 0008](0008-raw-frames.md)):
 
 ```text
 frame00000001.jpg          + frame00000001.json
@@ -107,6 +110,7 @@ frame_20261213T161845.123456789Z.jpg
                            + frame_20261213T161845.123456789Z.json
 frame_20261213T161845.123456789Z_1.jpg
                            + frame_20261213T161845.123456789Z_1.json
+frame00000001_raw.jpg      + frame00000001_raw.json        (raw_frames = true)
 ```
 
 The JSON document is pretty-printed UTF-8 with a trailing newline:
@@ -152,11 +156,12 @@ sensor timestamps.
   advances the `_1`, `_2`, ... suffix before moving the JPEG. The sidecar is
   written after the rename with the final stem.
 - Pruning removes the matching `.json` sidecar when it deletes a managed JPEG
-  in either naming style. Caps and retention still count and order frames, not
-  sidecars. Pending files, orphan sidecars, and unrelated `.json` files are
-  never touched. Label-filtered frames are only given final names and sidecars
-  after the filter accepts them; rejected pending files are removed without a
-  sidecar.
+  in either naming style; with raw frames it also removes the raw JPEG and its
+  sidecar with the annotated pair. Caps and retention still count and order
+  logical frames (annotated/raw pairs count once), not sidecars. Pending files,
+  orphan sidecars, and unrelated `.json` files are never touched.
+  Label-filtered frames are only given final names and sidecars after the
+  filter accepts them; rejected pending files are removed without sidecars.
 - Mode transitions use the same per-camera directory and the same rules as
   JPEGs: timestamp names are ignored by the counter scan, and counter names and
   sidecars do not collide with timestamp names.
