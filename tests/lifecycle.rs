@@ -9,11 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app::AppSrc;
 use pharus::{
     metadata_sidecar_path, parse_frame_name, parse_raw_frame_name, parse_timestamped_frame_name,
-    quote_gst, spawn_camera_with_options, BoxMetadata, CameraRuntimeOptions, CameraState, Config,
-    DaemonEvent, Detection, EventConsumer, IndexedFrame, NormalizedBox, PipelineConfig,
-    PipelineRunner, SqliteIndex,
+    quote_gst, spawn_camera_with_options, BoxMetadata, CameraConfig, CameraRuntimeOptions,
+    CameraState, Config, DaemonEvent, Detection, EventConsumer, IndexedFrame, MetadataCollector,
+    NormalizedBox, ObjectTracker, PipelineConfig, PipelineRunner, ResolvedDetector, SqliteIndex,
+    TensorType, TrackEndReason, TrackEventKind, TrackState, TrackingConfig,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -465,9 +468,13 @@ height = 360
 }
 
 fn make_pattern_video(path: &Path, pattern: &str) {
+    make_pattern_video_with_buffers(path, pattern, 5);
+}
+
+fn make_pattern_video_with_buffers(path: &Path, pattern: &str, buffers: u64) {
     gst::init().unwrap();
     let description = format!(
-        "videotestsrc num-buffers=5 pattern={pattern} \
+        "videotestsrc num-buffers={buffers} pattern={pattern} \
          ! video/x-raw,width=320,height=240,framerate=5/1 \
          ! vp8enc deadline=1 ! webmmux ! filesink location={}",
         quote_gst(&path.to_string_lossy())
@@ -747,6 +754,7 @@ height = 240
             events: Some(publisher),
             metrics_enabled: false,
             motion: config.motion.clone(),
+            tracking: Default::default(),
         },
     );
     task.handle.join().unwrap();
@@ -768,6 +776,743 @@ height = 240
                     })
         )),
         "no final motion stats summary: {events:?}"
+    );
+    assert!(managed_jpegs(&output_root.join("static")).is_empty());
+}
+
+fn synthetic_ssd_detector(directory: &Path) -> ResolvedDetector {
+    let labels = directory.join("synthetic-labels.txt");
+    fs::write(&labels, "person\ncar\n").unwrap();
+    let model = directory.join("synthetic-model.tflite");
+    fs::write(&model, b"model").unwrap();
+    ResolvedDetector {
+        framework: "tensorflow-lite".to_string(),
+        custom: None,
+        model,
+        labels,
+        shared_key: "pharus-synthetic-tracker".to_string(),
+        input_width: 300,
+        input_height: 300,
+        decoder_mode: "mobilenet-ssd-postprocess".to_string(),
+        output_order: Some([0, 1, 2, 3]),
+        output_tensors: 4,
+        output_type: TensorType::Float32,
+        dequantization: None,
+        gate: false,
+        gate_score_tensor: None,
+        score_threshold: 0.5,
+        decoder_option3: "0:1:2:3,50".to_string(),
+    }
+}
+
+fn push_ssd_frame(source: &AppSrc, pts_ns: u64, detections: &[(u32, f32, [f32; 4])]) {
+    let mut locations = Vec::with_capacity(detections.len() * 4);
+    let mut classes = Vec::with_capacity(detections.len());
+    let mut scores = Vec::with_capacity(detections.len());
+    for &(class_id, score, [ymin, xmin, ymax, xmax]) in detections {
+        locations.extend_from_slice(&[ymin, xmin, ymax, xmax]);
+        classes.push(class_id as f32);
+        scores.push(score);
+    }
+    let counts = vec![detections.len() as f32];
+    let mut buffer = gst::Buffer::new();
+    {
+        let buffer_ref = buffer.get_mut().unwrap();
+        for values in [locations, classes, scores, counts] {
+            let mut bytes = Vec::with_capacity(values.len() * 4);
+            for value in values {
+                bytes.extend_from_slice(&value.to_ne_bytes());
+            }
+            buffer_ref.append_memory(gst::Memory::from_slice(bytes));
+        }
+        buffer_ref.set_pts(gst::ClockTime::from_nseconds(pts_ns));
+    }
+    source.push_buffer(buffer).unwrap();
+}
+
+fn drain_collector_frames(collector: &mut MetadataCollector, expected: u64) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        collector.drain_available();
+        if collector.totals().frames >= expected || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        collector.totals().frames,
+        expected,
+        "synthetic detection frame was not decoded"
+    );
+}
+
+fn track_events_from(events: Vec<DaemonEvent>) -> Vec<pharus::TrackEvent> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            DaemonEvent::TrackLifecycle { camera_id, event } if camera_id == "synthetic" => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn tracking_collector_emits_ordered_lifecycle_events_and_ignores_detection_gaps() {
+    gst::init().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let detector = synthetic_ssd_detector(directory.path());
+    let camera = CameraConfig {
+        id: "synthetic".to_string(),
+        uri: "file:///tmp/synthetic".to_string(),
+        detect_fps: 5,
+        width: 640,
+        height: 360,
+        loop_: false,
+    };
+    let description = "appsrc name=track_source format=time \
+         caps=\"other/tensors,format=static,num-tensors=4,\
+         types=\\\"float32,float32,float32,float32\\\"\" \
+         ! appsink name=metadata_sink sync=false async=false emit-signals=false \
+           max-buffers=16 leaky-type=downstream";
+    let runner = PipelineRunner::build(description).unwrap();
+    let mut collector = MetadataCollector::new(&runner, &detector, &camera).unwrap();
+    let tracker = ObjectTracker::new(TrackingConfig {
+        enabled: true,
+        iou_threshold: 0.3,
+        max_age: 1,
+        min_hits: 2,
+        max_tracks: 8,
+    })
+    .unwrap();
+    let (publisher, receiver) = pharus::event_channel(64);
+    collector.attach_tracking(tracker, Some(publisher));
+    runner.play().unwrap();
+    let source = runner
+        .pipeline()
+        .by_name("track_source")
+        .unwrap()
+        .downcast::<AppSrc>()
+        .unwrap();
+
+    push_ssd_frame(&source, 0, &[(0, 0.8, [0.1, 0.1, 0.3, 0.3])]);
+    drain_collector_frames(&mut collector, 1);
+    let first = track_events_from(receiver.drain());
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].track_id, 1);
+    assert_eq!(first[0].kind, TrackEventKind::Started);
+    assert_eq!(first[0].state, TrackState::Tentative);
+
+    push_ssd_frame(&source, 100_000_000, &[(0, 0.9, [0.1, 0.12, 0.3, 0.32])]);
+    drain_collector_frames(&mut collector, 2);
+    let second = track_events_from(receiver.drain());
+    assert_eq!(
+        second.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TrackEventKind::Updated, TrackEventKind::Confirmed]
+    );
+    assert!(second.iter().all(|event| event.track_id == 1));
+
+    push_ssd_frame(
+        &source,
+        60_000_000_000,
+        &[(0, 0.85, [0.1, 0.14, 0.3, 0.34])],
+    );
+    drain_collector_frames(&mut collector, 3);
+    let after_gap = track_events_from(receiver.drain());
+    assert_eq!(
+        after_gap.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TrackEventKind::Updated]
+    );
+    assert_eq!(after_gap[0].track_id, 1);
+    assert_eq!(after_gap[0].state, TrackState::Confirmed);
+    assert_eq!(collector.tracking_totals().unwrap().active, 1);
+
+    push_ssd_frame(&source, 60_100_000_000, &[]);
+    drain_collector_frames(&mut collector, 4);
+    let lost = track_events_from(receiver.drain());
+    assert_eq!(
+        lost.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TrackEventKind::Lost]
+    );
+    assert_eq!(lost[0].state, TrackState::Lost);
+
+    push_ssd_frame(&source, 60_200_000_000, &[]);
+    drain_collector_frames(&mut collector, 5);
+    let timed_out = track_events_from(receiver.drain());
+    assert_eq!(
+        timed_out.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TrackEventKind::Ended]
+    );
+    assert_eq!(timed_out[0].reason, Some(TrackEndReason::Timeout));
+    assert_eq!(collector.tracking_totals().unwrap().active, 0);
+
+    push_ssd_frame(&source, 0, &[(1, 0.9, [0.5, 0.5, 0.7, 0.7])]);
+    drain_collector_frames(&mut collector, 6);
+    let restarted = track_events_from(receiver.drain());
+    assert_eq!(
+        restarted.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TrackEventKind::Started]
+    );
+    assert_eq!(restarted[0].track_id, 2);
+
+    push_ssd_frame(&source, 100_000_000, &[(1, 0.9, [0.5, 0.52, 0.7, 0.72])]);
+    drain_collector_frames(&mut collector, 7);
+    let confirmed = track_events_from(receiver.drain());
+    assert_eq!(
+        confirmed.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TrackEventKind::Updated, TrackEventKind::Confirmed]
+    );
+    collector.finish_tracking(TrackEndReason::Stopped);
+    let stopped = track_events_from(receiver.drain());
+    assert_eq!(
+        stopped.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TrackEventKind::Ended]
+    );
+    assert_eq!(stopped[0].track_id, 2);
+    assert_eq!(stopped[0].reason, Some(TrackEndReason::Stopped));
+
+    push_ssd_frame(&source, 0, &[(0, 0.9, [0.1, 0.1, 0.3, 0.3])]);
+    drain_collector_frames(&mut collector, 8);
+    let after_stop = track_events_from(receiver.drain());
+    assert_eq!(after_stop[0].track_id, 3);
+    assert_eq!(after_stop[0].kind, TrackEventKind::Started);
+    collector.finish_tracking(TrackEndReason::Reset);
+    let reset = track_events_from(receiver.drain());
+    assert_eq!(reset[0].track_id, 3);
+    assert_eq!(reset[0].kind, TrackEventKind::Ended);
+    assert_eq!(reset[0].reason, Some(TrackEndReason::Reset));
+
+    assert_eq!(
+        collector.tracking_totals().unwrap(),
+        pharus::TrackingTotals {
+            active: 0,
+            started: 3,
+            ended: 3,
+            dropped: 0,
+        }
+    );
+    runner.stop();
+}
+
+#[test]
+fn tracking_disabled_emits_no_track_events_and_keeps_existing_summary() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("disabled-tracking.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let config_path = directory.path().join("disabled-tracking.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-tracking-disabled"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+metadata = true
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60
+
+[[cameras]]
+id = "disabled"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    assert!(!config.tracking.enabled);
+    let detector = Arc::new(pharus::resolve_detector(&config.detector).unwrap());
+    let (publisher, receiver) = pharus::event_channel(256);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_consumer = Arc::clone(&seen);
+    let consumer = EventConsumer::spawn(receiver, move |event| {
+        seen_consumer.lock().unwrap().push(event);
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task = spawn_camera_with_options(
+        config.cameras[0].clone(),
+        detector,
+        config.output.clone(),
+        PipelineConfig::default(),
+        Duration::from_secs(15),
+        Arc::clone(&shutdown),
+        CameraRuntimeOptions {
+            stats_interval: Some(Duration::from_secs(60)),
+            events: Some(publisher),
+            metrics_enabled: false,
+            motion: config.motion.clone(),
+            tracking: config.tracking.clone(),
+        },
+    );
+    task.handle.join().unwrap();
+    consumer.stop();
+    let events = seen.lock().unwrap().clone();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::TrackLifecycle { .. })),
+        "tracking disabled emitted track events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonEvent::StatsSummary { stats, final_update: true, .. }
+                if stats.tracking.is_none()
+        )),
+        "tracking disabled changed the stats summary: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::FrameSaved { .. })),
+        "tracking disabled changed saved-frame events: {events:?}"
+    );
+    assert!(!managed_jpegs(&output_root.join("disabled")).is_empty());
+}
+
+#[test]
+fn tracking_enabled_camera_emits_ordered_lifecycle_events_and_stats() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("tracking.webm");
+    make_pattern_video_with_buffers(&video, "ball", 20);
+    let output_root = directory.path().join("detections");
+    let config_path = directory.path().join("tracking.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-tracking-camera"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60
+
+[tracking]
+enabled = true
+iou_threshold = 0.25
+max_age = 1
+min_hits = 2
+max_tracks = 16
+
+[[cameras]]
+id = "tracked"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    assert!(config.tracking.enabled);
+    let detector = Arc::new(pharus::resolve_detector(&config.detector).unwrap());
+    let (publisher, receiver) = pharus::event_channel(512);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_consumer = Arc::clone(&seen);
+    let consumer = EventConsumer::spawn(receiver, move |event| {
+        seen_consumer.lock().unwrap().push(event);
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task = spawn_camera_with_options(
+        config.cameras[0].clone(),
+        detector,
+        config.output.clone(),
+        PipelineConfig::default(),
+        Duration::from_secs(15),
+        Arc::clone(&shutdown),
+        CameraRuntimeOptions {
+            stats_interval: Some(Duration::from_secs(60)),
+            events: Some(publisher),
+            metrics_enabled: false,
+            motion: config.motion.clone(),
+            tracking: config.tracking.clone(),
+        },
+    );
+    task.handle.join().unwrap();
+    consumer.stop();
+    let events = seen.lock().unwrap().clone();
+
+    let mut started_ids = HashSet::new();
+    let mut ended_ids = HashSet::new();
+    let mut max_id = 0u64;
+    let mut had_confirmed = false;
+    let mut track_event_count = 0usize;
+    for event in &events {
+        let DaemonEvent::TrackLifecycle { camera_id, event } = event else {
+            continue;
+        };
+        if camera_id != "tracked" {
+            continue;
+        }
+        track_event_count += 1;
+        if started_ids.insert(event.track_id) {
+            assert_eq!(
+                event.kind,
+                TrackEventKind::Started,
+                "track {event:?} did not start on its first event"
+            );
+            assert!(
+                event.track_id > max_id,
+                "track ids were not monotonic: {event:?}"
+            );
+            max_id = event.track_id;
+        } else {
+            assert!(
+                !ended_ids.contains(&event.track_id),
+                "track emitted an event after ending: {event:?}"
+            );
+        }
+        match event.kind {
+            TrackEventKind::Started => assert_eq!(event.state, TrackState::Tentative),
+            TrackEventKind::Updated => {}
+            TrackEventKind::Confirmed => {
+                had_confirmed = true;
+                assert_eq!(event.state, TrackState::Confirmed);
+            }
+            TrackEventKind::Lost => assert_eq!(event.state, TrackState::Lost),
+            TrackEventKind::Ended => {
+                assert_eq!(event.state, TrackState::Ended);
+                assert!(ended_ids.insert(event.track_id));
+            }
+        }
+    }
+    assert!(
+        track_event_count > 0,
+        "tracking emitted no lifecycle events: {events:?}"
+    );
+    assert!(had_confirmed, "no track was confirmed: {events:?}");
+    assert_eq!(
+        started_ids, ended_ids,
+        "started tracks were not all ended: {events:?}"
+    );
+
+    let final_stats = events
+        .iter()
+        .find_map(|event| match event {
+            DaemonEvent::StatsSummary {
+                camera_id,
+                stats,
+                final_update: true,
+            } if camera_id == "tracked" => Some(stats),
+            _ => None,
+        })
+        .expect("no final stats summary");
+    let tracking = final_stats.tracking.expect("no tracking stats");
+    assert_eq!(tracking.active, 0);
+    assert_eq!(tracking.started, started_ids.len() as u64);
+    assert_eq!(tracking.ended, ended_ids.len() as u64);
+    assert_eq!(tracking.started, tracking.ended);
+    assert!(final_stats.saved > 0, "tracking changed saved output");
+    assert!(
+        managed_sidecars(&output_root.join("tracked")).is_empty(),
+        "tracking enabled metadata sidecars when metadata was disabled"
+    );
+    assert!(!managed_jpegs(&output_root.join("tracked")).is_empty());
+}
+
+#[test]
+fn tracking_looping_file_resets_tracks_on_seek_with_monotonic_ids() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("looping-tracking.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let config_path = directory.path().join("looping-tracking.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-tracking-loop"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60
+
+[tracking]
+enabled = true
+iou_threshold = 0.25
+max_age = 5
+min_hits = 2
+max_tracks = 16
+
+[[cameras]]
+id = "looping"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+loop = true
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    let detector = Arc::new(pharus::resolve_detector(&config.detector).unwrap());
+    let (publisher, receiver) = pharus::event_channel(1024);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_consumer = Arc::clone(&seen);
+    let consumer = EventConsumer::spawn(receiver, move |event| {
+        seen_consumer.lock().unwrap().push(event);
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task = spawn_camera_with_options(
+        config.cameras[0].clone(),
+        detector,
+        config.output.clone(),
+        PipelineConfig::default(),
+        Duration::from_secs(15),
+        Arc::clone(&shutdown),
+        CameraRuntimeOptions {
+            stats_interval: Some(Duration::from_secs(60)),
+            events: Some(publisher),
+            metrics_enabled: false,
+            motion: config.motion.clone(),
+            tracking: config.tracking.clone(),
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut saw_reset_then_new_track = false;
+    while Instant::now() < deadline {
+        let mut max_ended_reset = 0u64;
+        let mut saw_reset = false;
+        for event in seen.lock().unwrap().iter() {
+            if let DaemonEvent::TrackLifecycle { camera_id, event } = event {
+                if camera_id != "looping" {
+                    continue;
+                }
+                if event.kind == TrackEventKind::Ended
+                    && event.reason == Some(TrackEndReason::Reset)
+                {
+                    saw_reset = true;
+                    max_ended_reset = max_ended_reset.max(event.track_id);
+                } else if saw_reset
+                    && event.kind == TrackEventKind::Started
+                    && event.track_id > max_ended_reset
+                {
+                    saw_reset_then_new_track = true;
+                }
+            }
+        }
+        if saw_reset_then_new_track {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+    task.handle.join().unwrap();
+    consumer.stop();
+    let events = seen.lock().unwrap().clone();
+    assert!(
+        saw_reset_then_new_track,
+        "looping seek did not end tracks and continue with new ids: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::Error { .. })),
+        "looping tracking camera emitted an error: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonEvent::StatsSummary { camera_id, stats, final_update: true }
+                if camera_id == "looping"
+                    && stats.tracking.is_some_and(|tracking| {
+                        tracking.active == 0 && tracking.started == tracking.ended
+                    })
+        )),
+        "no final tracking summary after loop shutdown: {events:?}"
+    );
+}
+
+#[test]
+fn tracking_with_motion_gated_static_clip_emits_no_track_events() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("static-tracking.webm");
+    make_pattern_video(&video, "black");
+    let output_root = directory.path().join("detections");
+    let config_path = directory.path().join("static-tracking.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-tracking-motion-static"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60
+
+[motion]
+enabled = true
+analysis_width = 32
+analysis_height = 24
+pixel_threshold = 10
+min_changed_ratio = 0.001
+hold_seconds = 0.0
+evaluation_interval_ms = 0
+
+[tracking]
+enabled = true
+iou_threshold = 0.25
+max_age = 1
+min_hits = 2
+max_tracks = 16
+
+[[cameras]]
+id = "static"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    let detector = Arc::new(pharus::resolve_detector(&config.detector).unwrap());
+    let (publisher, receiver) = pharus::event_channel(256);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_consumer = Arc::clone(&seen);
+    let consumer = EventConsumer::spawn(receiver, move |event| {
+        seen_consumer.lock().unwrap().push(event);
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task = spawn_camera_with_options(
+        config.cameras[0].clone(),
+        detector,
+        config.output.clone(),
+        PipelineConfig::default(),
+        Duration::from_secs(15),
+        Arc::clone(&shutdown),
+        CameraRuntimeOptions {
+            stats_interval: Some(Duration::from_secs(60)),
+            events: Some(publisher),
+            metrics_enabled: false,
+            motion: config.motion.clone(),
+            tracking: config.tracking.clone(),
+        },
+    );
+    task.handle.join().unwrap();
+    consumer.stop();
+    let events = seen.lock().unwrap().clone();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::TrackLifecycle { .. })),
+        "motion-gated static clip emitted track events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonEvent::StatsSummary { stats, final_update: true, .. }
+                if stats.saved == 0
+                    && stats.tracking.is_some_and(|tracking| {
+                        tracking.active == 0
+                            && tracking.started == 0
+                            && tracking.ended == 0
+                    })
+        )),
+        "no zero-track final summary: {events:?}"
     );
     assert!(managed_jpegs(&output_root.join("static")).is_empty());
 }
@@ -2696,6 +3441,7 @@ height = 240
             events: Some(publisher),
             metrics_enabled: false,
             motion: Default::default(),
+            tracking: Default::default(),
         },
     );
     task.handle.join().unwrap();

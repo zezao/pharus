@@ -123,6 +123,29 @@ pub fn render_pipeline_with_features_and_motion(
     index_enabled: bool,
     motion: &MotionConfig,
 ) -> Result<String> {
+    render_pipeline_with_features_and_motion_and_tracking(
+        detector,
+        camera,
+        output,
+        pipeline_config,
+        stats_enabled,
+        index_enabled,
+        motion,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_pipeline_with_features_and_motion_and_tracking(
+    detector: &ResolvedDetector,
+    camera: &CameraConfig,
+    output: &OutputSpec,
+    pipeline_config: &PipelineConfig,
+    stats_enabled: bool,
+    index_enabled: bool,
+    motion: &MotionConfig,
+    tracking_enabled: bool,
+) -> Result<String> {
     motion.validate()?;
     let uri = quote_gst(&camera.uri);
     let caps = quote_gst("video/x-raw");
@@ -134,7 +157,13 @@ pub fn render_pipeline_with_features_and_motion(
     let label_filter = !output.label_filter.is_empty();
     let stats_detections = stats_enabled && crate::metadata::supports_detection_decoder(detector);
     let index_detections = index_enabled && crate::metadata::supports_detection_decoder(detector);
-    let needs_detections = output.metadata || label_filter || stats_detections || index_detections;
+    let tracking_detections =
+        tracking_enabled && crate::metadata::supports_detection_decoder(detector);
+    let needs_detections = output.metadata
+        || label_filter
+        || stats_detections
+        || index_detections
+        || tracking_detections;
     let latency = if stats_enabled { " latency=1" } else { "" };
     let sink_name = if stats_enabled {
         " name=frame_sink"
@@ -1595,6 +1624,69 @@ mod tests {
         .unwrap();
         assert_eq!(stats_motion, stats_baseline);
         assert!(!stats_motion.contains("motiongate"));
+    }
+
+    #[test]
+    fn tracking_disabled_renders_existing_pipelines_unchanged_and_enabled_adds_only_the_appsink() {
+        let detector = detector("yolov5", None, false, None);
+        let baseline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
+        let disabled = render_pipeline_with_features_and_motion_and_tracking(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            false,
+            false,
+            &MotionConfig::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(disabled, baseline);
+
+        let tracking = render_pipeline_with_features_and_motion_and_tracking(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            false,
+            false,
+            &MotionConfig::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(tracking.matches("appsink name=metadata_sink").count(), 1);
+        assert!(!tracking.contains("post-messages"));
+        assert!(!tracking.contains("frame_pending"));
+        assert!(!tracking.contains("tensor_mux"));
+        assert!(tracking.contains("frame%08d.jpg"));
+        assert!(tracking.contains(" index=7"));
+        assert_ne!(tracking, baseline);
+    }
+
+    #[test]
+    fn tracking_with_motion_keeps_motiongate_score_gates_and_one_appsink() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
+        let motion = MotionConfig {
+            enabled: true,
+            ..MotionConfig::default()
+        };
+        let pipeline = render_pipeline_with_features_and_motion_and_tracking(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            false,
+            false,
+            &motion,
+            true,
+        )
+        .unwrap();
+        assert_eq!(pipeline.matches("motiongate name=motion_gate").count(), 1);
+        assert_eq!(pipeline.matches("appsink name=metadata_sink").count(), 1);
+        assert!(pipeline.contains("scoregate name=score_gate"));
+        assert!(pipeline.contains("tensor_mux name=mux"));
+        assert!(!pipeline.contains("post-messages"));
     }
 
     #[test]

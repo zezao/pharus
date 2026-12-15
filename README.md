@@ -44,8 +44,13 @@ with deep-link context, and latest saved-frame polling (not live video). Optiona
 GStreamer element compares downscaled RGB luma frames before `tensor_filter`
 and drops static frames so the detector is not invoked, while the raw/display
 path stays live. Motion gating is disabled by default and leaves existing
-pipelines, logs, and metrics unchanged. The CPU backend remains available, and
-the single-pipeline fallback remains documented.
+pipelines, logs, and metrics unchanged. Optional `[tracking] enabled = true`
+adds deterministic per-camera object tracking over the decoded detections:
+stable monotonic track IDs, tentative/confirmed/lost/ended lifecycle events on
+the existing bounded typed event stream, and additive tracking stats/log
+fields/Prometheus metrics. Tracking is disabled by default and leaves
+pipelines, output, sidecars, index, API, and UI unchanged. The CPU backend
+remains available, and the single-pipeline fallback remains documented.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -195,8 +200,29 @@ RTSP camera or video file
   enabled. Analysis is global to the daemon; very small objects below the
   analysis grid or low-contrast motion may not trigger, and lighting/scene
   changes do. See [ADR 0016](docs/adr/0016-motion-gating.md).
+- Optional object tracking: set `[tracking] enabled = true` (default `false`)
+  to correlate decoded detections over time per camera. The dependency-free
+  Rust tracker uses deterministic greedy one-to-one matching by class ID and
+  normalized box IoU (`iou_threshold = 0.3`), requires `min_hits = 2` matched
+  detection frames to confirm a track, tolerates `max_age = 5` consecutive
+  missed detection frames before ending it, and bounds active tracks with
+  `max_tracks = 64` (unmatched detections at the cap increment `dropped`).
+  Tracks have stable monotonic IDs across pipeline restarts/loop seeks and
+  emit ordered `TrackLifecycle` typed events (`Started`, `Updated`,
+  `Confirmed`, `Lost`, `Ended` with timeout/unconfirmed/reset/stopped reasons)
+  carrying the latest and highest-score (best) detections. Tracking enables
+  the detection `appsink`/collector even when metadata, filters, stats, and
+  indexing are off, and unsupported detector decoder modes fail at startup.
+  Aging is measured in processed detection frames, so motion-gated skipped
+  frames do not cause false endings; a static period can keep a track active
+  until the next detection frame or stop. Additive stats fields
+  (`tracking_active`, `tracking_started`, `tracking_ended`, `tracking_dropped`)
+  and `pharus_camera_tracks_*` Prometheus series appear only when tracking is
+  enabled. Sidecars, SQLite index schema/rows, API, and UI are unchanged, and
+  disabled tracking leaves existing pipelines/logs/metrics/events unchanged.
+  See [ADR 0017](docs/adr/0017-object-tracking.md).
 - Typed daemon events (camera lifecycle, saved/rejected frames, detections,
-  stats updates/summaries, and errors) are published through a bounded
+  stats updates/summaries, track lifecycle, and errors) are published through a bounded
   non-blocking `std::sync::mpsc::sync_channel` (`src/events.rs`). Producers use
   `try_send`; a full queue or disconnected consumer increments explicit drop
   counters instead of blocking or growing without bound. A consumer thread
@@ -336,8 +362,8 @@ flowchart LR
 
     RAWTEE -.->|"raw_frames = true"| RAWSAVE["queue (leaky) -> videorate name=save_rate_raw<br/>-> tensor_converter<br/>raw frame tensor"]
 
-    DETTEE -.->|"optional detection branch"| APPSINK["queue (leaky) -> appsink name=metadata_sink<br/>Rust tensor decode and PTS queue"]
-    APPSINK -.-> META["metrics detection counts, metadata,<br/>label-filter decisions, index detections"]
+    DETTEE -.->|"optional detection branch<br/>(metadata, filters, stats, index, tracking)"| APPSINK["queue (leaky) -> appsink name=metadata_sink<br/>Rust tensor decode and PTS queue"]
+    APPSINK -.-> META["metrics detection counts, metadata,<br/>label-filter decisions, index detections,<br/>optional tracker lifecycle events"]
 
     ANNTO --> PAIR["save score gate + tensor pairing<br/>motion on: tensor_mux + optional scoregate<br/>motion off: native tensor_if/tensor_demux or direct save"]
     DETTEE -->|"detector tensors"| PAIR
@@ -478,6 +504,7 @@ src/
   metadata.rs     # optional sidecar decoding, label filters, PTS pairing, JSON writing
   stats.rs        # per-camera counters, snapshots, restart deltas, log formatting
   events.rs       # typed daemon events, bounded non-blocking channel, consumer
+  tracking.rs     # deterministic per-camera IoU object tracker and lifecycle types
   metrics.rs      # Prometheus text formatting, metrics store, HTTP endpoint
   index.rs        # optional SQLite index, event forwarding, bounded writer, read-only queries
   api.rs          # optional read-only JSON/image/UI HTTP API over the SQLite index
@@ -556,6 +583,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0014: Embedded Read-Only Web UI](docs/adr/0014-web-ui.md)
 - [ADR 0015: API/UI Follow-ups, Range Responses, and the Reverse-Proxy Boundary](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md)
 - [ADR 0016: Optional Motion Gating](docs/adr/0016-motion-gating.md)
+- [ADR 0017: Object Tracking and Object Lifecycle](docs/adr/0017-object-tracking.md)
 - [Deployment Behind a Trusted Reverse Proxy](docs/deployment.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
@@ -592,6 +620,19 @@ Package names and versions are in the [setup guide](docs/setup.md).
   save paths replace NNStreamer `tensor_if`/`tensor_demux` with built-in
   `scoregate`/`tensor_mux` pairing to stay live when no detection frames are
   produced. See [ADR 0016](docs/adr/0016-motion-gating.md).
+- Object tracking is opt-in and global to the daemon (`[tracking] enabled =
+  true`). It is a deterministic IoU-only tracker with no velocity prediction or
+  appearance model: fast motion below `iou_threshold` starts a new track,
+  same-class crossing/full-overlap boxes can swap IDs, and duplicate
+  overlapping detections are not merged (extras create tracks or count as
+  `dropped` at `max_tracks`). Aging uses processed detection frames, so a
+  motion-gated static period can keep a lost track active until a later
+  detection frame or pipeline stop. Track IDs and lifecycle history are not
+  persisted across daemon restarts, but IDs stay monotonic across pipeline
+  restarts and loop seeks within a supervisor. Lifecycle events use the
+  existing bounded best-effort event channel; sidecars, the SQLite index,
+  API, and UI are unchanged. Per-camera overrides are not implemented. See
+  [ADR 0017](docs/adr/0017-object-tracking.md).
 - The tiled display needs the `inter` plugin from
   `gstreamer1.0-plugins-bad`. If it is missing, Pharus logs a warning and falls
   back to per-camera windows. `ximagesink` is the working WSLg sink;
@@ -711,7 +752,8 @@ Without limits, watch the disk and delete old folders by hand.
    sorting, and image range follow-ups, and the embedded read-only web UI
    (E4: `/ui`, `/cameras`, `/labels`, deep-link result-set context) are
    implemented without changing the media pipelines. Optional motion gating
-   (C2) is implemented additively for motion-enabled pipelines. Future application clients
+   (C2) and object tracking/lifecycle events (C3) are implemented additively.
+   Future application clients
    (E2 MQTT) can consume the typed event stream and index API; remain mindful
    of the loopback/no-built-in-TLS/no-auth boundary (use
    [docs/deployment.md](docs/deployment.md) for a trusted proxy), revisit

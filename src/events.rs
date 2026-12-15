@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::metadata::Detection;
 use crate::stats::CameraStats;
+use crate::tracking::TrackEvent;
 
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
@@ -67,6 +68,10 @@ pub enum DaemonEvent {
         camera_id: String,
         stats: CameraStats,
         final_update: bool,
+    },
+    TrackLifecycle {
+        camera_id: String,
+        event: TrackEvent,
     },
 }
 
@@ -305,6 +310,39 @@ mod tests {
                 camera_id: "cam0".to_string(),
                 stats: CameraStats::default(),
                 final_update: true,
+            },
+            DaemonEvent::TrackLifecycle {
+                camera_id: "cam0".to_string(),
+                event: TrackEvent {
+                    track_id: 1,
+                    kind: crate::tracking::TrackEventKind::Started,
+                    state: crate::tracking::TrackState::Tentative,
+                    pts_ns: 100,
+                    label: "person".to_string(),
+                    class_id: 0,
+                    hits: 1,
+                    missed: 0,
+                    detection: None,
+                    best_detection: crate::metadata::Detection {
+                        label: "person".to_string(),
+                        class_id: 0,
+                        score: 0.9,
+                        box_: crate::metadata::BoxMetadata {
+                            x: 0,
+                            y: 0,
+                            width: 10,
+                            height: 10,
+                        },
+                        normalized_box: crate::metadata::NormalizedBox {
+                            xmin: 0.0,
+                            ymin: 0.0,
+                            xmax: 0.1,
+                            ymax: 0.1,
+                        },
+                    },
+                    best_pts_ns: 100,
+                    reason: None,
+                },
             },
         ];
         assert_ne!(events[0], events[1]);

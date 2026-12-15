@@ -53,6 +53,9 @@ fn main() -> Result<()> {
     if config.index.enabled {
         pharus::validate_index_detector(&detector)?;
     }
+    if config.tracking.enabled {
+        pharus::validate_tracking_detector(&detector)?;
+    }
     pharus::LabelFilter::resolve(&detector, &config.output.label_filter)?;
     fs::create_dir_all(&config.output.root)
         .with_context(|| format!("cannot create {}", config.output.root.display()))?;
@@ -155,6 +158,7 @@ fn main() -> Result<()> {
                 events: Some(events.clone()),
                 metrics_enabled: config.metrics.enabled,
                 motion: config.motion.clone(),
+                tracking: config.tracking.clone(),
             },
             config.index.enabled,
         ));

@@ -377,6 +377,66 @@ metrics endpoint adds `pharus_camera_motion_evaluated_total`,
 omitted when no motion gate is present. On a static source, `motion_triggered=0`
 and `latency_ms=n/a` show that the detector was not invoked.
 
+#### Optional object tracking (C3)
+
+Object tracking correlates decoded detections over time per camera into stable
+monotonic track IDs and lifecycle events. It is disabled by default; add an
+opt-in `[tracking]` table with `enabled = true`:
+
+```toml
+[tracking]
+enabled = false               # default false; disabled pipelines/output are unchanged
+iou_threshold = 0.3           # match when normalized box IoU >= threshold, (0, 1]
+max_age = 5                   # consecutive missed detection frames tolerated (0..=1000)
+min_hits = 2                  # matched detection frames required to confirm (1..=1000)
+max_tracks = 64               # bounded active tracks per camera (1..=1024)
+```
+
+The tracker is a small dependency-free Rust online tracker in `src/tracking.rs`.
+For each processed detection frame it builds candidate pairs between active
+tracks and detections with the same `class_id` whose normalized box IoU is at
+least `iou_threshold`, sorts deterministically by descending IoU, score, track
+ID, and detection index, and greedily assigns one-to-one matches. New unmatched
+detections start tentative tracks (subject to `max_tracks`) with the next
+monotonic ID; when the cap is reached they are counted as `dropped` without
+events. Matched tracks keep the highest-score (best) detection and its PTS.
+Tracks move through `tentative`, `confirmed`, `lost`, and `ended` states and
+emit ordered typed `TrackLifecycle` events (`Started`, `Updated`, `Confirmed`,
+`Lost`, `Ended` with `Timeout`, `Unconfirmed`, `Reset`, or `Stopped` reasons)
+on the existing bounded non-blocking event channel. Class changes start a new
+track; label text is refreshed from the latest matched detection; duplicate
+overlapping same-class detections are not merged.
+
+Tracking reuses the C1 `appsink`/`MetadataCollector` decoder path and enables
+that branch even when metadata, label filters, stats, and indexing are off.
+The detector must use a supported Rust decoder mode (`mobilenet-ssd-postprocess`,
+`yolov5`, `yolov8`, or `yolov10`); unsupported modes fail clearly at startup.
+Tracking does not change saved frames, names, sidecars, raw pairing, label
+filters, cooldowns, caps, retention, stats cadence, SQLite index rows, API
+responses, or the web UI. Disabled tracking leaves all existing behavior
+unchanged.
+
+Track aging uses processed detection frames, not wall-clock time: empty
+detection frames count as missed, while motion-gated skipped frames produce no
+detector buffers and therefore never age or end tracks. A long static period
+can keep a lost track active until the next detection frame or pipeline stop.
+Pipeline loop seeks, restarts, EOS/shutdown, and PTS rewinds end active tracks
+deterministically (`Reset`/`Stopped`) while preserving monotonic IDs and
+cumulative counts across restarts within a supervisor. A daemon restart starts
+IDs from 1 again.
+
+When tracking is enabled, stats lines append
+`tracking_active=N tracking_started=N tracking_ended=N tracking_dropped=N`,
+and the optional metrics endpoint adds `pharus_camera_tracks_active` plus
+`pharus_camera_tracks_started_total`, `pharus_camera_tracks_ended_total`, and
+`pharus_camera_tracks_dropped_total` for those cameras. The fields/series are
+omitted when tracking is disabled. See
+[ADR 0017](adr/0017-object-tracking.md) for the algorithm, lifecycle ordering,
+motion-gating interaction, and limitations (IoU-only ID swaps, duplicates,
+global config, and no persisted track history). Tracking stays on the existing
+event/stats/metrics boundary; sidecars, index, API, and UI schemas are
+unchanged.
+
 Add the statistics interval to the supervision table:
 
 ```toml
@@ -738,7 +798,12 @@ the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
 Motion-gating unit tests cover diff decisions/config, render tests cover
 pipeline placement and disabled byte-for-byte behavior, and CPU integration
 tests cover static-vs-moving synthetic clips, display/raw liveness, stats, and
-events; they use the same CPU-model/NNStreamer skip guards.
+events; they use the same CPU-model/NNStreamer skip guards. Object-tracking
+unit tests cover matching, IoU thresholds, duplicates/crossing, lifecycle and
+timeout, capacity, gaps, and resets; a synthetic tensor-fed collector test
+covers ordered lifecycle events without model/video/NNStreamer assets, and CPU
+supervisor tests cover disabled tracking, ordered events/stats, loop seeks,
+and a motion-gated static clip with the same skip guards.
 The NNStreamer USB tests skip cleanly when no Coral is present. Statistics,
 events, metrics, SQLite index, HTTP query API, and embedded web UI integration
 tests use the same CPU model and NNStreamer skip guards; unit tests for config,
@@ -799,6 +864,15 @@ Coral tests stay disabled in CI.
   `latency_ms=n/a` means the detector was skipped; startup failure mentioning
   the built-in motion gating element means registration failed. See
   [ADR 0016](adr/0016-motion-gating.md).
+- **Tracking emits no events or startup rejects the decoder.** Check
+  `[tracking] enabled = true`, the validation bounds (`iou_threshold` in
+  `(0, 1]`, `max_age` 0..=1000, `min_hits` 1..=1000, `max_tracks` 1..=1024),
+  and that the detector uses a Rust-supported decoder mode. Lower
+  `iou_threshold` for fast motion or reduce `min_hits` if frames are
+  sparse; `tracking_dropped > 0` means unmatched detections exceeded
+  `max_tracks`. Tracks can stay active through motion-gated idle periods by
+  design because aging counts detection frames. Track IDs and history are not
+  persisted across daemon restarts. See [ADR 0017](adr/0017-object-tracking.md).
 - **No statistics logs appear.** Check `[supervision]
   stats_interval_seconds`; 0 disables them, and the default 60 seconds still
   logs a final line when a short run stops. Stats are written to stderr with the

@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use crate::tracking::TrackingTotals;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DetectionTotals {
     pub frames: u64,
@@ -24,6 +26,7 @@ pub struct StatsSample {
     pub handler_rejected: u64,
     pub detections: Option<DetectionTotals>,
     pub motion: Option<MotionTotals>,
+    pub tracking: Option<TrackingTotals>,
     pub latency_us: Option<i32>,
     pub queue_max: u64,
     pub use_handler_saved: bool,
@@ -42,6 +45,7 @@ pub struct CameraStats {
     pub queue_max: u64,
     pub pruned: u64,
     pub motion: Option<MotionTotals>,
+    pub tracking: Option<TrackingTotals>,
 }
 
 impl CameraStats {
@@ -83,6 +87,13 @@ impl CameraStats {
                 line,
                 " motion_evaluated={} motion_triggered={} motion_skipped={}",
                 motion.evaluated, motion.triggered, motion.skipped
+            );
+        }
+        if let Some(tracking) = self.tracking {
+            let _ = write!(
+                line,
+                " tracking_active={} tracking_started={} tracking_ended={} tracking_dropped={}",
+                tracking.active, tracking.started, tracking.ended, tracking.dropped
             );
         }
         line
@@ -139,6 +150,9 @@ impl StatsTracker {
             total.triggered += triggered;
             total.skipped += skipped;
         }
+        if let Some(tracking) = sample.tracking {
+            self.totals.tracking = Some(tracking);
+        }
         match sample.latency_us {
             Some(us) if us > 0 => {
                 self.totals.latency_ms = Some(f64::from(us) / 1000.0);
@@ -188,6 +202,7 @@ mod tests {
             queue_max: 4,
             pruned: 3,
             motion: None,
+            tracking: None,
         };
         assert_eq!(stats.dropped(), 93);
         assert_eq!(
@@ -395,6 +410,44 @@ mod tests {
                 skipped: 9,
             })
         );
+    }
+
+    #[test]
+    fn tracking_totals_are_additive_in_logs_and_preserved_across_restarts() {
+        let tracking = TrackingTotals {
+            active: 2,
+            started: 5,
+            ended: 3,
+            dropped: 1,
+        };
+        let stats = CameraStats {
+            tracking: Some(tracking),
+            ..CameraStats::default()
+        };
+        assert!(
+            stats.format_log("cam0").ends_with(
+                " tracking_active=2 tracking_started=5 tracking_ended=3 tracking_dropped=1"
+            ),
+            "{}",
+            stats.format_log("cam0")
+        );
+
+        let mut tracker = StatsTracker::new();
+        tracker.observe(&StatsSample {
+            tracking: Some(TrackingTotals {
+                active: 1,
+                started: 2,
+                ended: 1,
+                dropped: 0,
+            }),
+            ..StatsSample::default()
+        });
+        tracker.observe(&StatsSample {
+            tracking: Some(tracking),
+            ..StatsSample::default()
+        });
+        tracker.begin_pipeline();
+        assert_eq!(tracker.totals().tracking, Some(tracking));
     }
 
     #[test]

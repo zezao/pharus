@@ -12,21 +12,22 @@ use gstreamer::prelude::*;
 
 use crate::config::{
     CameraConfig, DisplayMode, MotionConfig, NamingMode, OutputConfig, PipelineConfig,
-    DEFAULT_STATS_INTERVAL_SECONDS,
+    TrackingConfig, DEFAULT_STATS_INTERVAL_SECONDS,
 };
 use crate::events::{CameraState, DaemonEvent, EventPublisher, FrameRejectReason};
 use crate::metadata::{
-    supports_detection_decoder, write_metadata_sidecar, Detection, FrameMetadata, LabelFilter,
-    MetadataCollector,
+    supports_detection_decoder, validate_tracking_detector, write_metadata_sidecar, Detection,
+    FrameMetadata, LabelFilter, MetadataCollector,
 };
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
     next_free_index, prune_camera_dir_collect, remove_pending_frames, rename_to_counter,
     rename_to_counter_pair, rename_to_timestamped, rename_to_timestamped_pair,
-    render_pipeline_with_features_and_motion, saved_frame, unix_time_ns, DisplayTarget, OutputSpec,
-    PipelineRunner,
+    render_pipeline_with_features_and_motion_and_tracking, saved_frame, unix_time_ns,
+    DisplayTarget, OutputSpec, PipelineRunner,
 };
 use crate::stats::{CameraStats, MotionTotals, StatsSample, StatsTracker};
+use crate::tracking::{ObjectTracker, TrackEndReason};
 
 const MAX_PENDING_PAIRS: usize = 256;
 
@@ -49,6 +50,7 @@ pub struct CameraRuntimeOptions {
     pub events: Option<EventPublisher>,
     pub metrics_enabled: bool,
     pub motion: MotionConfig,
+    pub tracking: TrackingConfig,
 }
 
 pub fn spawn_camera(
@@ -91,6 +93,7 @@ pub fn spawn_camera_with_stats(
             events: None,
             metrics_enabled: false,
             motion: MotionConfig::default(),
+            tracking: TrackingConfig::default(),
         },
     )
 }
@@ -184,6 +187,19 @@ fn run_camera(
     let stats_detector_supported = supports_detection_decoder(detector);
     let mut stats = StatsTracker::new();
     let label_filter = LabelFilter::resolve(detector, &output.label_filter)?;
+    let tracking_enabled = options.tracking.enabled;
+    if tracking_enabled {
+        validate_tracking_detector(detector)?;
+    }
+    let mut tracker = if tracking_enabled {
+        Some(
+            ObjectTracker::new(options.tracking.clone()).with_context(|| {
+                format!("cannot initialize object tracking for camera {}", camera.id)
+            })?,
+        )
+    } else {
+        None
+    };
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -237,7 +253,7 @@ fn run_camera(
             label_filter: output.label_filter.clone(),
             raw_frames: output.raw_frames,
         };
-        let description = render_pipeline_with_features_and_motion(
+        let description = render_pipeline_with_features_and_motion_and_tracking(
             detector,
             camera,
             &output_spec,
@@ -245,6 +261,7 @@ fn run_camera(
             collect_stats,
             index_enabled,
             &options.motion,
+            tracking_enabled,
         )?;
 
         match output.naming {
@@ -292,7 +309,8 @@ fn run_camera(
             }
         };
 
-        let needs_detections = output.metadata || label_filter.is_some() || index_enabled;
+        let needs_detections =
+            output.metadata || label_filter.is_some() || index_enabled || tracking_enabled;
         let collect_detections = needs_detections || (collect_stats && stats_detector_supported);
         let mut metadata = if collect_detections {
             match MetadataCollector::new(&runner, detector, camera) {
@@ -310,6 +328,12 @@ fn run_camera(
                             format!("cannot prepare index collector for camera {}", camera.id)
                         });
                     }
+                    if tracking_enabled {
+                        runner.stop();
+                        return Err(error).with_context(|| {
+                            format!("cannot prepare tracker for camera {}", camera.id)
+                        });
+                    }
                     eprintln!(
                         "pharus[{}]: cannot prepare metadata collector: {error:#}",
                         camera.id
@@ -320,6 +344,11 @@ fn run_camera(
         } else {
             None
         };
+        if let Some(collector) = metadata.as_mut() {
+            if let Some(active_tracker) = tracker.take() {
+                collector.attach_tracking(active_tracker, options.events.clone());
+            }
+        }
 
         stats.begin_pipeline();
         if let Err(error) = runner.play() {
@@ -338,6 +367,9 @@ fn run_camera(
                 CameraState::Restarting,
                 Some(format!("cannot start pipeline: {message}")),
             );
+            if let Some(collector) = metadata.as_mut() {
+                tracker = collector.take_tracker();
+            }
             runner.stop();
             if sleep_backoff(&mut backoff, shutdown) {
                 emit_camera_state(
@@ -386,6 +418,16 @@ fn run_camera(
         }
         runner.stop();
         drain_saved_frames(&runner, &mut handler, metadata.as_mut());
+        if let Some(collector) = metadata.as_mut() {
+            collector.drain_available();
+        }
+        let end_reason = match &reason {
+            StopReason::Eos | StopReason::Shutdown => TrackEndReason::Stopped,
+            StopReason::Stalled | StopReason::Error(_) => TrackEndReason::Reset,
+        };
+        if let Some(collector) = metadata.as_mut() {
+            collector.finish_tracking(end_reason);
+        }
         let pruned = prune_frames_best_effort(camera, &camera_dir, output, events, index_enabled);
         stats.record_pruned(pruned);
         if collect_stats {
@@ -395,6 +437,9 @@ fn run_camera(
                 eprintln!("{}", stats.totals().format_log(&camera.id));
             }
             publish_stats_summary(events, &camera.id, stats.totals(), true);
+        }
+        if let Some(collector) = metadata.as_mut() {
+            tracker = collector.take_tracker();
         }
         let reason_text = reason.describe();
         match &reason {
@@ -846,6 +891,7 @@ fn stream_until_stopped(
                             return StopReason::Error(format!("{error:#}"));
                         }
                         if let Some(collector) = metadata.as_mut() {
+                            collector.finish_tracking(TrackEndReason::Reset);
                             collector.clear();
                         }
                         handler.reset_pending();
@@ -1004,6 +1050,9 @@ fn collect_stats_sample(
     }
     if let Some(collector) = metadata {
         sample.detections = Some(collector.totals());
+        if let Some(tracking) = collector.tracking_totals() {
+            sample.tracking = Some(tracking);
+        }
     }
     if let Some(gate) = pipeline.by_name("motion_gate") {
         sample.motion = Some(MotionTotals {

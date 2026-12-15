@@ -257,6 +257,75 @@ fn default_motion_evaluation_interval_ms() -> u64 {
     DEFAULT_MOTION_EVALUATION_INTERVAL_MS
 }
 
+pub const DEFAULT_TRACKING_IOU_THRESHOLD: f64 = 0.3;
+pub const DEFAULT_TRACKING_MAX_AGE: u32 = 5;
+pub const DEFAULT_TRACKING_MIN_HITS: u32 = 2;
+pub const DEFAULT_TRACKING_MAX_TRACKS: usize = 64;
+pub const MAX_TRACKING_MAX_AGE: u32 = 1000;
+pub const MAX_TRACKING_MIN_HITS: u32 = 1000;
+pub const MAX_TRACKING_MAX_TRACKS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TrackingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_tracking_iou_threshold")]
+    pub iou_threshold: f64,
+    #[serde(default = "default_tracking_max_age")]
+    pub max_age: u32,
+    #[serde(default = "default_tracking_min_hits")]
+    pub min_hits: u32,
+    #[serde(default = "default_tracking_max_tracks")]
+    pub max_tracks: usize,
+}
+
+impl Default for TrackingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            iou_threshold: default_tracking_iou_threshold(),
+            max_age: default_tracking_max_age(),
+            min_hits: default_tracking_min_hits(),
+            max_tracks: default_tracking_max_tracks(),
+        }
+    }
+}
+
+impl TrackingConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.iou_threshold.is_finite() || self.iou_threshold <= 0.0 || self.iou_threshold > 1.0
+        {
+            bail!("tracking.iou_threshold must be in (0, 1]");
+        }
+        if self.max_age > MAX_TRACKING_MAX_AGE {
+            bail!("tracking.max_age must be between 0 and {MAX_TRACKING_MAX_AGE}");
+        }
+        if self.min_hits == 0 || self.min_hits > MAX_TRACKING_MIN_HITS {
+            bail!("tracking.min_hits must be between 1 and {MAX_TRACKING_MIN_HITS}");
+        }
+        if self.max_tracks == 0 || self.max_tracks > MAX_TRACKING_MAX_TRACKS {
+            bail!("tracking.max_tracks must be between 1 and {MAX_TRACKING_MAX_TRACKS}");
+        }
+        Ok(())
+    }
+}
+
+fn default_tracking_iou_threshold() -> f64 {
+    DEFAULT_TRACKING_IOU_THRESHOLD
+}
+
+fn default_tracking_max_age() -> u32 {
+    DEFAULT_TRACKING_MAX_AGE
+}
+
+fn default_tracking_min_hits() -> u32 {
+    DEFAULT_TRACKING_MIN_HITS
+}
+
+fn default_tracking_max_tracks() -> usize {
+    DEFAULT_TRACKING_MAX_TRACKS
+}
+
 pub const DEFAULT_STATS_INTERVAL_SECONDS: u64 = 60;
 pub const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9100";
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -512,6 +581,8 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default)]
     pub motion: MotionConfig,
+    #[serde(default)]
+    pub tracking: TrackingConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -532,6 +603,7 @@ impl Config {
         self.index.validate()?;
         self.api.validate()?;
         self.motion.validate()?;
+        self.tracking.validate()?;
         if self.api.enabled && !self.index.enabled {
             bail!(
                 "api.enabled requires index.enabled = true so the API has a SQLite index to query"
@@ -1047,6 +1119,66 @@ mod tests {
     }
 
     #[test]
+    fn tracking_defaults_to_disabled_with_bounded_matching_settings() {
+        let tracking = TrackingConfig::default();
+        assert!(!tracking.enabled);
+        assert_eq!(tracking.iou_threshold, DEFAULT_TRACKING_IOU_THRESHOLD);
+        assert_eq!(tracking.max_age, DEFAULT_TRACKING_MAX_AGE);
+        assert_eq!(tracking.min_hits, DEFAULT_TRACKING_MIN_HITS);
+        assert_eq!(tracking.max_tracks, DEFAULT_TRACKING_MAX_TRACKS);
+        tracking.validate().unwrap();
+
+        let parsed: TrackingConfig = toml::from_str("").unwrap();
+        assert_eq!(parsed, tracking);
+    }
+
+    #[test]
+    fn tracking_config_parses_and_validates_ranges_and_types() {
+        let custom: TrackingConfig = toml::from_str(
+            "enabled = true\n\
+             iou_threshold = 0.5\n\
+             max_age = 10\n\
+             min_hits = 3\n\
+             max_tracks = 32\n",
+        )
+        .unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.iou_threshold, 0.5);
+        assert_eq!(custom.max_age, 10);
+        assert_eq!(custom.min_hits, 3);
+        assert_eq!(custom.max_tracks, 32);
+        custom.validate().unwrap();
+
+        for invalid in [
+            "iou_threshold = 0.0\n",
+            "iou_threshold = -0.1\n",
+            "iou_threshold = 1.1\n",
+            "iou_threshold = nan\n",
+            "max_age = 1001\n",
+            "min_hits = 0\n",
+            "min_hits = 1001\n",
+            "max_tracks = 0\n",
+            "max_tracks = 1025\n",
+        ] {
+            let config: TrackingConfig = toml::from_str(invalid)
+                .unwrap_or_else(|error| panic!("cannot parse {invalid:?}: {error}"));
+            assert!(
+                config.validate().is_err(),
+                "{invalid:?} unexpectedly validated"
+            );
+        }
+
+        let zero_age: TrackingConfig = toml::from_str("max_age = 0\n").unwrap();
+        assert_eq!(zero_age.max_age, 0);
+        zero_age.validate().unwrap();
+
+        let bad_type: Result<TrackingConfig, _> = toml::from_str("enabled = \"yes\"\n");
+        assert!(bad_type.is_err());
+        let negative: Result<TrackingConfig, _> = toml::from_str("max_age = -1\n");
+        assert!(negative.is_err());
+    }
+
+    #[test]
     fn full_config_without_index_or_metrics_uses_defaults_and_validates_sections() {
         let directory = tempfile::tempdir().unwrap();
         let model = directory.path().join("model.tflite");
@@ -1095,6 +1227,8 @@ height = 240
         assert!(!config.api.serve_ui);
         assert!(!config.motion.enabled);
         assert_eq!(config.motion, MotionConfig::default());
+        assert!(!config.tracking.enabled);
+        assert_eq!(config.tracking, TrackingConfig::default());
         config.validate().unwrap();
 
         let motion_enabled: Config = toml::from_str(&base(
@@ -1108,6 +1242,22 @@ height = 240
         let bad_motion: Config =
             toml::from_str(&base("[motion]\nenabled = true\npixel_threshold = 300\n")).unwrap();
         assert!(bad_motion.validate().is_err());
+
+        let tracking_enabled: Config = toml::from_str(&base(
+            "[tracking]\nenabled = true\niou_threshold = 0.4\nmax_age = 7\n\
+             min_hits = 2\nmax_tracks = 16\n",
+        ))
+        .unwrap();
+        assert!(tracking_enabled.tracking.enabled);
+        assert_eq!(tracking_enabled.tracking.iou_threshold, 0.4);
+        assert_eq!(tracking_enabled.tracking.max_age, 7);
+        assert_eq!(tracking_enabled.tracking.min_hits, 2);
+        assert_eq!(tracking_enabled.tracking.max_tracks, 16);
+        tracking_enabled.validate().unwrap();
+
+        let bad_tracking: Config =
+            toml::from_str(&base("[tracking]\nenabled = true\niou_threshold = 2.0\n")).unwrap();
+        assert!(bad_tracking.validate().is_err());
 
         let indexed: Config = toml::from_str(&base(
             "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n",
@@ -1227,6 +1377,8 @@ height = 240
             assert!(!config.index.enabled, "{name}");
             assert!(!config.motion.enabled, "{name}");
             assert_eq!(config.motion, MotionConfig::default(), "{name}");
+            assert!(!config.tracking.enabled, "{name}");
+            assert_eq!(config.tracking, TrackingConfig::default(), "{name}");
             config.validate().unwrap();
         }
     }

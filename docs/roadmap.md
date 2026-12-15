@@ -17,8 +17,9 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
    events (B3), the Prometheus metrics endpoint (B4), the SQLite index (E1),
    the read-only HTTP query API (E3) with image serving, API metrics, cursor
    pagination, filtered totals, sorting, and image range requests, the
-   embedded read-only web UI (E4) with deep-link result-set context, and
-   optional motion gating (C2) are done.
+   embedded read-only web UI (E4) with deep-link result-set context,
+   optional motion gating (C2), and optional object tracking with lifecycle
+   events (C3) are done.
 4. Recording (D1) and the remaining detection/application features (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -50,7 +51,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 |---|---|---|---|
 | C1 | Detection decoding in Rust (structured detections) | **Done:** `src/metadata.rs` decodes SSD four-tensor output plus YOLOv5/v8/v10 tensors from an `appsink` branch when `output.metadata = true` or `output.label_filter` is set; unit-tested | Supervisor-owned appsink with no streaming-thread callbacks; static tensor memories or flexible `GstTensorMetaInfo` headers copied into Rust `Vec<f32>`. Prerequisite for most of B and C |
 | C2 | Motion gating (run the detector only when something moves) | **Done, optional:** `[motion] enabled = false` by default | A built-in Rust GStreamer `motiongate` element on the detect branch before `tensor_filter` compares downscaled RGB luma frames (`analysis_width`/`analysis_height`, `pixel_threshold`, `min_changed_ratio`, `hold_seconds`, `evaluation_interval_ms`). Static frames are dropped before tensor conversion/inference, the raw/display path stays live, and motion-enabled save paths use a built-in score gate/mux pairing that avoids NNStreamer stall/EOS issues on zero detection buffers. Disabled pipelines are unchanged; additive motion stats/log fields/metrics report evaluated/triggered/skipped frames. See [ADR 0016](adr/0016-motion-gating.md) |
-| C3 | Object tracking and object lifecycle | Needs C1 | Rust, or a native tracker if one fits |
+| C3 | Object tracking and object lifecycle | **Done, optional:** `[tracking] enabled = false` by default; `iou_threshold = 0.3`, `max_age = 5`, `min_hits = 2`, `max_tracks = 64` | Deterministic Rust IoU tracker in `src/tracking.rs` fed by the C1 detection decoder/appsink (enabled even when metadata/filters/stats/index are off). Tracks per camera with monotonic IDs, tentative/confirmed/lost/ended states, best-detection tracking, deterministic greedy one-to-one matching by class/IoU, bounded capacity with dropped counts, and detection-frame aging so motion-gated skipped frames do not cause false endings. Emits ordered `DaemonEvent::TrackLifecycle` events through the existing bounded non-blocking channel plus additive stats/log fields (`tracking_active/started/ended/dropped`) and `pharus_camera_tracks_*` Prometheus series. Sidecars, index, API, and UI are unchanged; disabled tracking leaves existing behavior unchanged. See [ADR 0017](adr/0017-object-tracking.md) |
 | C4 | Zones, masks, object filters | Needs C1 | Rust, applied to the decoded boxes |
 | C5 | Review items and events (an "event" with a start, an end, and best frame) | Needs C3 | Application layer |
 | C6 | Face recognition, license plate recognition, semantic search | Far beyond Phase 1 | Separate models and enrichment steps |

@@ -11,9 +11,11 @@ use gstreamer_app::AppSink;
 use serde::Serialize;
 
 use crate::config::CameraConfig;
+use crate::events::{DaemonEvent, EventPublisher};
 use crate::model::ResolvedDetector;
 use crate::pipeline::{format_utc_timestamp, metadata_sidecar_path, unix_time_ns, PipelineRunner};
 use crate::stats::DetectionTotals;
+use crate::tracking::{ObjectTracker, TrackEndReason, TrackEvent, TrackingTotals};
 
 const MAX_QUEUED_FRAMES: usize = 256;
 
@@ -220,6 +222,10 @@ pub fn validate_label_filter_detector(detector: &ResolvedDetector) -> Result<()>
 
 pub fn validate_index_detector(detector: &ResolvedDetector) -> Result<()> {
     validate_detector_decoder_for(detector, "index.enabled")
+}
+
+pub fn validate_tracking_detector(detector: &ResolvedDetector) -> Result<()> {
+    validate_detector_decoder_for(detector, "tracking.enabled")
 }
 
 #[derive(Debug, Clone)]
@@ -738,6 +744,8 @@ pub struct MetadataCollector {
     decode_failed: bool,
     decoded_frames: u64,
     total_detections: u64,
+    tracker: Option<ObjectTracker>,
+    events: Option<EventPublisher>,
 }
 
 impl MetadataCollector {
@@ -762,7 +770,32 @@ impl MetadataCollector {
             decode_failed: false,
             decoded_frames: 0,
             total_detections: 0,
+            tracker: None,
+            events: None,
         })
+    }
+
+    pub fn attach_tracking(&mut self, tracker: ObjectTracker, events: Option<EventPublisher>) {
+        self.tracker = Some(tracker);
+        self.events = events;
+    }
+
+    pub fn take_tracker(&mut self) -> Option<ObjectTracker> {
+        self.tracker.take()
+    }
+
+    pub fn tracking_totals(&self) -> Option<TrackingTotals> {
+        self.tracker.as_ref().map(ObjectTracker::totals)
+    }
+
+    pub fn finish_tracking(&mut self, reason: TrackEndReason) {
+        let Some(tracker) = self.tracker.as_mut() else {
+            return;
+        };
+        let events = tracker.finish(reason);
+        for event in events {
+            emit_track_event(self.events.as_ref(), &self.camera_id, event);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -790,6 +823,12 @@ impl MetadataCollector {
                 self.total_detections = self
                     .total_detections
                     .saturating_add(detections.len() as u64);
+                if let Some(tracker) = self.tracker.as_mut() {
+                    let result = tracker.observe_frame(pts_ns, &detections);
+                    for event in result.events {
+                        emit_track_event(self.events.as_ref(), &self.camera_id, event);
+                    }
+                }
                 self.queue.push(pts_ns, detections);
             }
             Ok(None) => {}
@@ -821,6 +860,15 @@ impl MetadataCollector {
             }
         }
         None
+    }
+}
+
+fn emit_track_event(events: Option<&EventPublisher>, camera_id: &str, event: TrackEvent) {
+    if let Some(events) = events {
+        let _ = events.try_send(DaemonEvent::TrackLifecycle {
+            camera_id: camera_id.to_string(),
+            event,
+        });
     }
 }
 
@@ -1235,6 +1283,23 @@ mod tests {
         detector.decoder_mode = "image_labeling".to_string();
         let error = validate_index_detector(&detector).unwrap_err();
         assert!(error.to_string().contains("index.enabled"), "{error:#}");
+        assert!(
+            error.to_string().contains("mobilenet-ssd-postprocess"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn tracking_validation_accepts_supported_decoders_and_rejects_others() {
+        let mut detector = detector("mobilenet-ssd-postprocess", "0:1:2:3,60", 0.6);
+        validate_tracking_detector(&detector).unwrap();
+        for mode in ["yolov5", "yolov8", "yolov10"] {
+            detector.decoder_mode = mode.to_string();
+            validate_tracking_detector(&detector).unwrap();
+        }
+        detector.decoder_mode = "image_labeling".to_string();
+        let error = validate_tracking_detector(&detector).unwrap_err();
+        assert!(error.to_string().contains("tracking.enabled"), "{error:#}");
         assert!(
             error.to_string().contains("mobilenet-ssd-postprocess"),
             "{error:#}"

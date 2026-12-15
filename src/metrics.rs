@@ -451,6 +451,7 @@ impl MetricsStore {
                 let camera = data.cameras.entry(camera_id).or_default();
                 camera.stats = stats;
             }
+            DaemonEvent::TrackLifecycle { .. } => {}
         }
     }
 
@@ -808,6 +809,58 @@ pub fn format_prometheus(snapshot: &MetricsSnapshot) -> String {
         "counter",
         cameras,
         |camera| camera.stats.motion.map(|motion| motion.skipped.to_string()),
+    );
+    write_camera_metric(
+        &mut out,
+        "pharus_camera_tracks_active",
+        "Object tracks currently active for the camera.",
+        "gauge",
+        cameras,
+        |camera| {
+            camera
+                .stats
+                .tracking
+                .map(|tracking| tracking.active.to_string())
+        },
+    );
+    write_camera_metric(
+        &mut out,
+        "pharus_camera_tracks_started_total",
+        "Object tracks created by the camera tracker.",
+        "counter",
+        cameras,
+        |camera| {
+            camera
+                .stats
+                .tracking
+                .map(|tracking| tracking.started.to_string())
+        },
+    );
+    write_camera_metric(
+        &mut out,
+        "pharus_camera_tracks_ended_total",
+        "Object tracks ended by the camera tracker.",
+        "counter",
+        cameras,
+        |camera| {
+            camera
+                .stats
+                .tracking
+                .map(|tracking| tracking.ended.to_string())
+        },
+    );
+    write_camera_metric(
+        &mut out,
+        "pharus_camera_tracks_dropped_total",
+        "Unmatched detections that could not start a track at the track capacity bound.",
+        "counter",
+        cameras,
+        |camera| {
+            camera
+                .stats
+                .tracking
+                .map(|tracking| tracking.dropped.to_string())
+        },
     );
 
     let api = &snapshot.api;
@@ -1206,6 +1259,12 @@ mod tests {
                 triggered: 4,
                 skipped: 26,
             }),
+            tracking: Some(crate::tracking::TrackingTotals {
+                active: 2,
+                started: 5,
+                ended: 3,
+                dropped: 1,
+            }),
         };
         let mut snapshot = empty_snapshot();
         snapshot.events_published_total = 42;
@@ -1242,6 +1301,10 @@ mod tests {
         assert!(text.contains("pharus_camera_motion_evaluated_total{camera=\"cam0\"} 30"));
         assert!(text.contains("pharus_camera_motion_triggered_total{camera=\"cam0\"} 4"));
         assert!(text.contains("pharus_camera_motion_skipped_total{camera=\"cam0\"} 26"));
+        assert!(text.contains("pharus_camera_tracks_active{camera=\"cam0\"} 2"));
+        assert!(text.contains("pharus_camera_tracks_started_total{camera=\"cam0\"} 5"));
+        assert!(text.contains("pharus_camera_tracks_ended_total{camera=\"cam0\"} 3"));
+        assert!(text.contains("pharus_camera_tracks_dropped_total{camera=\"cam0\"} 1"));
         assert!(text.contains("pharus_events_published_total 42"));
         assert!(text.contains("pharus_events_dropped_total 2"));
         assert!(text.contains("pharus_event_queue_capacity 16"));
@@ -1261,6 +1324,8 @@ mod tests {
         assert!(!text.contains("pharus_camera_detections_total"));
         assert!(!text.contains("pharus_camera_inference_latency_milliseconds"));
         assert!(!text.contains("pharus_camera_motion_evaluated_total"));
+        assert!(!text.contains("pharus_camera_tracks_active"));
+        assert!(!text.contains("pharus_camera_tracks_started_total"));
         assert!(!text.contains("pharus_process_resident_memory_bytes"));
     }
 
@@ -1310,6 +1375,39 @@ mod tests {
             detections: Some(5),
             ..CameraStats::default()
         };
+        store.apply(DaemonEvent::TrackLifecycle {
+            camera_id: "cam0".to_string(),
+            event: crate::tracking::TrackEvent {
+                track_id: 1,
+                kind: crate::tracking::TrackEventKind::Updated,
+                state: crate::tracking::TrackState::Confirmed,
+                pts_ns: 100,
+                label: "person".to_string(),
+                class_id: 0,
+                hits: 2,
+                missed: 0,
+                detection: None,
+                best_detection: crate::metadata::Detection {
+                    label: "person".to_string(),
+                    class_id: 0,
+                    score: 0.9,
+                    box_: crate::metadata::BoxMetadata {
+                        x: 0,
+                        y: 0,
+                        width: 10,
+                        height: 10,
+                    },
+                    normalized_box: crate::metadata::NormalizedBox {
+                        xmin: 0.0,
+                        ymin: 0.0,
+                        xmax: 0.1,
+                        ymax: 0.1,
+                    },
+                },
+                best_pts_ns: 100,
+                reason: None,
+            },
+        });
         store.apply(DaemonEvent::StatsUpdate {
             camera_id: "cam0".to_string(),
             stats: cumulative.clone(),
