@@ -151,6 +151,112 @@ impl OutputConfig {
     }
 }
 
+pub const DEFAULT_MOTION_WIDTH: u32 = 64;
+pub const DEFAULT_MOTION_HEIGHT: u32 = 48;
+pub const DEFAULT_MOTION_PIXEL_THRESHOLD: u32 = 25;
+pub const DEFAULT_MOTION_MIN_CHANGED_RATIO: f64 = 0.02;
+pub const DEFAULT_MOTION_HOLD_SECONDS: f64 = 2.0;
+pub const DEFAULT_MOTION_EVALUATION_INTERVAL_MS: u64 = 0;
+pub const MIN_MOTION_DIMENSION: u32 = 8;
+pub const MAX_MOTION_DIMENSION: u32 = 320;
+pub const MIN_MOTION_PIXEL_THRESHOLD: u32 = 1;
+pub const MAX_MOTION_PIXEL_THRESHOLD: u32 = 255;
+pub const MAX_MOTION_HOLD_SECONDS: f64 = 300.0;
+pub const MAX_MOTION_EVALUATION_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MotionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_motion_width")]
+    pub analysis_width: u32,
+    #[serde(default = "default_motion_height")]
+    pub analysis_height: u32,
+    #[serde(default = "default_motion_pixel_threshold")]
+    pub pixel_threshold: u32,
+    #[serde(default = "default_motion_min_changed_ratio")]
+    pub min_changed_ratio: f64,
+    #[serde(default = "default_motion_hold_seconds")]
+    pub hold_seconds: f64,
+    #[serde(default = "default_motion_evaluation_interval_ms")]
+    pub evaluation_interval_ms: u64,
+}
+
+impl Default for MotionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            analysis_width: default_motion_width(),
+            analysis_height: default_motion_height(),
+            pixel_threshold: default_motion_pixel_threshold(),
+            min_changed_ratio: default_motion_min_changed_ratio(),
+            hold_seconds: default_motion_hold_seconds(),
+            evaluation_interval_ms: default_motion_evaluation_interval_ms(),
+        }
+    }
+}
+
+impl MotionConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_MOTION_DIMENSION..=MAX_MOTION_DIMENSION).contains(&self.analysis_width) {
+            bail!(
+                "motion.analysis_width must be between {MIN_MOTION_DIMENSION} and {MAX_MOTION_DIMENSION}"
+            );
+        }
+        if !(MIN_MOTION_DIMENSION..=MAX_MOTION_DIMENSION).contains(&self.analysis_height) {
+            bail!(
+                "motion.analysis_height must be between {MIN_MOTION_DIMENSION} and {MAX_MOTION_DIMENSION}"
+            );
+        }
+        if !(MIN_MOTION_PIXEL_THRESHOLD..=MAX_MOTION_PIXEL_THRESHOLD)
+            .contains(&self.pixel_threshold)
+        {
+            bail!(
+                "motion.pixel_threshold must be between {MIN_MOTION_PIXEL_THRESHOLD} and {MAX_MOTION_PIXEL_THRESHOLD}"
+            );
+        }
+        if !self.min_changed_ratio.is_finite() || !(0.0..=1.0).contains(&self.min_changed_ratio) {
+            bail!("motion.min_changed_ratio must be between 0.0 and 1.0");
+        }
+        if !self.hold_seconds.is_finite()
+            || self.hold_seconds < 0.0
+            || self.hold_seconds > MAX_MOTION_HOLD_SECONDS
+        {
+            bail!("motion.hold_seconds must be between 0 and {MAX_MOTION_HOLD_SECONDS}");
+        }
+        if self.evaluation_interval_ms > MAX_MOTION_EVALUATION_INTERVAL_MS {
+            bail!(
+                "motion.evaluation_interval_ms must be between 0 and {MAX_MOTION_EVALUATION_INTERVAL_MS}"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn default_motion_width() -> u32 {
+    DEFAULT_MOTION_WIDTH
+}
+
+fn default_motion_height() -> u32 {
+    DEFAULT_MOTION_HEIGHT
+}
+
+fn default_motion_pixel_threshold() -> u32 {
+    DEFAULT_MOTION_PIXEL_THRESHOLD
+}
+
+fn default_motion_min_changed_ratio() -> f64 {
+    DEFAULT_MOTION_MIN_CHANGED_RATIO
+}
+
+fn default_motion_hold_seconds() -> f64 {
+    DEFAULT_MOTION_HOLD_SECONDS
+}
+
+fn default_motion_evaluation_interval_ms() -> u64 {
+    DEFAULT_MOTION_EVALUATION_INTERVAL_MS
+}
+
 pub const DEFAULT_STATS_INTERVAL_SECONDS: u64 = 60;
 pub const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9100";
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -404,6 +510,8 @@ pub struct Config {
     pub index: IndexConfig,
     #[serde(default)]
     pub api: ApiConfig,
+    #[serde(default)]
+    pub motion: MotionConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -423,6 +531,7 @@ impl Config {
         self.metrics.validate()?;
         self.index.validate()?;
         self.api.validate()?;
+        self.motion.validate()?;
         if self.api.enabled && !self.index.enabled {
             bail!(
                 "api.enabled requires index.enabled = true so the API has a SQLite index to query"
@@ -869,6 +978,75 @@ mod tests {
     }
 
     #[test]
+    fn motion_defaults_to_disabled_with_bounded_analysis_settings() {
+        let motion = MotionConfig::default();
+        assert!(!motion.enabled);
+        assert_eq!(motion.analysis_width, DEFAULT_MOTION_WIDTH);
+        assert_eq!(motion.analysis_height, DEFAULT_MOTION_HEIGHT);
+        assert_eq!(motion.pixel_threshold, DEFAULT_MOTION_PIXEL_THRESHOLD);
+        assert_eq!(motion.min_changed_ratio, DEFAULT_MOTION_MIN_CHANGED_RATIO);
+        assert_eq!(motion.hold_seconds, DEFAULT_MOTION_HOLD_SECONDS);
+        assert_eq!(
+            motion.evaluation_interval_ms,
+            DEFAULT_MOTION_EVALUATION_INTERVAL_MS
+        );
+        motion.validate().unwrap();
+
+        let parsed: MotionConfig = toml::from_str("").unwrap();
+        assert_eq!(parsed, motion);
+    }
+
+    #[test]
+    fn motion_config_parses_and_validates_ranges_and_types() {
+        let custom: MotionConfig = toml::from_str(
+            "enabled = true\n\
+             analysis_width = 32\n\
+             analysis_height = 24\n\
+             pixel_threshold = 12\n\
+             min_changed_ratio = 0.05\n\
+             hold_seconds = 1.5\n\
+             evaluation_interval_ms = 250\n",
+        )
+        .unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.analysis_width, 32);
+        assert_eq!(custom.analysis_height, 24);
+        assert_eq!(custom.pixel_threshold, 12);
+        assert_eq!(custom.min_changed_ratio, 0.05);
+        assert_eq!(custom.hold_seconds, 1.5);
+        assert_eq!(custom.evaluation_interval_ms, 250);
+        custom.validate().unwrap();
+
+        for invalid in [
+            "analysis_width = 7\n",
+            "analysis_width = 321\n",
+            "analysis_height = 7\n",
+            "analysis_height = 321\n",
+            "pixel_threshold = 0\n",
+            "pixel_threshold = 256\n",
+            "min_changed_ratio = -0.1\n",
+            "min_changed_ratio = 1.1\n",
+            "min_changed_ratio = nan\n",
+            "hold_seconds = -1\n",
+            "hold_seconds = 301\n",
+            "hold_seconds = inf\n",
+            "evaluation_interval_ms = 60001\n",
+        ] {
+            let config: MotionConfig = toml::from_str(invalid)
+                .unwrap_or_else(|error| panic!("cannot parse {invalid:?}: {error}"));
+            assert!(
+                config.validate().is_err(),
+                "{invalid:?} unexpectedly validated"
+            );
+        }
+
+        let bad_type: Result<MotionConfig, _> = toml::from_str("enabled = \"yes\"\n");
+        assert!(bad_type.is_err());
+        let negative: Result<MotionConfig, _> = toml::from_str("evaluation_interval_ms = -1\n");
+        assert!(negative.is_err());
+    }
+
+    #[test]
     fn full_config_without_index_or_metrics_uses_defaults_and_validates_sections() {
         let directory = tempfile::tempdir().unwrap();
         let model = directory.path().join("model.tflite");
@@ -915,7 +1093,21 @@ height = 240
         assert_eq!(config.api.max_limit, 200);
         assert!(!config.api.serve_images);
         assert!(!config.api.serve_ui);
+        assert!(!config.motion.enabled);
+        assert_eq!(config.motion, MotionConfig::default());
         config.validate().unwrap();
+
+        let motion_enabled: Config = toml::from_str(&base(
+            "[motion]\nenabled = true\nanalysis_width = 32\nanalysis_height = 24\n",
+        ))
+        .unwrap();
+        assert!(motion_enabled.motion.enabled);
+        assert_eq!(motion_enabled.motion.analysis_width, 32);
+        motion_enabled.validate().unwrap();
+
+        let bad_motion: Config =
+            toml::from_str(&base("[motion]\nenabled = true\npixel_threshold = 300\n")).unwrap();
+        assert!(bad_motion.validate().is_err());
 
         let indexed: Config = toml::from_str(&base(
             "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n",
@@ -1033,6 +1225,9 @@ height = 240
             assert!(!config.api.serve_ui, "{name}");
             assert!(!config.metrics.enabled, "{name}");
             assert!(!config.index.enabled, "{name}");
+            assert!(!config.motion.enabled, "{name}");
+            assert_eq!(config.motion, MotionConfig::default(), "{name}");
+            config.validate().unwrap();
         }
     }
 }

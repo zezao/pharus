@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::config::{CameraConfig, NamingMode, PipelineConfig};
+use crate::config::{CameraConfig, MotionConfig, NamingMode, PipelineConfig};
 use crate::model::ResolvedDetector;
 
 const Q_DROP_10: &str =
@@ -103,6 +103,27 @@ pub fn render_pipeline_with_features(
     stats_enabled: bool,
     index_enabled: bool,
 ) -> Result<String> {
+    render_pipeline_with_features_and_motion(
+        detector,
+        camera,
+        output,
+        pipeline_config,
+        stats_enabled,
+        index_enabled,
+        &MotionConfig::default(),
+    )
+}
+
+pub fn render_pipeline_with_features_and_motion(
+    detector: &ResolvedDetector,
+    camera: &CameraConfig,
+    output: &OutputSpec,
+    pipeline_config: &PipelineConfig,
+    stats_enabled: bool,
+    index_enabled: bool,
+    motion: &MotionConfig,
+) -> Result<String> {
+    motion.validate()?;
     let uri = quote_gst(&camera.uri);
     let caps = quote_gst("video/x-raw");
     let model = quote_gst(&detector.model.to_string_lossy());
@@ -188,6 +209,20 @@ pub fn render_pipeline_with_features(
         .cooldown_seconds
         .map(|seconds| format!("1/{seconds}"))
         .unwrap_or_else(|| format!("{}/1", camera.detect_fps));
+    let motion_gate = if motion.enabled {
+        format!(
+            " ! motiongate name=motion_gate analysis-width={} analysis-height={} \
+             pixel-threshold={} min-changed-ratio={} hold-seconds={} evaluation-interval-ms={}",
+            motion.analysis_width,
+            motion.analysis_height,
+            motion.pixel_threshold,
+            motion.min_changed_ratio,
+            motion.hold_seconds,
+            motion.evaluation_interval_ms,
+        )
+    } else {
+        String::new()
+    };
 
     let source = format!(
         "uridecodebin3 name=source uri={uri} caps={caps} \
@@ -200,7 +235,7 @@ pub fn render_pipeline_with_features(
 
     let detect_branch = format!(
         "raw. ! {Q_DROP_20} ! videorate name=rate drop-only=true \
-         ! video/x-raw,framerate={detect_fps}/1 \
+         ! video/x-raw,framerate={detect_fps}/1{motion_gate} \
          ! videoscale n-threads=1 \
          ! video/x-raw,width={input_width},height={input_height},format=RGB \
          ! tensor_converter \
@@ -247,6 +282,70 @@ pub fn render_pipeline_with_features(
         ),
         None => (String::new(), compositor_prefix),
     };
+
+    if motion.enabled {
+        let metadata_line = if metadata_branch.is_empty() {
+            String::new()
+        } else {
+            format!("\n{metadata_branch}")
+        };
+        let score_gate_for = |name: &str| -> Result<String> {
+            if detector.gate {
+                let score_tensor = detector
+                    .gate_score_tensor
+                    .context("the detector gate has no score tensor")?;
+                Ok(format!(
+                    " ! scoregate name={name} score-tensor-index={} threshold={}",
+                    score_tensor + 1,
+                    detector.score_threshold,
+                ))
+            } else {
+                Ok(String::new())
+            }
+        };
+        let annotated_gate = score_gate_for(crate::score_gate::SCORE_GATE_NAME)?;
+        let annotated_chain = format!(
+            "tensor_mux name=mux{annotated_gate} ! {Q_DROP_20} \
+             ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
+             ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
+             ! multifilesink location={location}{sink_options}{sink_name}",
+            jpeg_quality = output.jpeg_quality,
+        );
+        let detector_to_annotated = format!("det. ! {Q_DROP_20} ! mux.sink_1");
+        let annotated_to_mux = format!(
+            "{save_head} ! {Q_DROP_20} ! videorate name=save_rate drop-only=true \
+             ! video/x-raw,framerate={save_framerate} ! tensor_converter \
+             ! {Q_DROP_20} ! mux.sink_0"
+        );
+        if output.raw_frames {
+            let raw_gate = score_gate_for("score_gate_raw")?;
+            let raw_chain = format!(
+                "tensor_mux name=mux_raw{raw_gate} ! {Q_DROP_20} \
+                 ! tensor_decoder mode=direct_video ! videoconvert n-threads=1 \
+                 ! jpegenc quality={jpeg_quality} ! {Q_DROP_50} \
+                 ! multifilesink location={raw_location} \
+                   index=1 post-messages=true{raw_sink_name}",
+                jpeg_quality = output.jpeg_quality,
+            );
+            let detector_to_raw = format!("det. ! {Q_DROP_20} ! mux_raw.sink_1");
+            let raw_to_mux = format!(
+                "raw. ! {Q_DROP_20} ! videorate name=save_rate_raw drop-only=true \
+                 ! video/x-raw,framerate={save_framerate} ! tensor_converter \
+                 ! {Q_DROP_20} ! mux_raw.sink_0"
+            );
+            return Ok(format!(
+                "{source}\n{detect_branch}\n{annotated_chain}\n\
+                 {compositor_defs}{annotated_to_mux}\n{detector_to_annotated}\n\
+                 {raw_chain}\n{raw_to_mux}\n{detector_to_raw}\n\
+                 {video_branch}\n{overlay_branch}{metadata_line}"
+            ));
+        }
+        return Ok(format!(
+            "{source}\n{detect_branch}\n{annotated_chain}\n\
+             {compositor_defs}{annotated_to_mux}\n{detector_to_annotated}\n\
+             {video_branch}\n{overlay_branch}{metadata_line}"
+        ));
+    }
 
     if output.raw_frames {
         let frame_tensor = detector.output_tensors;
@@ -1081,6 +1180,13 @@ pub struct PipelineRunner {
 
 impl PipelineRunner {
     pub fn build(description: &str) -> Result<Self> {
+        if description.contains(crate::motion::MOTION_GATE_ELEMENT)
+            || description.contains(crate::score_gate::SCORE_GATE_ELEMENT)
+        {
+            crate::motion::register_motion_elements().context(
+                "motion gating is enabled but a built-in motion gating element is unavailable",
+            )?;
+        }
         let element =
             gst::parse::launch(description).context("cannot build the GStreamer pipeline")?;
         let pipeline = element
@@ -1448,6 +1554,173 @@ mod tests {
         assert!(!pipeline.contains("appsink"));
         assert!(!pipeline.contains("post-messages"));
         assert!(pipeline.contains("name=frame_sink"));
+    }
+
+    #[test]
+    fn motion_disabled_renders_the_existing_pipelines_unchanged() {
+        let detector = detector("yolov5", None, false, None);
+        let baseline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
+        let motion = render_pipeline_with_features_and_motion(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            false,
+            false,
+            &MotionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(motion, baseline);
+        assert!(!motion.contains("motiongate"));
+
+        let stats_baseline = render_pipeline_with_features(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            true,
+            true,
+        )
+        .unwrap();
+        let stats_motion = render_pipeline_with_features_and_motion(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            true,
+            true,
+            &MotionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(stats_motion, stats_baseline);
+        assert!(!stats_motion.contains("motiongate"));
+    }
+
+    #[test]
+    fn motion_enabled_inserts_motiongate_before_tensor_filter() {
+        let detector = detector("yolov5", None, false, None);
+        let motion = MotionConfig {
+            enabled: true,
+            analysis_width: 32,
+            analysis_height: 24,
+            pixel_threshold: 12,
+            min_changed_ratio: 0.05,
+            hold_seconds: 1.5,
+            evaluation_interval_ms: 250,
+        };
+        let pipeline = render_pipeline_with_features_and_motion(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            false,
+            false,
+            &motion,
+        )
+        .unwrap();
+        assert_eq!(pipeline.matches("motiongate name=motion_gate").count(), 1);
+        assert!(pipeline.contains(
+            "video/x-raw,framerate=2/1 ! motiongate name=motion_gate \
+             analysis-width=32 analysis-height=24 pixel-threshold=12 \
+             min-changed-ratio=0.05 hold-seconds=1.5 evaluation-interval-ms=250 \
+             ! videoscale n-threads=1"
+        ));
+        let motion_position = pipeline.find("motiongate name=motion_gate").unwrap();
+        let converter_position = pipeline.find("tensor_converter").unwrap();
+        let filter_position = pipeline.find("tensor_filter name=detector").unwrap();
+        assert!(motion_position < converter_position);
+        assert!(converter_position < filter_position);
+        assert!(pipeline.contains("tensor_mux name=mux !"));
+        assert!(pipeline.contains("mux.sink_0"));
+        assert!(pipeline.contains("mux.sink_1"));
+        assert!(pipeline.contains("tensor_decoder mode=direct_video"));
+        assert!(!pipeline.contains("tensor_if"));
+        assert!(!pipeline.contains("tensor_demux"));
+        assert!(!pipeline.contains("scoregate"));
+        assert!(
+            pipeline.contains("location=\"/tmp/detections with space/cam0/frame%08d.jpg\" index=7")
+        );
+    }
+
+    #[test]
+    fn motion_enabled_keeps_metadata_filter_stats_and_index_branches() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
+        let mut output = output();
+        output.metadata = true;
+        output.label_filter = vec!["person".to_string()];
+        output.raw_frames = true;
+        output.naming = NamingMode::Timestamp;
+        let motion = MotionConfig {
+            enabled: true,
+            ..MotionConfig::default()
+        };
+        let pipeline = render_pipeline_with_features_and_motion(
+            &detector,
+            &camera(),
+            &output,
+            &PipelineConfig::default(),
+            true,
+            true,
+            &motion,
+        )
+        .unwrap();
+        assert_eq!(pipeline.matches("appsink name=metadata_sink").count(), 1);
+        assert!(pipeline.contains("latency=1"));
+        assert!(pipeline.contains("shared-tensor-filter-key=\"pharus-detector\""));
+        assert!(pipeline.contains(
+            "tensor_mux name=mux ! scoregate name=score_gate score-tensor-index=3 threshold=0.6"
+        ));
+        assert!(pipeline.contains(
+            "tensor_mux name=mux_raw ! scoregate name=score_gate_raw score-tensor-index=3 threshold=0.6"
+        ));
+        assert!(pipeline.contains("mux.sink_0"));
+        assert!(pipeline.contains("mux.sink_1"));
+        assert!(pipeline.contains("mux_raw.sink_0"));
+        assert!(pipeline.contains("mux_raw.sink_1"));
+        assert!(!pipeline.contains("tensor_if"));
+        assert!(!pipeline.contains("tensor_demux"));
+        assert!(pipeline.contains("frame_pending%08d.jpg"));
+        assert!(pipeline.contains("frame_pending%08d_raw.jpg"));
+        assert!(pipeline.contains("name=frame_sink"));
+        assert!(pipeline.contains("name=raw_frame_sink"));
+        assert!(pipeline.contains("post-messages=true"));
+        let motion_position = pipeline.find("motiongate name=motion_gate").unwrap();
+        let filter_position = pipeline.find("tensor_filter name=detector").unwrap();
+        let metadata_position = pipeline.find("appsink name=metadata_sink").unwrap();
+        assert!(motion_position < filter_position);
+        assert!(filter_position < metadata_position);
+    }
+
+    #[test]
+    fn motion_enabled_with_raw_frames_keeps_the_existing_raw_mux_path() {
+        let detector = detector("yolov5", None, false, None);
+        let mut output = output();
+        output.raw_frames = true;
+        let motion = MotionConfig {
+            enabled: true,
+            ..MotionConfig::default()
+        };
+        let pipeline = render_pipeline_with_features_and_motion(
+            &detector,
+            &camera(),
+            &output,
+            &PipelineConfig::default(),
+            false,
+            false,
+            &motion,
+        )
+        .unwrap();
+        assert!(pipeline.contains("mux.sink_0"));
+        assert!(pipeline.contains("mux.sink_1"));
+        assert!(pipeline.contains("mux_raw.sink_0"));
+        assert!(pipeline.contains("mux_raw.sink_1"));
+        assert!(!pipeline.contains("tensor_if"));
+        assert!(!pipeline.contains("tensor_demux"));
+        assert!(pipeline.contains("frame_pending%08d_raw.jpg"));
+        let motion_position = pipeline.find("motiongate name=motion_gate").unwrap();
+        let filter_position = pipeline.find("tensor_filter name=detector").unwrap();
+        assert!(motion_position < filter_position);
     }
 
     #[test]

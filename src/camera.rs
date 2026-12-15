@@ -11,7 +11,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use crate::config::{
-    CameraConfig, DisplayMode, NamingMode, OutputConfig, PipelineConfig,
+    CameraConfig, DisplayMode, MotionConfig, NamingMode, OutputConfig, PipelineConfig,
     DEFAULT_STATS_INTERVAL_SECONDS,
 };
 use crate::events::{CameraState, DaemonEvent, EventPublisher, FrameRejectReason};
@@ -23,10 +23,10 @@ use crate::model::ResolvedDetector;
 use crate::pipeline::{
     next_free_index, prune_camera_dir_collect, remove_pending_frames, rename_to_counter,
     rename_to_counter_pair, rename_to_timestamped, rename_to_timestamped_pair,
-    render_pipeline_with_features, saved_frame, unix_time_ns, DisplayTarget, OutputSpec,
+    render_pipeline_with_features_and_motion, saved_frame, unix_time_ns, DisplayTarget, OutputSpec,
     PipelineRunner,
 };
-use crate::stats::{CameraStats, StatsSample, StatsTracker};
+use crate::stats::{CameraStats, MotionTotals, StatsSample, StatsTracker};
 
 const MAX_PENDING_PAIRS: usize = 256;
 
@@ -48,6 +48,7 @@ pub struct CameraRuntimeOptions {
     pub stats_interval: Option<Duration>,
     pub events: Option<EventPublisher>,
     pub metrics_enabled: bool,
+    pub motion: MotionConfig,
 }
 
 pub fn spawn_camera(
@@ -89,6 +90,7 @@ pub fn spawn_camera_with_stats(
             stats_interval,
             events: None,
             metrics_enabled: false,
+            motion: MotionConfig::default(),
         },
     )
 }
@@ -235,13 +237,14 @@ fn run_camera(
             label_filter: output.label_filter.clone(),
             raw_frames: output.raw_frames,
         };
-        let description = render_pipeline_with_features(
+        let description = render_pipeline_with_features_and_motion(
             detector,
             camera,
             &output_spec,
             pipeline_config,
             collect_stats,
             index_enabled,
+            &options.motion,
         )?;
 
         match output.naming {
@@ -1001,6 +1004,13 @@ fn collect_stats_sample(
     }
     if let Some(collector) = metadata {
         sample.detections = Some(collector.totals());
+    }
+    if let Some(gate) = pipeline.by_name("motion_gate") {
+        sample.motion = Some(MotionTotals {
+            evaluated: read_u64_property(&gate, "evaluated-frames").unwrap_or(0),
+            triggered: read_u64_property(&gate, "triggered-frames").unwrap_or(0),
+            skipped: read_u64_property(&gate, "skipped-frames").unwrap_or(0),
+        });
     }
     if let Some(detector) = pipeline.by_name("detector") {
         sample.latency_us = read_i32_property(&detector, "latency");

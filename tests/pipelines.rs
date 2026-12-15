@@ -6,9 +6,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gstreamer as gst;
 use pharus::{
-    parse_timestamped_frame_name, quote_gst, rename_saved_frame, render_pipeline, resolve_detector,
-    saved_frame, Backend, CameraConfig, DetectorConfig, Device, NamingMode, OutputSpec,
-    PipelineConfig, PipelineRunner, ResolvedDetector,
+    parse_timestamped_frame_name, quote_gst, rename_saved_frame, render_pipeline,
+    render_pipeline_with_features_and_motion, resolve_detector, saved_frame, Backend, CameraConfig,
+    DetectorConfig, Device, DisplayTarget, MotionConfig, NamingMode, OutputSpec, PipelineConfig,
+    PipelineRunner, ResolvedDetector,
 };
 
 fn manifest_dir() -> PathBuf {
@@ -276,6 +277,76 @@ fn changing_the_model_changes_the_rendered_pipeline() {
     assert!(!ssd_pipeline.contains("tensor_transform"));
     assert!(ssd_pipeline.contains("option1=\"mobilenet-ssd-postprocess\""));
     assert!(ssd_pipeline.contains("option5=300:300"));
+}
+
+#[test]
+fn motion_gated_static_pipeline_keeps_display_and_raw_branches_live() {
+    gst::init().unwrap();
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("static.webm");
+    make_video(&video, "black");
+
+    let detector = Arc::new(cpu_detector(model, labels, true, "pharus-motion-static"));
+    let output = OutputSpec {
+        root: directory.path().join("detections"),
+        jpeg_quality: 85,
+        naming: NamingMode::Counter,
+        start_index: 1,
+        display: Some(DisplayTarget::Sink("fakesink".to_string())),
+        max_files: None,
+        cooldown_seconds: None,
+        metadata: true,
+        label_filter: Vec::new(),
+        raw_frames: true,
+    };
+    let camera = camera("motionstatic", &video, 320, 240);
+    let camera_directory = output.root.join(&camera.id);
+    fs::create_dir_all(&camera_directory).unwrap();
+    let motion = MotionConfig {
+        enabled: true,
+        analysis_width: 32,
+        analysis_height: 24,
+        pixel_threshold: 10,
+        min_changed_ratio: 0.001,
+        hold_seconds: 0.5,
+        evaluation_interval_ms: 0,
+    };
+    let description = render_pipeline_with_features_and_motion(
+        &detector,
+        &camera,
+        &output,
+        &PipelineConfig::default(),
+        false,
+        false,
+        &motion,
+    )
+    .unwrap();
+    let runner = PipelineRunner::build(&description)
+        .unwrap_or_else(|error| panic!("{error:#}\n{description}"));
+    runner.play().unwrap();
+    let result = runner.wait_for_eos(Duration::from_secs(120));
+    runner.stop();
+    result.unwrap();
+
+    let written: Vec<PathBuf> = fs::read_dir(&camera_directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        written.is_empty(),
+        "the static motion-gated clip wrote frames: {written:?}"
+    );
 }
 
 #[test]

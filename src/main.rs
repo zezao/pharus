@@ -39,6 +39,11 @@ fn main() -> Result<()> {
     }
 
     gst::init().context("cannot initialize GStreamer")?;
+    if config.motion.enabled {
+        pharus::register_motion_elements().context(
+            "motion gating is enabled but a built-in motion gating GStreamer element is unavailable",
+        )?;
+    }
     let detector = Arc::new(pharus::resolve_detector(&config.detector)?);
     pharus::pipeline::preflight_detector(&detector)
         .context("the configured detector is not usable")?;
@@ -149,6 +154,7 @@ fn main() -> Result<()> {
                 stats_interval,
                 events: Some(events.clone()),
                 metrics_enabled: config.metrics.enabled,
+                motion: config.motion.clone(),
             },
             config.index.enabled,
         ));

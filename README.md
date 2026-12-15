@@ -40,8 +40,12 @@ support, and API request/lifecycle metrics are exposed as additive
 `pharus_api_*` series on the existing Prometheus endpoint. Optional
 `api.serve_ui = true` serves an embedded read-only web UI under `/ui` with
 `/cameras` and `/labels` helpers, sorted/totalled saved-frame browsing/detail
-with deep-link context, and latest saved-frame polling (not live video). The CPU
-backend and the single-pipeline fallback remain available.
+with deep-link context, and latest saved-frame polling (not live video). Optional `[motion] enabled = true` adds motion gating: a built-in Rust
+GStreamer element compares downscaled RGB luma frames before `tensor_filter`
+and drops static frames so the detector is not invoked, while the raw/display
+path stays live. Motion gating is disabled by default and leaves existing
+pipelines, logs, and metrics unchanged. The CPU backend and the single-pipeline
+fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -168,6 +172,29 @@ RTSP camera or video file
   label-filter rejections; score-gated frames have no native counter and are
   not in `dropped`. Saved frames count annotated/raw pairs once, and `pruned`
   counts files removed by caps or retention without reducing `saved`.
+- Optional motion gating: set `[motion] enabled = true` (default `false`) to
+  run the detector only when the scene moves. A built-in Rust `motiongate`
+  element sits on the detection branch after `videorate` and before
+  `tensor_converter`/`tensor_filter`; it downsamples RGB frames to
+  `analysis_width` x `analysis_height` luma, compares consecutive frames using
+  `pixel_threshold` and `min_changed_ratio`, and drops skipped buffers so
+  `tensor_filter` is not invoked. `hold_seconds` (default 2.0) keeps the
+  detector active briefly after the last motion to avoid churn and cover slow
+  motion; `evaluation_interval_ms` (default 0 = every detection-rate frame)
+  optionally reduces diff work. The first frame, dimension/format/caps changes,
+  and seek/discontinuity reset the baseline deterministically; scene changes
+  trigger once. The raw/display/video branch stays live, and skipped frames
+  produce no detector frames, sidecars, metadata, index rows, or saved-frame
+  events. Motion-enabled score gating and raw/annotated pairing use built-in
+  `scoregate`/`tensor_mux` paths that stay EOS/liveness-safe when no detection
+  buffers are produced; when motion triggers, the score gate, overlay,
+  metadata, label filters, raw pairing, naming/cooldowns, caps/retention,
+  stats/events, and index behave as before. Additive stats log fields
+  (`motion_evaluated`, `motion_triggered`, `motion_skipped`) and
+  `pharus_camera_motion_*_total` metrics appear only when motion gating is
+  enabled. Analysis is global to the daemon; very small objects below the
+  analysis grid or low-contrast motion may not trigger, and lighting/scene
+  changes do. See [ADR 0016](docs/adr/0016-motion-gating.md).
 - Typed daemon events (camera lifecycle, saved/rejected frames, detections,
   stats updates/summaries, and errors) are published through a bounded
   non-blocking `std::sync::mpsc::sync_channel` (`src/events.rs`). Producers use
@@ -286,6 +313,8 @@ src/
   config.rs       # TOML config and validation
   model.rs        # TFLite inspection and detector resolution
   pipeline.rs     # renders the template, start index, and frame pruning
+  motion.rs       # optional motion diff logic and built-in motiongate GStreamer element
+  score_gate.rs   # built-in scoregate GStreamer element for motion-enabled save paths
   camera.rs       # one supervisor thread per camera
   metadata.rs     # optional sidecar decoding, label filters, PTS pairing, JSON writing
   stats.rs        # per-camera counters, snapshots, restart deltas, log formatting
@@ -364,6 +393,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0013: API Image Serving, API Metrics, and Cursor Pagination](docs/adr/0013-api-images-metrics-cursors.md)
 - [ADR 0014: Embedded Read-Only Web UI](docs/adr/0014-web-ui.md)
 - [ADR 0015: API/UI Follow-ups, Range Responses, and the Reverse-Proxy Boundary](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md)
+- [ADR 0016: Optional Motion Gating](docs/adr/0016-motion-gating.md)
 - [Deployment Behind a Trusted Reverse Proxy](docs/deployment.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
@@ -389,6 +419,17 @@ Package names and versions are in the [setup guide](docs/setup.md).
 
 ## Known limitations
 
+- Motion gating is opt-in and global to the daemon (`[motion] enabled = true`).
+  It uses a built-in Rust luma frame-difference element before `tensor_filter`
+  and reports additive motion counters in stats logs and Prometheus metrics
+  when enabled. The first frame after start/seek/caps change is a skipped
+  baseline; very small objects below the analysis grid, low-contrast motion,
+  or global lighting changes can be missed or trigger as expected for the
+  configured `analysis_width`/`analysis_height`, `pixel_threshold`, and
+  `min_changed_ratio`. Per-camera overrides are not implemented. Motion-enabled
+  save paths replace NNStreamer `tensor_if`/`tensor_demux` with built-in
+  `scoregate`/`tensor_mux` pairing to stay live when no detection frames are
+  produced. See [ADR 0016](docs/adr/0016-motion-gating.md).
 - The tiled display needs the `inter` plugin from
   `gstreamer1.0-plugins-bad`. If it is missing, Pharus logs a warning and falls
   back to per-camera windows. `ximagesink` is the working WSLg sink;
@@ -507,7 +548,8 @@ Without limits, watch the disk and delete old folders by hand.
    serving, API Prometheus metrics, cursor pagination, filtered totals,
    sorting, and image range follow-ups, and the embedded read-only web UI
    (E4: `/ui`, `/cameras`, `/labels`, deep-link result-set context) are
-   implemented without changing the media pipelines. Future application clients
+   implemented without changing the media pipelines. Optional motion gating
+   (C2) is implemented additively for motion-enabled pipelines. Future application clients
    (E2 MQTT) can consume the typed event stream and index API; remain mindful
    of the loopback/no-built-in-TLS/no-auth boundary (use
    [docs/deployment.md](docs/deployment.md) for a trusted proxy), revisit

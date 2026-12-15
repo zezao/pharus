@@ -775,6 +775,40 @@ pub fn format_prometheus(snapshot: &MetricsSnapshot) -> String {
         cameras,
         |camera| Some(camera.stats.pruned.to_string()),
     );
+    write_camera_metric(
+        &mut out,
+        "pharus_camera_motion_evaluated_total",
+        "Frames inspected by the optional motion gate.",
+        "counter",
+        cameras,
+        |camera| {
+            camera
+                .stats
+                .motion
+                .map(|motion| motion.evaluated.to_string())
+        },
+    );
+    write_camera_metric(
+        &mut out,
+        "pharus_camera_motion_triggered_total",
+        "Frames forwarded to the detector by the optional motion gate.",
+        "counter",
+        cameras,
+        |camera| {
+            camera
+                .stats
+                .motion
+                .map(|motion| motion.triggered.to_string())
+        },
+    );
+    write_camera_metric(
+        &mut out,
+        "pharus_camera_motion_skipped_total",
+        "Frames dropped by the optional motion gate.",
+        "counter",
+        cameras,
+        |camera| camera.stats.motion.map(|motion| motion.skipped.to_string()),
+    );
 
     let api = &snapshot.api;
     write_metric_header(
@@ -1167,6 +1201,11 @@ mod tests {
             latency_ms: Some(18.4),
             queue_max: 3,
             pruned: 4,
+            motion: Some(crate::stats::MotionTotals {
+                evaluated: 30,
+                triggered: 4,
+                skipped: 26,
+            }),
         };
         let mut snapshot = empty_snapshot();
         snapshot.events_published_total = 42;
@@ -1200,6 +1239,9 @@ mod tests {
         );
         assert!(text.contains("pharus_camera_queue_max{camera=\"cam0\"} 3"));
         assert!(text.contains("pharus_camera_pruned_total{camera=\"cam0\"} 4"));
+        assert!(text.contains("pharus_camera_motion_evaluated_total{camera=\"cam0\"} 30"));
+        assert!(text.contains("pharus_camera_motion_triggered_total{camera=\"cam0\"} 4"));
+        assert!(text.contains("pharus_camera_motion_skipped_total{camera=\"cam0\"} 26"));
         assert!(text.contains("pharus_events_published_total 42"));
         assert!(text.contains("pharus_events_dropped_total 2"));
         assert!(text.contains("pharus_event_queue_capacity 16"));
@@ -1218,6 +1260,7 @@ mod tests {
         assert!(text.contains("pharus_camera_up{camera=\"cam\\\"0\\\\x\\n\"} 0"));
         assert!(!text.contains("pharus_camera_detections_total"));
         assert!(!text.contains("pharus_camera_inference_latency_milliseconds"));
+        assert!(!text.contains("pharus_camera_motion_evaluated_total"));
         assert!(!text.contains("pharus_process_resident_memory_bytes"));
     }
 

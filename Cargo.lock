@@ -553,6 +553,7 @@ dependencies = [
  "ctrlc",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-base",
  "libc",
  "rusqlite",
  "serde",

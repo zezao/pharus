@@ -6,6 +6,13 @@ pub struct DetectionTotals {
     pub detections: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MotionTotals {
+    pub evaluated: u64,
+    pub triggered: u64,
+    pub skipped: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StatsSample {
     pub frames_in: u64,
@@ -16,6 +23,7 @@ pub struct StatsSample {
     pub handler_saved: u64,
     pub handler_rejected: u64,
     pub detections: Option<DetectionTotals>,
+    pub motion: Option<MotionTotals>,
     pub latency_us: Option<i32>,
     pub queue_max: u64,
     pub use_handler_saved: bool,
@@ -33,6 +41,7 @@ pub struct CameraStats {
     pub latency_ms: Option<f64>,
     pub queue_max: u64,
     pub pruned: u64,
+    pub motion: Option<MotionTotals>,
 }
 
 impl CameraStats {
@@ -69,6 +78,13 @@ impl CameraStats {
             self.queue_max,
             self.pruned,
         );
+        if let Some(motion) = self.motion {
+            let _ = write!(
+                line,
+                " motion_evaluated={} motion_triggered={} motion_skipped={}",
+                motion.evaluated, motion.triggered, motion.skipped
+            );
+        }
         line
     }
 }
@@ -112,6 +128,16 @@ impl StatsTracker {
             let _ = frames_delta;
             let total = self.totals.detections.get_or_insert(0);
             *total += detections_delta;
+        }
+        if let Some(motion) = sample.motion {
+            let last = self.last.motion.get_or_insert(MotionTotals::default());
+            let evaluated = counter_delta(motion.evaluated, &mut last.evaluated);
+            let triggered = counter_delta(motion.triggered, &mut last.triggered);
+            let skipped = counter_delta(motion.skipped, &mut last.skipped);
+            let total = self.totals.motion.get_or_insert(MotionTotals::default());
+            total.evaluated += evaluated;
+            total.triggered += triggered;
+            total.skipped += skipped;
         }
         match sample.latency_us {
             Some(us) if us > 0 => {
@@ -161,6 +187,7 @@ mod tests {
             latency_ms: Some(18.4),
             queue_max: 4,
             pruned: 3,
+            motion: None,
         };
         assert_eq!(stats.dropped(), 93);
         assert_eq!(
@@ -314,6 +341,60 @@ mod tests {
         assert_eq!(totals.saved, 9);
         assert_eq!(totals.detections, Some(15));
         assert_eq!(totals.latency_ms, Some(8.0));
+    }
+
+    #[test]
+    fn motion_counters_are_additive_in_logs_and_accumulate_across_restarts() {
+        let stats = CameraStats {
+            motion: Some(MotionTotals {
+                evaluated: 10,
+                triggered: 3,
+                skipped: 7,
+            }),
+            ..CameraStats::default()
+        };
+        assert!(
+            stats
+                .format_log("cam0")
+                .ends_with(" motion_evaluated=10 motion_triggered=3 motion_skipped=7"),
+            "{}",
+            stats.format_log("cam0")
+        );
+
+        let mut tracker = StatsTracker::new();
+        tracker.observe(&StatsSample {
+            motion: Some(MotionTotals {
+                evaluated: 5,
+                triggered: 2,
+                skipped: 3,
+            }),
+            ..StatsSample::default()
+        });
+        tracker.observe(&StatsSample {
+            motion: Some(MotionTotals {
+                evaluated: 8,
+                triggered: 2,
+                skipped: 6,
+            }),
+            ..StatsSample::default()
+        });
+        tracker.begin_pipeline();
+        tracker.observe(&StatsSample {
+            motion: Some(MotionTotals {
+                evaluated: 4,
+                triggered: 1,
+                skipped: 3,
+            }),
+            ..StatsSample::default()
+        });
+        assert_eq!(
+            tracker.totals().motion,
+            Some(MotionTotals {
+                evaluated: 12,
+                triggered: 3,
+                skipped: 9,
+            })
+        );
     }
 
     #[test]

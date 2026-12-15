@@ -323,6 +323,56 @@ for counter files. Caps and retention count frames, not sidecars, and delete
 each removed frame's matching `.json` sidecar. Stats logs report the number of
 pruned frames separately and keep cumulative `saved` counts unchanged.
 
+#### Optional motion gating (C2)
+
+Motion gating skips detector inference while a scene is static. It is disabled
+by default; add an opt-in `[motion]` table to enable it:
+
+```toml
+[motion]
+enabled = false               # true enables the built-in motion gate
+analysis_width = 64           # downscaled luma width, 8..=320
+analysis_height = 48          # downscaled luma height, 8..=320
+pixel_threshold = 25          # changed-pixel luma delta, 1..=255
+min_changed_ratio = 0.02      # changed pixel fraction, 0.0..=1.0
+hold_seconds = 2.0            # keep detector active after motion, 0..=300
+evaluation_interval_ms = 0    # min PTS between diffs; 0 = every detect frame
+```
+
+When enabled, a small built-in Rust GStreamer element (`motiongate`) is placed
+on the detection branch after the detection `videorate` and before
+`videoscale`/`tensor_converter`/`tensor_filter`. It center-samples each RGB frame
+into a downscaled luma image, compares it with the previous analysis frame
+(`abs_diff >= pixel_threshold`), and triggers when at least
+`max(1, ceil(min_changed_ratio * pixels))` pixels changed. Triggered frames pass
+through unchanged; skipped frames are dropped before inference so `tensor_filter`
+is not invoked. `hold_seconds` keeps the detector active after the last motion
+to avoid churn and catch slow movement; `evaluation_interval_ms` can reduce diff
+work at the cost of delayed detection. The first frame, caps/dimension changes,
+and seek/discontinuity reset the baseline and are skipped deterministically.
+
+The raw/display video path stays live at the source rate, and a static source
+still reaches EOS cleanly. Skipped frames produce no detector inference, JPEGs,
+sidecars, raw siblings, index rows, or saved-frame events. When motion triggers,
+all existing behavior applies: score gate (implemented with a built-in
+`scoregate` element on motion-enabled save paths), overlay, metadata, label
+filters, raw pairing, naming/collisions, cooldowns, caps/retention, stats,
+events, and indexing. The configuration is global to the daemon; per-camera
+overrides are not implemented. Missing/failed built-in element registration
+fails startup clearly when motion gating is enabled. Disabled motion gating
+leaves rendered pipelines, output, logs, and metrics unchanged. See
+[ADR 0016](adr/0016-motion-gating.md) for the design, liveness reasoning, and
+limitations (small objects below the analysis grid, lighting changes, and scene
+cuts).
+
+With motion gating enabled, stats lines add
+`motion_evaluated=N motion_triggered=N motion_skipped=N`, and the optional
+metrics endpoint adds `pharus_camera_motion_evaluated_total`,
+`pharus_camera_motion_triggered_total`, and
+`pharus_camera_motion_skipped_total` for those cameras. The fields/series are
+omitted when no motion gate is present. On a static source, `motion_triggered=0`
+and `latency_ms=n/a` show that the detector was not invoked.
+
 Add the statistics interval to the supervision table:
 
 ```toml
@@ -681,6 +731,10 @@ meson test -C /path/to/nnstreamer/build \
 
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
 the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
+Motion-gating unit tests cover diff decisions/config, render tests cover
+pipeline placement and disabled byte-for-byte behavior, and CPU integration
+tests cover static-vs-moving synthetic clips, display/raw liveness, stats, and
+events; they use the same CPU-model/NNStreamer skip guards.
 The NNStreamer USB tests skip cleanly when no Coral is present. Statistics,
 events, metrics, SQLite index, HTTP query API, and embedded web UI integration
 tests use the same CPU model and NNStreamer skip guards; unit tests for config,
@@ -731,6 +785,16 @@ Coral tests stay disabled in CI.
   staged/renamed as a pair. Caps count annotated/raw pairs as one logical frame,
   so a cap of N can leave up to 2N JPEGs plus sidecars. See
   [ADR 0008](adr/0008-raw-frames.md).
+- **Motion gating saves nothing on a moving scene or fails startup.** Check
+  `[motion] enabled` and the validation bounds (`analysis_width`/`height`
+  8..=320, `pixel_threshold` 1..=255, `min_changed_ratio` 0..=1,
+  `hold_seconds` 0..=300, `evaluation_interval_ms` 0..=60000). The first frame
+  is always a skipped baseline; lower `pixel_threshold`/`min_changed_ratio` or
+  raise `analysis_width`/`analysis_height` for small or low-contrast motion,
+  and use `hold_seconds` for slow motion. `motion_triggered=0` with
+  `latency_ms=n/a` means the detector was skipped; startup failure mentioning
+  the built-in motion gating element means registration failed. See
+  [ADR 0016](adr/0016-motion-gating.md).
 - **No statistics logs appear.** Check `[supervision]
   stats_interval_seconds`; 0 disables them, and the default 60 seconds still
   logs a final line when a short run stops. Stats are written to stderr with the

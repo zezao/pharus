@@ -464,10 +464,10 @@ height = 360
     }
 }
 
-fn make_short_video(path: &Path) {
+fn make_pattern_video(path: &Path, pattern: &str) {
     gst::init().unwrap();
     let description = format!(
-        "videotestsrc num-buffers=5 pattern=ball \
+        "videotestsrc num-buffers=5 pattern={pattern} \
          ! video/x-raw,width=320,height=240,framerate=5/1 \
          ! vp8enc deadline=1 ! webmmux ! filesink location={}",
         quote_gst(&path.to_string_lossy())
@@ -476,6 +476,300 @@ fn make_short_video(path: &Path) {
     runner.play().unwrap();
     runner.wait_for_eos(Duration::from_secs(30)).unwrap();
     runner.stop();
+}
+
+fn make_short_video(path: &Path) {
+    make_pattern_video(path, "ball");
+}
+
+fn write_motion_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    database: &Path,
+    camera_id: &str,
+) {
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-motion-test"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+metadata = true
+
+[index]
+enabled = true
+path = "{}"
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60
+
+[motion]
+enabled = true
+analysis_width = 32
+analysis_height = 24
+pixel_threshold = 10
+min_changed_ratio = 0.001
+hold_seconds = 0.0
+evaluation_interval_ms = 0
+
+[[cameras]]
+id = "{}"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            database.display(),
+            camera_id,
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn motion_gating_skips_static_clips_and_runs_moving_clips() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let static_video = directory.path().join("static.webm");
+    let moving_video = directory.path().join("moving.webm");
+    make_pattern_video(&static_video, "black");
+    make_pattern_video(&moving_video, "ball");
+
+    let static_root = directory.path().join("static-detections");
+    let static_database = directory.path().join("static.sqlite3");
+    let static_config = directory.path().join("static.toml");
+    write_motion_config(
+        &static_config,
+        &model,
+        &labels,
+        &static_root,
+        &static_video,
+        &static_database,
+        "static",
+    );
+    let static_stderr = run_daemon_capture_stderr(&static_config);
+    let static_directory = static_root.join("static");
+    assert!(
+        managed_jpegs(&static_directory).is_empty(),
+        "the static clip wrote detector frames"
+    );
+    assert!(
+        managed_sidecars(&static_directory).is_empty(),
+        "the static clip wrote metadata sidecars"
+    );
+    let static_stats = stats_lines(&static_stderr, "static");
+    let static_line = static_stats.last().expect("no static stats log line");
+    assert_eq!(stats_field(static_line, "saved"), "0", "{static_line}");
+    assert!(
+        stats_field(static_line, "motion_evaluated")
+            .parse::<u64>()
+            .unwrap()
+            > 0,
+        "{static_line}"
+    );
+    assert_eq!(
+        stats_field(static_line, "motion_triggered"),
+        "0",
+        "{static_line}"
+    );
+    assert_eq!(
+        stats_field(static_line, "latency_ms"),
+        "n/a",
+        "the static clip invoked tensor_filter: {static_line}"
+    );
+    assert!(
+        stats_field(static_line, "motion_skipped")
+            .parse::<u64>()
+            .unwrap()
+            > 0,
+        "{static_line}"
+    );
+    let static_index = SqliteIndex::open(&static_database).unwrap();
+    assert!(
+        static_index.frames().unwrap().is_empty(),
+        "the static clip indexed detector frames"
+    );
+    drop(static_index);
+
+    let moving_root = directory.path().join("moving-detections");
+    let moving_database = directory.path().join("moving.sqlite3");
+    let moving_config = directory.path().join("moving.toml");
+    write_motion_config(
+        &moving_config,
+        &model,
+        &labels,
+        &moving_root,
+        &moving_video,
+        &moving_database,
+        "moving",
+    );
+    let moving_stderr = run_daemon_capture_stderr(&moving_config);
+    let moving_directory = moving_root.join("moving");
+    let jpegs = managed_jpegs(&moving_directory);
+    assert!(
+        !jpegs.is_empty(),
+        "the moving clip did not save detector frames: {moving_stderr}"
+    );
+    let sidecars = managed_sidecars(&moving_directory);
+    assert_eq!(
+        sidecars.len(),
+        jpegs.len(),
+        "moving clip frames and sidecars differ: {jpegs:?} {sidecars:?}"
+    );
+    let moving_stats = stats_lines(&moving_stderr, "moving");
+    let moving_line = moving_stats.last().expect("no moving stats log line");
+    assert_eq!(
+        stats_field(moving_line, "saved").parse::<u64>().unwrap(),
+        jpegs.len() as u64,
+        "{moving_line}"
+    );
+    assert!(
+        stats_field(moving_line, "motion_evaluated")
+            .parse::<u64>()
+            .unwrap()
+            > 0,
+        "{moving_line}"
+    );
+    assert!(
+        stats_field(moving_line, "motion_triggered")
+            .parse::<u64>()
+            .unwrap()
+            > 0,
+        "{moving_line}"
+    );
+    let moving_index = SqliteIndex::open(&moving_database).unwrap();
+    let frames = moving_index.frames().unwrap();
+    assert_eq!(frames.len(), jpegs.len());
+    assert_eq!(frames[0].camera_id, "moving");
+}
+
+#[test]
+fn motion_gating_does_not_emit_saved_frame_events_for_a_static_clip() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("static-events.webm");
+    make_pattern_video(&video, "black");
+    let output_root = directory.path().join("detections");
+    let config_path = directory.path().join("static-events.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-motion-events"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+metadata = true
+
+[motion]
+enabled = true
+analysis_width = 32
+analysis_height = 24
+pixel_threshold = 10
+min_changed_ratio = 0.001
+hold_seconds = 0.0
+evaluation_interval_ms = 0
+
+[[cameras]]
+id = "static"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+    let config = Config::load(&config_path).unwrap();
+    let detector = Arc::new(pharus::resolve_detector(&config.detector).unwrap());
+    let (publisher, receiver) = pharus::event_channel(256);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_consumer = Arc::clone(&seen);
+    let consumer = EventConsumer::spawn(receiver, move |event| {
+        seen_consumer.lock().unwrap().push(event);
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task = spawn_camera_with_options(
+        config.cameras[0].clone(),
+        detector,
+        config.output.clone(),
+        PipelineConfig::default(),
+        Duration::from_secs(15),
+        Arc::clone(&shutdown),
+        CameraRuntimeOptions {
+            stats_interval: Some(Duration::from_secs(60)),
+            events: Some(publisher),
+            metrics_enabled: false,
+            motion: config.motion.clone(),
+        },
+    );
+    task.handle.join().unwrap();
+    consumer.stop();
+    let events = seen.lock().unwrap().clone();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, DaemonEvent::FrameSaved { .. })),
+        "the static motion-gated clip emitted FrameSaved: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DaemonEvent::StatsSummary { stats, final_update: true, .. }
+                if stats.saved == 0
+                    && stats.motion.is_some_and(|motion| {
+                        motion.triggered == 0 && motion.skipped > 0
+                    })
+        )),
+        "no final motion stats summary: {events:?}"
+    );
+    assert!(managed_jpegs(&output_root.join("static")).is_empty());
 }
 
 #[test]
@@ -2401,6 +2695,7 @@ height = 240
             stats_interval: Some(Duration::from_secs(60)),
             events: Some(publisher),
             metrics_enabled: false,
+            motion: Default::default(),
         },
     );
     task.handle.join().unwrap();
