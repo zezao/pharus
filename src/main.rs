@@ -9,9 +9,9 @@ use anyhow::{bail, Context, Result};
 use gstreamer as gst;
 
 use pharus::{
-    event_channel, spawn_camera_with_options_and_index, CameraRuntimeOptions, Config, DaemonEvent,
-    DisplayMode, DisplayPipeline, EventConsumer, IndexService, MetricsServer, MetricsStore,
-    PipelineEvent,
+    event_channel, spawn_camera_with_options_and_index, ApiServer, CameraRuntimeOptions, Config,
+    DaemonEvent, DisplayMode, DisplayPipeline, EventConsumer, IndexService, MetricsServer,
+    MetricsStore, PipelineEvent,
 };
 
 fn main() -> Result<()> {
@@ -74,6 +74,18 @@ fn main() -> Result<()> {
                 format!(
                     "cannot start the metrics endpoint on {}",
                     config.metrics.bind
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let api_server = if config.api.enabled {
+        Some(
+            ApiServer::start(&config.index.path, &config.api).with_context(|| {
+                format!(
+                    "cannot start the API endpoint or the SQLite index at {}",
+                    config.index.path.display()
                 )
             })?,
         )
@@ -187,6 +199,9 @@ fn main() -> Result<()> {
     }
 
     shutdown.store(true, Ordering::SeqCst);
+    if let Some(server) = api_server {
+        server.stop();
+    }
     if let Some(server) = metrics_server {
         server.stop();
     }

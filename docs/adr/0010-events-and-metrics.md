@@ -9,6 +9,7 @@
   - [ADR 0003](0003-thin-rust-supervisor.md)
   - [ADR 0005](0005-saved-frame-output.md)
   - [ADR 0009](0009-camera-statistics.md)
+  - [ADR 0012](0012-http-query-api.md)
 
 ## Context
 

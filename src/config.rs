@@ -155,6 +155,94 @@ pub const DEFAULT_STATS_INTERVAL_SECONDS: u64 = 60;
 pub const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9100";
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_INDEX_PATH: &str = "pharus-index.sqlite3";
+pub const DEFAULT_API_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_API_MAX_CONNECTIONS: usize = 16;
+pub const DEFAULT_API_REQUEST_TIMEOUT_MS: u64 = 2000;
+pub const DEFAULT_API_DEFAULT_LIMIT: usize = 50;
+pub const DEFAULT_API_MAX_LIMIT: usize = 200;
+pub const MAX_API_CONNECTIONS: usize = 256;
+pub const MAX_API_REQUEST_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_API_LIMIT: usize = 1000;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_api_bind")]
+    pub bind: String,
+    #[serde(default = "default_api_max_connections")]
+    pub max_connections: usize,
+    #[serde(default = "default_api_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_api_default_limit")]
+    pub default_limit: usize,
+    #[serde(default = "default_api_max_limit")]
+    pub max_limit: usize,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_api_bind(),
+            max_connections: default_api_max_connections(),
+            request_timeout_ms: default_api_request_timeout_ms(),
+            default_limit: default_api_default_limit(),
+            max_limit: default_api_max_limit(),
+        }
+    }
+}
+
+impl ApiConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_connections == 0 || self.max_connections > MAX_API_CONNECTIONS {
+            bail!("api.max_connections must be between 1 and {MAX_API_CONNECTIONS}");
+        }
+        if self.request_timeout_ms == 0 || self.request_timeout_ms > MAX_API_REQUEST_TIMEOUT_MS {
+            bail!("api.request_timeout_ms must be between 1 and {MAX_API_REQUEST_TIMEOUT_MS}");
+        }
+        if self.max_limit == 0 || self.max_limit > MAX_API_LIMIT {
+            bail!("api.max_limit must be between 1 and {MAX_API_LIMIT}");
+        }
+        if self.default_limit == 0 || self.default_limit > self.max_limit {
+            bail!(
+                "api.default_limit must be between 1 and api.max_limit ({})",
+                self.max_limit
+            );
+        }
+        self.bind_addr()?;
+        Ok(())
+    }
+
+    pub fn bind_addr(&self) -> Result<SocketAddr> {
+        self.bind.parse::<SocketAddr>().with_context(|| {
+            format!(
+                "api.bind must be an IP:PORT socket address, got {:?}",
+                self.bind
+            )
+        })
+    }
+}
+
+fn default_api_bind() -> String {
+    DEFAULT_API_BIND.to_string()
+}
+
+fn default_api_max_connections() -> usize {
+    DEFAULT_API_MAX_CONNECTIONS
+}
+
+fn default_api_request_timeout_ms() -> u64 {
+    DEFAULT_API_REQUEST_TIMEOUT_MS
+}
+
+fn default_api_default_limit() -> usize {
+    DEFAULT_API_DEFAULT_LIMIT
+}
+
+fn default_api_max_limit() -> usize {
+    DEFAULT_API_MAX_LIMIT
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct IndexConfig {
@@ -305,6 +393,8 @@ pub struct Config {
     pub metrics: MetricsConfig,
     #[serde(default)]
     pub index: IndexConfig,
+    #[serde(default)]
+    pub api: ApiConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -323,6 +413,12 @@ impl Config {
         self.output.validate()?;
         self.metrics.validate()?;
         self.index.validate()?;
+        self.api.validate()?;
+        if self.api.enabled && !self.index.enabled {
+            bail!(
+                "api.enabled requires index.enabled = true so the API has a SQLite index to query"
+            );
+        }
         if self.cameras.is_empty() {
             bail!("at least one camera is required");
         }
@@ -609,6 +705,81 @@ mod tests {
     }
 
     #[test]
+    fn api_defaults_to_disabled_loopback_with_bounded_limits() {
+        let api: ApiConfig = toml::from_str("").unwrap();
+        assert!(!api.enabled);
+        assert_eq!(api.bind, "127.0.0.1:8080");
+        assert_eq!(api.max_connections, 16);
+        assert_eq!(api.request_timeout_ms, 2000);
+        assert_eq!(api.default_limit, 50);
+        assert_eq!(api.max_limit, 200);
+        assert_eq!(api.bind_addr().unwrap().to_string(), "127.0.0.1:8080");
+        let defaults = ApiConfig::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.bind, "127.0.0.1:8080");
+        assert_eq!(defaults.max_connections, 16);
+        assert_eq!(defaults.request_timeout_ms, 2000);
+        assert_eq!(defaults.default_limit, 50);
+        assert_eq!(defaults.max_limit, 200);
+        defaults.validate().unwrap();
+    }
+
+    #[test]
+    fn api_config_parses_and_validates_bind_limits_and_timeouts() {
+        let custom: ApiConfig = toml::from_str(
+            "enabled = true\n\
+             bind = \"127.0.0.1:0\"\n\
+             max_connections = 4\n\
+             request_timeout_ms = 500\n\
+             default_limit = 10\n\
+             max_limit = 20\n",
+        )
+        .unwrap();
+        assert!(custom.enabled);
+        assert_eq!(custom.bind, "127.0.0.1:0");
+        assert_eq!(custom.max_connections, 4);
+        assert_eq!(custom.request_timeout_ms, 500);
+        assert_eq!(custom.default_limit, 10);
+        assert_eq!(custom.max_limit, 20);
+        custom.validate().unwrap();
+
+        let bad_bind: ApiConfig = toml::from_str("bind = \"localhost\"\n").unwrap();
+        assert!(bad_bind.validate().is_err());
+
+        let zero_connections: ApiConfig = toml::from_str("max_connections = 0\n").unwrap();
+        assert!(zero_connections.validate().is_err());
+
+        let too_many_connections: ApiConfig = toml::from_str("max_connections = 257\n").unwrap();
+        assert!(too_many_connections.validate().is_err());
+
+        let zero_timeout: ApiConfig = toml::from_str("request_timeout_ms = 0\n").unwrap();
+        assert!(zero_timeout.validate().is_err());
+
+        let huge_timeout: ApiConfig = toml::from_str("request_timeout_ms = 60001\n").unwrap();
+        assert!(huge_timeout.validate().is_err());
+
+        let zero_limit: ApiConfig = toml::from_str("default_limit = 0\n").unwrap();
+        assert!(zero_limit.validate().is_err());
+
+        let zero_max_limit: ApiConfig =
+            toml::from_str("default_limit = 1\nmax_limit = 0\n").unwrap();
+        assert!(zero_max_limit.validate().is_err());
+
+        let default_above_max: ApiConfig =
+            toml::from_str("default_limit = 50\nmax_limit = 20\n").unwrap();
+        assert!(default_above_max.validate().is_err());
+
+        let too_large_max: ApiConfig = toml::from_str("max_limit = 1001\n").unwrap();
+        assert!(too_large_max.validate().is_err());
+
+        let bad_type: Result<ApiConfig, _> = toml::from_str("enabled = \"yes\"\n");
+        assert!(bad_type.is_err());
+
+        let negative: Result<ApiConfig, _> = toml::from_str("max_connections = -1\n");
+        assert!(negative.is_err());
+    }
+
+    #[test]
     fn index_defaults_to_disabled_with_a_default_path() {
         let index: IndexConfig = toml::from_str("").unwrap();
         assert!(!index.enabled);
@@ -685,6 +856,12 @@ height = 240
         assert_eq!(config.metrics.event_queue_capacity, 256);
         assert!(!config.index.enabled);
         assert_eq!(config.index.path, PathBuf::from(DEFAULT_INDEX_PATH));
+        assert!(!config.api.enabled);
+        assert_eq!(config.api.bind, "127.0.0.1:8080");
+        assert_eq!(config.api.max_connections, 16);
+        assert_eq!(config.api.request_timeout_ms, 2000);
+        assert_eq!(config.api.default_limit, 50);
+        assert_eq!(config.api.max_limit, 200);
         config.validate().unwrap();
 
         let indexed: Config = toml::from_str(&base(
@@ -709,5 +886,37 @@ height = 240
         let bad_bind: Config =
             toml::from_str(&base("[metrics]\nenabled = true\nbind = \"localhost\"\n")).unwrap();
         assert!(bad_bind.validate().is_err());
+
+        let api_without_index: Config =
+            toml::from_str(&base("[api]\nenabled = true\nbind = \"127.0.0.1:0\"\n")).unwrap();
+        let error = api_without_index.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("api.enabled requires index.enabled"),
+            "{error:#}"
+        );
+
+        let api_with_index: Config = toml::from_str(&base(
+            "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n\
+             [api]\nenabled = true\nbind = \"127.0.0.1:0\"\n",
+        ))
+        .unwrap();
+        assert!(api_with_index.api.enabled);
+        api_with_index.validate().unwrap();
+
+        let bad_api_bind: Config = toml::from_str(&base(
+            "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n\
+             [api]\nenabled = true\nbind = \"127.0.0.1\"\n",
+        ))
+        .unwrap();
+        assert!(bad_api_bind.validate().is_err());
+
+        let bad_api_limits: Config = toml::from_str(&base(
+            "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n\
+             [api]\nenabled = true\ndefault_limit = 300\nmax_limit = 200\n",
+        ))
+        .unwrap();
+        assert!(bad_api_limits.validate().is_err());
     }
 }

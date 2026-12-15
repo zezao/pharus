@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 13)
+- Status: Accepted (revision 14)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -15,6 +15,7 @@
   - [ADR 0009](../adr/0009-camera-statistics.md)
   - [ADR 0010](../adr/0010-events-and-metrics.md)
   - [ADR 0011](../adr/0011-sqlite-index.md)
+  - [ADR 0012](../adr/0012-http-query-api.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -38,9 +39,11 @@ Three rules shape the design:
    [ADR 0007](../adr/0007-label-filters.md),
    [ADR 0009](../adr/0009-camera-statistics.md)). Optional observability
    outside the media path publishes typed events on a bounded non-blocking
-   channel, serves a small Prometheus endpoint, and can consume those events in
-   an optional SQLite index ([ADR 0010](../adr/0010-events-and-metrics.md),
-   [ADR 0011](../adr/0011-sqlite-index.md)).
+   channel, serves a small Prometheus endpoint, can consume those events in
+   an optional SQLite index, and serves an optional read-only JSON query API
+   over that index ([ADR 0010](../adr/0010-events-and-metrics.md),
+   [ADR 0011](../adr/0011-sqlite-index.md),
+   [ADR 0012](../adr/0012-http-query-api.md)).
 2. **Finish a thin slice.** One camera end to end, then many. A demoable result
    beats an ambitious design.
 3. **Runnable by a stranger.** Someone with no camera and no Coral can run
@@ -72,8 +75,9 @@ Anything not in this document is in the [roadmap](../roadmap.md).
   pruning, without per-frame logging.
 - Optionally publish typed daemon events through a bounded non-blocking channel
   with explicit drop accounting, optionally expose per-camera B2 counters
-  and health metrics in Prometheus text format, and optionally record saved
-  frames and their decoded detections in a SQLite index.
+  and health metrics in Prometheus text format, optionally record saved
+  frames and their decoded detections in a SQLite index, and optionally serve
+  a loopback-default read-only HTTP query API over that index.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -85,8 +89,8 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 Everything below is deferred to the [roadmap](../roadmap.md):
 
 - Downstream application consumers beyond the optional typed event channel,
-  read-only metrics endpoint, and SQLite index: MQTT, HTTP query API, web UI,
-  Home Assistant.
+  read-only metrics endpoint, SQLite index, and read-only HTTP query API: MQTT,
+  web UI, Home Assistant.
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
 - Multiple detectors, other accelerators, hardware decoding.
@@ -103,7 +107,9 @@ optional metadata/label filter/statistics/index path is the one place Rust
 decodes detector tensors (C1/B1/A4/B2/E1); the native chain still draws boxes,
 gates, encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
 The optional SQLite index is off by default and consumes the typed event stream
-on a dedicated bounded writer thread.
+on a dedicated bounded writer thread. The optional HTTP query API is also off
+by default, requires the index, and reads it through separate read-only SQLite
+connections in bounded worker threads.
 
 ## 3. Decisions at a Glance
 
@@ -117,6 +123,7 @@ on a dedicated bounded writer thread.
 | D9 | Periodic and on-stop per-camera statistics from native counters plus supervisor event counts, reusing the detection appsink | [ADR 0009](../adr/0009-camera-statistics.md) | Accepted |
 | D10 | Typed daemon events on a bounded non-blocking channel plus an optional loopback-default Prometheus metrics endpoint | [ADR 0010](../adr/0010-events-and-metrics.md) | Accepted |
 | D11 | Optional SQLite index of saved frames and detections fed by the typed event stream through a bounded writer queue | [ADR 0011](../adr/0011-sqlite-index.md) | Accepted |
+| D12 | Optional read-only, loopback-default HTTP JSON query API over the SQLite index with bounded workers, timeouts, and pages | [ADR 0012](../adr/0012-http-query-api.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -145,6 +152,7 @@ on a dedicated bounded writer thread.
 | Per-camera statistics | Native `videorate` in/out/drop, queue levels, `tensor_filter latency=1`, `multifilesink` stats; Rust supervisor samples properties, counts finalized/rejected/pruned frames, and reuses the appsink decoder for detection counts |
 | Daemon events and metrics | Camera supervisors call non-blocking `try_send` into a bounded `sync_channel`; a consumer thread updates in-memory metrics state; an optional `TcpListener` thread serves `GET /metrics` in Prometheus text format without touching camera pipelines |
 | Optional SQLite index | Event consumer forwards `FrameSaved`/`FramePruned` events with non-blocking `try_send` to a bounded queue; a dedicated `pharus-index` thread owns `rusqlite` and writes saved frames/detections/removals |
+| Optional HTTP query API | A dedicated `pharus-api` listener thread and bounded per-connection workers answer read-only `GET` requests from separate read-only SQLite connections; camera supervisors and the index writer never perform HTTP work |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -182,6 +190,7 @@ on a dedicated bounded writer thread.
  │                                                                         │
  │  bounded event channel ─► metrics consumer + optional bounded index     │
  │                                              queue ─► SQLite writer thread│
+ │  optional API listener/worker threads ─► read-only SQLite connections   │
  │  All tensor_filter elements target the same model and share the Coral.  │
  └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -791,6 +800,56 @@ path = "pharus-index.sqlite3"      # created only when enabled
   safety remain unchanged. Details and alternatives are in
   [ADR 0011](../adr/0011-sqlite-index.md).
 
+### 7.7 Optional HTTP query API
+
+`[api]` defaults to disabled and binds nothing:
+
+```toml
+[api]
+enabled = false                 # read-only HTTP query API; requires index.enabled
+bind = "127.0.0.1:8080"         # loopback IP:PORT by default
+max_connections = 16            # bounded concurrent workers (1..=256)
+request_timeout_ms = 2000       # request/response deadline (1..=60000 ms)
+default_limit = 50              # default GET /frames page size
+max_limit = 200                 # maximum GET /frames page size (1..=1000)
+```
+
+- The API is a read-only application-layer consumer of the E1 index. With
+  `enabled = false`, no socket is bound, no thread is started, and no API state
+  is created. Enabling the API without `index.enabled = true` fails config
+  validation clearly; invalid binds/limits/timeouts fail validation too.
+- `src/api.rs` uses a dependency-free `std::net::TcpListener` and bounded
+  per-connection worker threads (no new HTTP crate or async runtime). Each
+  worker has short socket I/O timeouts, a `request_timeout_ms` deadline, a
+  hard 8 KiB request-header limit, and checks an atomic shutdown flag. Excess
+  connections over `max_connections` are dropped. Slow, malformed, or stalled
+  clients cannot block other requests, camera supervisors, events, or index
+  writes.
+- `ApiServer::start` validates read-only SQLite access and the schema version,
+  then binds the listener. It runs in `main` after `IndexService::start`
+  (which creates/opens the schema) and before camera supervisors start, so
+  explicit setup failures fail fast. On shutdown the API server stops before
+  the event consumer and index writer.
+- All API queries use separate read-only SQLite connections
+  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, five-second busy timeout),
+  never write/checkpoint/configure journal mode, and tolerate concurrent WAL
+  readers. They are parameterized, deterministic, and bounded.
+- `GET /health` returns JSON status/version and frame/detection counts.
+  `GET /frames` returns newest-first frame summaries
+  (`timestamp_unix_ns DESC, camera_id ASC, filename ASC`) with optional
+  `camera`, `label`, inclusive `from_unix_ns`/`to_unix_ns`, `limit`, and
+  `offset` filters and bounded pagination (`limit + 1` fetch for `has_more`;
+  offset capped at `1_000_000`). `GET /frames/{id}` returns one frame with its
+  detections. Only `GET` is accepted; unknown routes return 404, non-GET
+  methods return 405 with `Allow: GET`, bad/malformed/oversized requests return
+  400/408/431, and errors use a JSON error object. There are no mutation or
+  file-serving endpoints.
+- The API is loopback-default and has no TLS/auth/keep-alive; this limitation is
+  documented. Media pipelines, camera supervision, naming, sidecars, filters,
+  raw pairing, caps, retention, B2 stats, B3 events, B4 metrics, and E1 index
+  semantics are unchanged. Details and tradeoffs are in
+  [ADR 0012](../adr/0012-http-query-api.md).
+
 ## 8. Camera Lifecycle and Supervision
 
 Each camera has one supervisor thread (standard library threads, no async
@@ -836,7 +895,10 @@ loop:
   metrics HTTP listener, event consumer, and SQLite index writer are separate
   threads with bounded queues and never enter a media callback or block a
   supervisor. The optional SQLite index runs on its own thread so disk writes
-  cannot delay the event consumer or camera threads.
+  cannot delay the event consumer or camera threads. The optional HTTP query
+  API listener and bounded connection workers are separate threads that open
+  read-only SQLite connections; they never enter a media callback or block a
+  supervisor or index writer.
 - If the detector cannot be opened at startup (for example the Coral is not
   found), Pharus exits with a non-zero status and a clear message instead of
   retrying forever.
@@ -886,6 +948,14 @@ event_queue_capacity = 256   # bounded daemon event channel; must be positive
 [index]
 enabled = false              # optional SQLite index of saved frames; default false
 path = "pharus-index.sqlite3" # database file; created only when enabled
+
+[api]
+enabled = false              # optional read-only JSON query API; requires index.enabled
+bind = "127.0.0.1:8080"      # loopback IP:PORT by default
+max_connections = 16         # bounded concurrent connections/workers
+request_timeout_ms = 2000    # request/response deadline in milliseconds
+default_limit = 50           # GET /frames default page size
+max_limit = 200              # GET /frames maximum page size
 
 [[cameras]]
 id = "cam0"
@@ -938,6 +1008,12 @@ Validation:
   an enabled database that cannot be opened/initialized or has an unsupported
   schema version fails startup with the path; when enabled the detector decoder
   mode must have a Rust metadata decoder;
+- `api.enabled` defaults to `false` and requires `index.enabled = true`;
+  `api.bind` defaults to `127.0.0.1:8080` and must parse as an `IP:PORT`
+  `SocketAddr`; `api.max_connections` is in `1..=256`,
+  `api.request_timeout_ms` in `1..=60000`, `api.max_limit` in `1..=1000`, and
+  `api.default_limit` in `1..=api.max_limit`; an enabled listener that cannot
+  bind fails startup with the address in the error;
 - `loop` is only allowed for `file://` URIs;
 - every URI and path inserted into the pipeline template is parse-safe or
   passed through the tested quoting helper.
@@ -1044,6 +1120,15 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
 - Pipeline index rendering: disabled renders unchanged; enabled adds one
   detection appsink branch, counter `post-messages=true`, and omits native
   `max-files` without changing counter locations, staging, or stats hooks.
+- HTTP query API config/query/HTTP: `[api]` defaults disabled loopback with
+  bounded workers/timeouts/limits, rejects bad types/binds/limits and
+  API-without-index; read-only SQLite queries filter by camera/label/time
+  range, order deterministically, paginate with `has_more`, return full frame
+  details with detections, and reject writes/unsupported schemas; HTTP
+  endpoints return the JSON health/list/detail schemas, reject unknown
+  methods/routes/bad queries/malformed/oversized requests and limits with JSON
+  errors, isolate slow clients, bound connections, fail clearly on bind or
+  unusable index, and tolerate concurrent WAL writers.
 - Backoff schedule and reset.
 
 ### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
@@ -1087,6 +1172,12 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   and fails fast with a clear error if its configured bind address is occupied.
 - A metrics-disabled config with a configured bind address never binds it and
   keeps files/logs unchanged.
+- An API-enabled CPU daemon with the index enabled serves `/health`,
+  filtered/paginated `/frames`, and `/frames/{id}` with detections for frames
+  indexed during the run, shuts the listener down on SIGINT, and fails fast
+  with clear errors when API is enabled without the index or when its bind
+  address is occupied. A disabled API does not bind its configured address and
+  leaves output unchanged.
 - An index-enabled CPU daemon records saved frames (and raw siblings when
   enabled) with timestamps/dimensions/detections in SQLite across restarts,
   writes no sidecars when metadata is off, matches sidecar detections when
@@ -1117,10 +1208,13 @@ instructions, final example configs, and README are in place. The demo media
 stays local because large assets are not committed. Optional structured
 detection metadata (roadmap C1/B1), label filters (roadmap A4), raw frames
 (roadmap A6), per-camera statistics (roadmap B2), typed events (roadmap B3),
-the Prometheus metrics endpoint (roadmap B4), and the SQLite index (roadmap E1)
-are implemented and documented; metadata, label filters, raw frames, metrics,
-and the SQLite index are opt-in features, while stats logs are on by default
-and can be disabled with `supervision.stats_interval_seconds = 0`.
+the Prometheus metrics endpoint (roadmap B4), the SQLite index (roadmap E1),
+and the read-only HTTP query API (roadmap E3) are implemented and documented;
+the HTTP query API design is in
+[ADR 0012](../adr/0012-http-query-api.md). Metadata, label filters, raw
+frames, metrics, the SQLite index, and the HTTP query API are opt-in features,
+while stats logs are on by default and can be disabled with
+`supervision.stats_interval_seconds = 0`.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -1221,6 +1315,14 @@ and can be disabled with `supervision.stats_interval_seconds = 0`.
     prune events remove rows for files deleted by caps/retention. Native
     `max-files` is omitted while indexing so the supervisor tracks removals.
     See [ADR 0011](../adr/0011-sqlite-index.md).
+8h. **HTTP query API scope and exposure.** The E3 API is read-only,
+    requires the SQLite index, defaults off and loopback-only, and has no
+    TLS/auth. It uses separate read-only SQLite connections with busy timeouts
+    and bounded worker threads, pages, and deadlines so slow clients and read
+    contention do not block cameras or the index writer. Responses cover index
+    rows only (no JPEG/file serving or sidecar parsing), pages use bounded
+    offsets, and there are no mutation endpoints. See
+    [ADR 0012](../adr/0012-http-query-api.md).
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.

@@ -1,3 +1,4 @@
+pub mod api;
 pub mod camera;
 pub mod config;
 pub mod display;
@@ -9,15 +10,19 @@ pub mod model;
 pub mod pipeline;
 pub mod stats;
 
+pub use api::{ApiServer, MAX_API_OFFSET};
 pub use camera::{
     spawn_camera, spawn_camera_with_options, spawn_camera_with_options_and_index,
     spawn_camera_with_stats, CameraRuntimeOptions, CameraTask, DEFAULT_STATS_INTERVAL,
     METRICS_SAMPLE_INTERVAL,
 };
 pub use config::{
-    Backend, CameraConfig, Config, DetectorConfig, Device, DisplayMode, IndexConfig, MetricsConfig,
-    NamingMode, OutputConfig, PipelineConfig, SupervisionConfig, DEFAULT_EVENT_QUEUE_CAPACITY,
-    DEFAULT_INDEX_PATH, DEFAULT_METRICS_BIND, DEFAULT_STATS_INTERVAL_SECONDS,
+    ApiConfig, Backend, CameraConfig, Config, DetectorConfig, Device, DisplayMode, IndexConfig,
+    MetricsConfig, NamingMode, OutputConfig, PipelineConfig, SupervisionConfig, DEFAULT_API_BIND,
+    DEFAULT_API_DEFAULT_LIMIT, DEFAULT_API_MAX_CONNECTIONS, DEFAULT_API_MAX_LIMIT,
+    DEFAULT_API_REQUEST_TIMEOUT_MS, DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_INDEX_PATH,
+    DEFAULT_METRICS_BIND, DEFAULT_STATS_INTERVAL_SECONDS, MAX_API_CONNECTIONS, MAX_API_LIMIT,
+    MAX_API_REQUEST_TIMEOUT_MS,
 };
 pub use display::{render_display_pipeline, DisplayPipeline, TileLayout};
 pub use events::{
@@ -25,8 +30,8 @@ pub use events::{
     EventCountersSnapshot, EventPublisher, EventReceiver, EventSendError, FrameRejectReason,
 };
 pub use index::{
-    IndexCountersSnapshot, IndexHandle, IndexService, IndexedFrame, SqliteIndex,
-    INDEX_QUEUE_CAPACITY,
+    FrameDetail, FramePage, FrameQuery, FrameSummary, IndexCountersSnapshot, IndexHandle,
+    IndexService, IndexedFrame, SqliteIndex, INDEX_QUEUE_CAPACITY,
 };
 pub use metadata::{
     supports_detection_decoder, validate_index_detector, validate_label_filter_detector,

@@ -14,8 +14,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 2. Demo/GIF polish (G2); the CI asset cache (G1) is done.
 3. Observability: structured metadata (B1), Rust detection decoding (C1),
    label filters (A4), raw frames (A6), per-camera statistics (B2), typed
-   events (B3), the Prometheus metrics endpoint (B4), and the SQLite index (E1)
-   are done.
+   events (B3), the Prometheus metrics endpoint (B4), the SQLite index (E1),
+   and the read-only HTTP query API (E3) are done.
 4. Recording (D1) and the remaining detection/application features (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -66,9 +66,16 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 |---|---|---|---|
 | E1 | SQLite index of detections and files | **Done, optional:** `[index] enabled = false` by default, `path = "pharus-index.sqlite3"` | `src/index.rs` consumes `FrameSaved`/`FramePruned` events from the typed stream through a second bounded non-blocking queue into a dedicated `rusqlite` writer thread. Stores frames (camera, filename, optional raw sibling, UTC time, dimensions) and per-detection label/class/score/boxes; idempotent duplicates, persists across restarts, prunes rows with caps/retention, and works without metadata sidecars. Requires a supported Rust decoder mode and fails startup clearly on path/schema errors. See [ADR 0011](adr/0011-sqlite-index.md) |
 | E2 | MQTT | Needs B3 | A consumer of the event stream |
-| E3 | HTTP API | Needs E1 | Rust, for example with Axum |
-| E4 | Web UI | Needs E3 | Separate front end |
+| E3 | HTTP API | **Done, optional:** `[api] enabled = false` by default, requires `index.enabled = true`, loopback `bind = "127.0.0.1:8080"`, bounded `max_connections = 16`, `request_timeout_ms = 2000`, `default_limit = 50`, `max_limit = 200` | Dependency-free `std::net` JSON server in `src/api.rs`: `GET /health`, `GET /frames` with camera/label/time-range filters and bounded limit/offset pagination, and `GET /frames/{id}` with detections. Read-only SQLite connections with busy timeout and WAL readers, parameterized queries, deterministic newest-first ordering, bounded workers/timeouts, strict method/route/query handling, and JSON errors; no mutation endpoints, TLS, or auth. See [ADR 0012](adr/0012-http-query-api.md) |
+| E4 | Web UI | Needs E3 | Separate front end; can consume `/health`, `/frames`, and `/frames/{id}` |
 | E5 | Home Assistant integration | Needs E2 | MQTT discovery |
+
+E3 follow-ups: keep the API read-only and loopback-default; if a web UI or
+public deployment is added, decide thumbnail/file serving and path safety
+separately, add TLS/auth or a documented reverse-proxy boundary, and consider
+cursor pagination or connection reuse if query volume grows. The E3 API
+requires the E1 index (no sidecar backfill) and does not expose mutation
+endpoints or streaming media.
 
 ## F. Platform
 

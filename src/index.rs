@@ -8,7 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OpenFlags};
+use serde::Serialize;
 
 use crate::events::{DaemonEvent, EventSendError};
 use crate::metadata::{BoxMetadata, Detection, NormalizedBox};
@@ -68,6 +70,48 @@ pub struct IndexedFrame {
     pub detections: Vec<Detection>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameQuery {
+    pub camera_id: Option<String>,
+    pub label: Option<String>,
+    pub from_unix_ns: Option<u64>,
+    pub to_unix_ns: Option<u64>,
+    pub limit: usize,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FrameSummary {
+    pub id: i64,
+    pub camera_id: String,
+    pub filename: String,
+    pub raw_filename: Option<String>,
+    pub timestamp: String,
+    pub timestamp_unix_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    pub detection_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FramePage {
+    pub frames: Vec<FrameSummary>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FrameDetail {
+    pub id: i64,
+    pub camera_id: String,
+    pub filename: String,
+    pub raw_filename: Option<String>,
+    pub timestamp: String,
+    pub timestamp_unix_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    pub detections: Vec<Detection>,
+}
+
 pub struct SqliteIndex {
     connection: Connection,
 }
@@ -100,6 +144,40 @@ impl SqliteIndex {
             )
             .with_context(|| format!("cannot configure SQLite index {}", path.display()))?;
         init_schema(&mut connection, path)?;
+        Ok(Self { connection })
+    }
+
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            bail!(
+                "index.path must be a SQLite file path, got a directory: {}",
+                path.display()
+            );
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .with_context(|| format!("cannot open SQLite index read-only {}", path.display()))?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .with_context(|| format!("cannot configure SQLite index {}", path.display()))?;
+        connection
+            .execute_batch("PRAGMA query_only = ON;\nPRAGMA foreign_keys = ON;")
+            .with_context(|| format!("cannot configure SQLite index {}", path.display()))?;
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .with_context(|| {
+                format!("cannot read SQLite index schema version {}", path.display())
+            })?;
+        if version != SCHEMA_VERSION {
+            bail!(
+                "unsupported SQLite index schema version {version} in {} (expected {SCHEMA_VERSION})",
+                path.display()
+            );
+        }
         Ok(Self { connection })
     }
 
@@ -270,6 +348,180 @@ impl SqliteIndex {
             });
         }
         Ok(frames)
+    }
+
+    pub fn query_frames(&self, query: &FrameQuery) -> Result<FramePage> {
+        if query.limit == 0 {
+            bail!("frame query limit must be positive");
+        }
+        if let (Some(from), Some(to)) = (query.from_unix_ns, query.to_unix_ns) {
+            if from > to {
+                bail!("frame query start time must not exceed end time");
+            }
+        }
+        let fetch_limit = query
+            .limit
+            .checked_add(1)
+            .context("frame query limit is too large")?;
+        let limit = i64::try_from(fetch_limit).context("frame query limit is too large")?;
+        let offset = i64::try_from(query.offset).context("frame query offset is too large")?;
+        let mut sql = String::from(
+            "SELECT f.id, f.camera_id, f.filename, f.raw_filename, f.timestamp, \
+             f.timestamp_unix_ns, f.width, f.height, \
+             (SELECT COUNT(*) FROM detections d WHERE d.frame_id = f.id) AS detection_count \
+             FROM frames f",
+        );
+        let mut clauses = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        if let Some(camera_id) = &query.camera_id {
+            clauses.push("f.camera_id = ?");
+            values.push(Value::Text(camera_id.clone()));
+        }
+        if let Some(label) = &query.label {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM detections d WHERE d.frame_id = f.id AND d.label = ?)",
+            );
+            values.push(Value::Text(label.clone()));
+        }
+        if let Some(from_unix_ns) = query.from_unix_ns {
+            let from =
+                i64::try_from(from_unix_ns).context("frame query start time is too large")?;
+            clauses.push("f.timestamp_unix_ns >= ?");
+            values.push(Value::Integer(from));
+        }
+        if let Some(to_unix_ns) = query.to_unix_ns {
+            let to = i64::try_from(to_unix_ns).context("frame query end time is too large")?;
+            clauses.push("f.timestamp_unix_ns <= ?");
+            values.push(Value::Integer(to));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(
+            " ORDER BY f.timestamp_unix_ns DESC, f.camera_id ASC, f.filename ASC \
+             LIMIT ? OFFSET ?",
+        );
+        values.push(Value::Integer(limit));
+        values.push(Value::Integer(offset));
+
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?;
+        let mut frames = Vec::new();
+        for row in rows {
+            let (
+                id,
+                camera_id,
+                filename,
+                raw_filename,
+                timestamp,
+                timestamp_unix_ns,
+                width,
+                height,
+                detection_count,
+            ) = row?;
+            frames.push(FrameSummary {
+                id,
+                camera_id,
+                filename,
+                raw_filename,
+                timestamp,
+                timestamp_unix_ns: u64::try_from(timestamp_unix_ns)
+                    .context("stored frame timestamp is negative")?,
+                width: u32::try_from(width).context("stored frame width is out of range")?,
+                height: u32::try_from(height).context("stored frame height is out of range")?,
+                detection_count: u64::try_from(detection_count)
+                    .context("stored detection count is negative")?,
+            });
+        }
+        let has_more = frames.len() > query.limit;
+        if has_more {
+            frames.truncate(query.limit);
+        }
+        Ok(FramePage { frames, has_more })
+    }
+
+    pub fn frame_detail(&self, id: i64) -> Result<Option<FrameDetail>> {
+        let mut statement = self.connection.prepare(
+            "SELECT f.id, f.camera_id, f.filename, f.raw_filename, f.timestamp, \
+             f.timestamp_unix_ns, f.width, f.height, \
+             d.label, d.class_id, d.score, d.box_x, d.box_y, d.box_width, d.box_height, \
+             d.xmin, d.ymin, d.xmax, d.ymax \
+             FROM frames f LEFT JOIN detections d ON d.frame_id = f.id \
+             WHERE f.id = ?1 ORDER BY d.id",
+        )?;
+        let mut rows = statement.query([id])?;
+        let mut detail: Option<FrameDetail> = None;
+        while let Some(row) = rows.next()? {
+            let frame_id: i64 = row.get(0)?;
+            if detail.is_none() {
+                let timestamp_unix_ns: i64 = row.get(5)?;
+                let width: i64 = row.get(6)?;
+                let height: i64 = row.get(7)?;
+                detail = Some(FrameDetail {
+                    id: frame_id,
+                    camera_id: row.get(1)?,
+                    filename: row.get(2)?,
+                    raw_filename: row.get(3)?,
+                    timestamp: row.get(4)?,
+                    timestamp_unix_ns: u64::try_from(timestamp_unix_ns)
+                        .context("stored frame timestamp is negative")?,
+                    width: u32::try_from(width).context("stored frame width is out of range")?,
+                    height: u32::try_from(height).context("stored frame height is out of range")?,
+                    detections: Vec::new(),
+                });
+            }
+            let label: Option<String> = row.get(8)?;
+            let Some(label) = label else {
+                continue;
+            };
+            let class_id: i64 = row.get(9)?;
+            let score: f64 = row.get(10)?;
+            let box_x: i64 = row.get(11)?;
+            let box_y: i64 = row.get(12)?;
+            let box_width: i64 = row.get(13)?;
+            let box_height: i64 = row.get(14)?;
+            let xmin: f64 = row.get(15)?;
+            let ymin: f64 = row.get(16)?;
+            let xmax: f64 = row.get(17)?;
+            let ymax: f64 = row.get(18)?;
+            let detection = Detection {
+                label,
+                class_id: u32::try_from(class_id)
+                    .context("stored detection class_id is out of range")?,
+                score: score as f32,
+                box_: BoxMetadata {
+                    x: u32::try_from(box_x).context("stored detection box_x is out of range")?,
+                    y: u32::try_from(box_y).context("stored detection box_y is out of range")?,
+                    width: u32::try_from(box_width)
+                        .context("stored detection box_width is out of range")?,
+                    height: u32::try_from(box_height)
+                        .context("stored detection box_height is out of range")?,
+                },
+                normalized_box: NormalizedBox {
+                    xmin: xmin as f32,
+                    ymin: ymin as f32,
+                    xmax: xmax as f32,
+                    ymax: ymax as f32,
+                },
+            };
+            if let Some(detail) = detail.as_mut() {
+                detail.detections.push(detection);
+            }
+        }
+        Ok(detail)
     }
 
     pub fn frame_count(&self) -> Result<u64> {
@@ -763,6 +1015,198 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].filename, "frame00000002.jpg");
         assert_eq!(frames[0].detections.len(), 0);
+    }
+
+    fn query_frame(
+        camera_id: &str,
+        filename: &str,
+        timestamp_unix_ns: u64,
+        detections: Vec<Detection>,
+    ) -> IndexedFrame {
+        IndexedFrame {
+            camera_id: camera_id.to_string(),
+            filename: filename.to_string(),
+            raw_filename: None,
+            timestamp_unix_ns,
+            timestamp: timestamp_text(timestamp_unix_ns).unwrap(),
+            width: 640,
+            height: 360,
+            detections,
+        }
+    }
+
+    #[test]
+    fn read_only_queries_filter_order_paginate_and_return_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("queries.sqlite3");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        let frames = [
+            query_frame(
+                "cam0",
+                "frame00000001.jpg",
+                1_700_000_000_000_000_000,
+                vec![detection("person", 0, 0.9), detection("car", 2, 0.8)],
+            ),
+            query_frame(
+                "cam1",
+                "frame00000001.jpg",
+                1_700_000_000_000_000_000,
+                vec![detection("person", 0, 0.7)],
+            ),
+            query_frame(
+                "cam0",
+                "frame00000002.jpg",
+                1_700_000_001_000_000_000,
+                vec![detection("dog", 16, 0.6)],
+            ),
+            query_frame(
+                "cam2",
+                "frame00000003.jpg",
+                1_700_000_002_000_000_000,
+                vec![],
+            ),
+        ];
+        for frame in &frames {
+            index.record_frame(frame).unwrap();
+        }
+        drop(index);
+        let before = fs::read(&path).unwrap();
+
+        let reader = SqliteIndex::open_read_only(&path).unwrap();
+        let page = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: None,
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 2,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(page.frames.len(), 2);
+        assert!(page.has_more);
+        assert_eq!(page.frames[0].camera_id, "cam2");
+        assert_eq!(page.frames[0].timestamp, "2023-11-14T22:13:22.000000000Z");
+        assert_eq!(page.frames[1].camera_id, "cam0");
+        assert_eq!(page.frames[1].filename, "frame00000002.jpg");
+
+        let second = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: None,
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 2,
+                offset: 2,
+            })
+            .unwrap();
+        assert_eq!(second.frames.len(), 2);
+        assert!(!second.has_more);
+        assert_eq!(second.frames[0].camera_id, "cam0");
+        assert_eq!(second.frames[0].filename, "frame00000001.jpg");
+        assert_eq!(second.frames[0].detection_count, 2);
+        assert_eq!(second.frames[1].camera_id, "cam1");
+        assert_eq!(second.frames[1].detection_count, 1);
+
+        let persons = reader
+            .query_frames(&FrameQuery {
+                camera_id: Some("cam0".to_string()),
+                label: Some("person".to_string()),
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(persons.frames.len(), 1);
+        assert_eq!(persons.frames[0].filename, "frame00000001.jpg");
+
+        let window = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: None,
+                from_unix_ns: Some(1_700_000_000_000_000_001),
+                to_unix_ns: Some(1_700_000_001_000_000_000),
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(window.frames.len(), 1);
+        assert_eq!(window.frames[0].filename, "frame00000002.jpg");
+
+        let empty = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: Some("missing".to_string()),
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert!(empty.frames.is_empty());
+        assert!(!empty.has_more);
+
+        let first = &persons.frames[0];
+        let detail = reader.frame_detail(first.id).unwrap().unwrap();
+        assert_eq!(detail.id, first.id);
+        assert_eq!(detail.camera_id, "cam0");
+        assert_eq!(detail.filename, "frame00000001.jpg");
+        assert_eq!(detail.detections.len(), 2);
+        assert_eq!(detail.detections[0].label, "person");
+        assert_eq!(detail.detections[1].label, "car");
+        assert!(reader.frame_detail(999_999).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn read_only_open_rejects_unsupported_or_missing_databases_without_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.sqlite3");
+        let error = match SqliteIndex::open_read_only(&missing) {
+            Ok(_) => panic!("opened a missing database read-only"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("read-only"), "{error}");
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+        assert!(!missing.exists());
+
+        let directory_error = match SqliteIndex::open_read_only(directory.path()) {
+            Ok(_) => panic!("opened a directory read-only"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(directory_error.contains("directory"), "{directory_error}");
+
+        let future = directory.path().join("future.sqlite3");
+        {
+            let connection = Connection::open(&future).unwrap();
+            connection.pragma_update(None, "user_version", 7).unwrap();
+        }
+        let before = fs::read(&future).unwrap();
+        let error = match SqliteIndex::open_read_only(&future) {
+            Ok(_) => panic!("accepted an unsupported schema version read-only"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("schema version 7"), "{error}");
+        assert_eq!(fs::read(&future).unwrap(), before);
+
+        let path = directory.path().join("writable.sqlite3");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        index
+            .record_frame(&indexed_frame(
+                "frame00000001.jpg",
+                1_700_000_000_000_000_000,
+            ))
+            .unwrap();
+        drop(index);
+        let reader = SqliteIndex::open_read_only(&path).unwrap();
+        assert_eq!(reader.frame_count().unwrap(), 1);
+        assert_eq!(reader.detection_count().unwrap(), 1);
+        let error = reader
+            .connection
+            .execute("DELETE FROM frames WHERE id = 1", [])
+            .unwrap_err();
+        assert!(error.to_string().contains("readonly"), "{error}");
     }
 
     #[test]

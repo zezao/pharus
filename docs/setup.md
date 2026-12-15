@@ -433,6 +433,72 @@ sqlite3 pharus-index.sqlite3 \
 
 See [ADR 0011](adr/0011-sqlite-index.md) for the schema and tradeoffs.
 
+### Optional HTTP query API
+
+The optional E3 API serves read-only JSON queries over the SQLite index. It is
+disabled by default and requires the index to be enabled:
+
+```toml
+[index]
+enabled = true
+path = "pharus-index.sqlite3"
+
+[api]
+enabled = true                 # default false; requires index.enabled = true
+bind = "127.0.0.1:8080"        # loopback IP:PORT by default
+max_connections = 16           # bounded concurrent workers (1..=256)
+request_timeout_ms = 2000      # request/response deadline (1..=60000 ms)
+default_limit = 50             # GET /frames default page size
+max_limit = 200                # GET /frames maximum page size (1..=1000)
+```
+
+Start Pharus with both enabled, then query from another terminal:
+
+```bash
+curl http://127.0.0.1:8080/health
+curl 'http://127.0.0.1:8080/frames?limit=10'
+curl 'http://127.0.0.1:8080/frames?camera=demo&label=person&limit=20&offset=0'
+curl 'http://127.0.0.1:8080/frames?from_unix_ns=1700000000000000000&to_unix_ns=1700000001000000000'
+curl http://127.0.0.1:8080/frames/1
+```
+
+Endpoints and behavior:
+
+- `GET /health` returns
+  `{"status":"ok","version":"...","frames":N,"detections":M}` using read-only
+  index counts.
+- `GET /frames` returns frame summaries ordered newest first
+  (`timestamp_unix_ns DESC, camera_id ASC, filename ASC`) with fields `id`,
+  `camera_id`, `filename`, `raw_filename`, `timestamp`,
+  `timestamp_unix_ns`, `width`, `height`, and `detection_count`, plus `limit`,
+  `offset`, `count`, and `has_more`. Optional parameters are `camera` (exact),
+  `label` (frames with at least one detection with that exact label), inclusive
+  `from_unix_ns`/`to_unix_ns`, `limit` (`1..=max_limit`), and `offset`
+  (`0..=1000000`). Unknown, duplicate, empty, or malformed parameters return
+  `400`.
+- `GET /frames/{id}` returns one frame with its `detections` array (label,
+  class_id, score, `box`, `normalized_box`), or `404` if missing.
+- All responses use `Content-Type: application/json; charset=utf-8`. Errors use
+  `{"error":{"code":"...","message":"..."}}`: `400` for malformed requests,
+  invalid queries, or invalid ids; `404` for unknown routes/frames; `405` with
+  `Allow: GET` for non-GET methods; `408` for request timeouts; `431` for
+  oversized headers; and `500` for internal query failures.
+- API workers open separate read-only SQLite connections with a five-second
+  busy timeout and `PRAGMA query_only = ON`, so queries work concurrently with
+  the E1 WAL writer and cannot modify the index. Queries are parameterized and
+  bounded by `limit`/`max_limit`, `max_connections`, and request timeouts; slow
+  clients occupy only their own worker. The API starts after the index is
+  created and fails startup clearly on an unusable index or occupied bind
+  address. On SIGINT/SIGTERM the API listener is stopped before the index
+  writer is stopped.
+
+The API is read-only: there are no mutation endpoints, no JPEG/file serving,
+and no sidecar backfill. It has no TLS, authentication, keep-alive, or
+compression; the default bind is loopback, so keep it local or place it behind
+a trusted authenticated proxy before exposing it. See
+[ADR 0012](adr/0012-http-query-api.md) for the schema, error model, and
+tradeoffs.
+
 ## 8. Verification
 
 Run these sequentially. Do not run the Pharus Coral tests and the NNStreamer
@@ -450,9 +516,10 @@ meson test -C /path/to/nnstreamer/build \
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
 the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
 The NNStreamer USB tests skip cleanly when no Coral is present. Statistics,
-events, metrics, and SQLite index integration tests use the same CPU model and
-NNStreamer skip guards; unit tests for config, events, Prometheus formatting,
-and SQLite storage/queue behavior run without NNStreamer or hardware.
+events, metrics, SQLite index, and HTTP query API integration tests use the same
+CPU model and NNStreamer skip guards; unit tests for config, events, Prometheus
+formatting, SQLite storage/queue/read-only queries, and API routing/query/
+worker behavior run without NNStreamer or hardware.
 The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper
 build, and `cargo test` on Ubuntu. It downloads the public CPU model and
 generates small synthetic MP4 clips with `scripts/prepare-test-assets`, then
@@ -524,3 +591,13 @@ Coral tests stay disabled in CI.
   saved while indexing was enabled (older sidecars are not backfilled), and
   queue backpressure can drop index events rather than blocking cameras. See
   [ADR 0011](adr/0011-sqlite-index.md).
+- **The HTTP query API refuses to start, returns errors, or is unreachable.**
+  The API is off unless `[api] enabled = true`, and enabling it also requires
+  `[index] enabled = true`. The default bind is loopback `127.0.0.1:8080`;
+  occupied addresses and unusable index paths fail startup with clear errors.
+  Check `api.bind` is `IP:PORT` (IPv6 in brackets) and that limits/timeouts are
+  in range. `400` responses include a JSON error code/message for malformed
+  requests, unknown/duplicate query parameters, or invalid limit/offset/id;
+  `limit` above `api.max_limit` is rejected rather than clamped. There is no
+  TLS/auth, no mutation endpoint, and no file serving; keep it on loopback or
+  behind a trusted proxy. See [ADR 0012](adr/0012-http-query-api.md).

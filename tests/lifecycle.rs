@@ -2023,6 +2023,25 @@ fn metric_camera_value(body: &str, metric: &str, camera: &str) -> Option<u64> {
         .and_then(|value| value.trim().parse().ok())
 }
 
+fn api_http_get(address: SocketAddr, path: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+fn api_response_json(response: &str) -> serde_json::Value {
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("API response has no header terminator: {response}"));
+    serde_json::from_str(body)
+        .unwrap_or_else(|error| panic!("API response is not JSON ({error}): {body}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_metrics_lifecycle_config(
     path: &Path,
@@ -2438,6 +2457,69 @@ height = 240
 }
 
 #[allow(clippy::too_many_arguments)]
+fn write_api_lifecycle_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    database: &Path,
+    api_enabled: bool,
+    api_bind: SocketAddr,
+    loop_camera: bool,
+    stats_interval: u64,
+) {
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-api-lifecycle"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = {stats_interval}
+
+[index]
+enabled = true
+path = "{}"
+
+[api]
+enabled = {api_enabled}
+bind = "{api_bind}"
+max_connections = 8
+request_timeout_ms = 2000
+default_limit = 5
+max_limit = 20
+
+[[cameras]]
+id = "api"
+uri = "file://{}"
+detect_fps = 5
+width = 320
+height = 240
+loop = {loop_camera}
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            database.display(),
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_index_lifecycle_config(
     path: &Path,
     model: &Path,
@@ -2825,4 +2907,360 @@ fn index_matches_detection_sidecars_and_raw_frames() {
             assert_eq!(json["box"]["height"], stored.box_.height);
         }
     }
+}
+
+#[test]
+fn api_serves_indexed_frames_detections_and_stops_with_daemon() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("api.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("api");
+    let database = directory.path().join("state/api.sqlite3");
+    let config = directory.path().join("api.toml");
+    let address = free_loopback_address();
+    write_api_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        &database,
+        true,
+        address,
+        true,
+        0,
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut matched = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("pharus exited before serving the API: {status}\n{stderr}");
+        }
+        if let Ok(response) = api_http_get(address, "/frames?limit=20") {
+            if response.starts_with("HTTP/1.1 200 OK\r\n") {
+                let body = api_response_json(&response);
+                if let Some(frame) = body["frames"].as_array().and_then(|frames| {
+                    frames
+                        .iter()
+                        .find(|frame| frame["detection_count"].as_u64().unwrap_or(0) > 0)
+                }) {
+                    matched = Some((frame.clone(), body));
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (summary, list_body) = matched.expect("API did not list an indexed frame with detections");
+    assert_eq!(list_body["limit"], 20);
+    assert_eq!(summary["camera_id"], "api");
+    assert_eq!(summary["raw_filename"], serde_json::Value::Null);
+    assert_eq!(summary["width"], 320);
+    assert_eq!(summary["height"], 240);
+    let id = summary["id"].as_i64().expect("frame summary has no id");
+    let filename = summary["filename"]
+        .as_str()
+        .expect("frame summary has no filename")
+        .to_string();
+    assert!(
+        camera_directory.join(&filename).exists(),
+        "the API returned a frame that is not on disk: {filename}"
+    );
+
+    let response = api_http_get(address, &format!("/frames/{id}")).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains("Content-Type: application/json; charset=utf-8"));
+    let detail = api_response_json(&response);
+    assert_eq!(detail["id"], id);
+    assert_eq!(detail["camera_id"], "api");
+    assert_eq!(detail["filename"], filename);
+    assert_eq!(detail["width"], 320);
+    assert_eq!(detail["height"], 240);
+    assert!(detail["timestamp"]
+        .as_str()
+        .is_some_and(|timestamp| timestamp.ends_with('Z')));
+    let detections = detail["detections"].as_array().unwrap();
+    assert_eq!(
+        detections.len() as u64,
+        summary["detection_count"].as_u64().unwrap()
+    );
+    assert!(!detections.is_empty());
+    assert!(detections[0]["label"].as_str().is_some());
+    assert!(detections[0]["class_id"].as_u64().is_some());
+    assert!(detections[0]["score"].as_f64().is_some());
+    assert!(detections[0]["box"]["x"].as_u64().is_some());
+    assert!(detections[0]["normalized_box"]["xmin"].as_f64().is_some());
+    let timestamp_unix_ns = detail["timestamp_unix_ns"].as_u64().unwrap();
+
+    let response = api_http_get(
+        address,
+        &format!(
+            "/frames?camera=api&from_unix_ns={timestamp_unix_ns}&to_unix_ns={timestamp_unix_ns}&limit=20"
+        ),
+    )
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    let filtered = api_response_json(&response);
+    assert!(
+        filtered["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|frame| frame["id"].as_i64() == Some(id)),
+        "the time/camera filter did not return frame {id}: {filtered}"
+    );
+
+    let health = api_response_json(&api_http_get(address, "/health").unwrap());
+    assert_eq!(health["status"], "ok");
+    assert!(health["frames"].as_u64().unwrap() >= 1);
+    assert!(health["detections"].as_u64().unwrap() >= 1);
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let status = wait_for_exit(&mut child, Duration::from_secs(20))
+        .expect("pharus did not stop after SIGINT");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        status.success(),
+        "pharus failed on SIGINT: {status}\n{stderr}"
+    );
+    assert!(
+        stats_lines(&stderr, "api").is_empty(),
+        "stats logs were written while stats_interval_seconds was 0: {stderr}"
+    );
+    assert!(
+        TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err(),
+        "the API listener was still running after shutdown"
+    );
+
+    let index = SqliteIndex::open(&database).unwrap();
+    let frames = index.frames().unwrap();
+    assert!(frames.iter().any(|frame| frame.filename == filename));
+}
+
+#[test]
+fn disabled_api_does_not_bind_the_configured_address() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("disabled-api.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let database = directory.path().join("disabled-api.sqlite3");
+    let config = directory.path().join("api-disabled.toml");
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap();
+    write_api_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        &database,
+        false,
+        address,
+        false,
+        60,
+    );
+
+    run_daemon_to_exit(&config);
+    assert_eq!(occupied.local_addr().unwrap(), address);
+    let camera_directory = output_root.join("api");
+    assert!(!managed_jpegs(&camera_directory).is_empty());
+    assert!(managed_sidecars(&camera_directory).is_empty());
+    let index = SqliteIndex::open(&database).unwrap();
+    assert!(!index.frames().unwrap().is_empty());
+}
+
+#[test]
+fn api_bind_failure_exits_fast_with_a_clear_error() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap();
+    let config = directory.path().join("api-bind-failure.toml");
+    let database = directory.path().join("api-bind-failure.sqlite3");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-api-bind-failure"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[index]
+enabled = true
+path = "{}"
+
+[api]
+enabled = true
+bind = "{address}"
+
+[[cameras]]
+id = "unused"
+uri = "file:///does/not/matter.mp4"
+detect_fps = 2
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            directory.path().join("detections").display(),
+            database.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(30))
+        .expect("pharus did not fail fast when the API listener could not bind");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success(),
+        "pharus started despite an API bind failure"
+    );
+    assert!(stderr.contains("API listener"), "{stderr}");
+    assert!(stderr.contains(&address.to_string()), "{stderr}");
+    assert!(
+        database.exists(),
+        "the index was not opened before the API bind"
+    );
+    drop(occupied);
+}
+
+#[test]
+fn api_enabled_without_index_fails_fast_with_a_clear_error() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let config = directory.path().join("api-without-index.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-api-without-index"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[api]
+enabled = true
+bind = "127.0.0.1:0"
+
+[[cameras]]
+id = "unused"
+uri = "file:///does/not/matter.mp4"
+detect_fps = 2
+width = 320
+height = 240
+"#,
+            model.display(),
+            labels.display(),
+            directory.path().join("detections").display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut child, Duration::from_secs(30))
+        .expect("pharus did not fail fast when the API was enabled without an index");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success(),
+        "pharus accepted an API enabled without an index"
+    );
+    assert!(
+        stderr.contains("api.enabled requires index.enabled"),
+        "{stderr}"
+    );
 }

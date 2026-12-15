@@ -9,6 +9,7 @@
   - [ADR 0005](0005-saved-frame-output.md)
   - [ADR 0006](0006-structured-detection-metadata.md)
   - [ADR 0010](0010-events-and-metrics.md)
+  - [ADR 0012](0012-http-query-api.md)
 
 ## Context
 
@@ -219,7 +220,9 @@ SQLite is embedded, transactional, and sufficient for this workload.
   drop counters, and graceful drain are covered by unit tests; CPU integration
   tests cover plain counter indexing, restarts, disabled defaults, pruning,
   metadata/raw pairing, and setup failures with the usual skip guards.
-- Future E3 HTTP API and E4 UI can query `SqliteIndex` or add read-only
-  snapshots without changing camera pipelines.
-- Revisit sidecar backfill, index retention/compaction, and exposing index
-  queue counters in Prometheus if long-running deployments need them.
+- Done: the E3 read-only HTTP query API uses separate read-only SQLite
+  connections against this schema without changing camera pipelines or the
+  index writer ([ADR 0012](0012-http-query-api.md)).
+- Future E4 UI can consume the E3 HTTP API; revisit sidecar backfill, index
+  retention/compaction, and exposing index queue counters in Prometheus if
+  long-running deployments need them.

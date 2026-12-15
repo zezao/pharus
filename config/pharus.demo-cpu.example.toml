@@ -52,6 +52,14 @@ event_queue_capacity = 256    # bounded daemon event channel; drops are counted
 enabled = false               # optional SQLite index of saved frames and detections
 path = "pharus-index.sqlite3" # database file; created only when enabled
 
+[api]
+enabled = false               # optional read-only JSON query API; requires index.enabled
+bind = "127.0.0.1:8080"       # loopback IP:PORT by default
+max_connections = 16          # bounded concurrent API connections/workers
+request_timeout_ms = 2000     # request/response timeout in milliseconds
+default_limit = 50            # default GET /frames page size
+max_limit = 200               # maximum GET /frames page size
+
 [pipeline]
 compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves
 
