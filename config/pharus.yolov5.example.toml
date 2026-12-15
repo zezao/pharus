@@ -14,7 +14,7 @@ shared_key = "pharus-detector"
 # output_type = "uint8"
 # output_scale = 0.009883733
 # output_zero_point = 3
-# gate = false       # YOLOv5 keeps every frame unless a score gate is configured
+# gate = false       # YOLOv5 saves only frames with decoded detections (empty frames are filtered in Rust)
 
 [output]
 root = "detections"

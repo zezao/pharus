@@ -45,10 +45,10 @@ pub use index::{
     INDEX_QUEUE_CAPACITY,
 };
 pub use metadata::{
-    supports_detection_decoder, validate_index_detector, validate_label_filter_detector,
-    validate_metadata_detector, validate_tracking_detector, write_metadata_sidecar, BoxMetadata,
-    Detection, DetectionQueue, FrameMetadata, LabelFilter, MetadataCollector, MetadataDecoder,
-    NormalizedBox,
+    requires_detection_filter, supports_detection_decoder, validate_index_detector,
+    validate_label_filter_detector, validate_metadata_detector, validate_tracking_detector,
+    write_metadata_sidecar, BoxMetadata, Detection, DetectionQueue, FrameMetadata, LabelFilter,
+    MetadataCollector, MetadataDecoder, NormalizedBox,
 };
 pub use metrics::{
     format_prometheus, ApiMetrics, ApiMetricsSnapshot, ApiRequestMetric, ApiRoute, ApiStatus,

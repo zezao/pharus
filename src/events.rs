@@ -24,6 +24,7 @@ pub enum CameraState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameRejectReason {
     LabelFilter,
+    NoDetections,
     PendingDiscarded,
     RenameFailed,
 }

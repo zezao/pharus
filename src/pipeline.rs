@@ -155,6 +155,8 @@ pub fn render_pipeline_with_features_and_motion_and_tracking(
     let decoder_option3 = quote_gst(&detector.decoder_option3);
     let camera_dir = output.root.join(&camera.id);
     let label_filter = !output.label_filter.is_empty();
+    let detection_filter = crate::metadata::requires_detection_filter(detector)
+        && (output.metadata || label_filter || stats_enabled || index_enabled || tracking_enabled);
     let stats_detections = stats_enabled && crate::metadata::supports_detection_decoder(detector);
     let index_detections = index_enabled && crate::metadata::supports_detection_decoder(detector);
     let tracking_detections =
@@ -163,7 +165,8 @@ pub fn render_pipeline_with_features_and_motion_and_tracking(
         || label_filter
         || stats_detections
         || index_detections
-        || tracking_detections;
+        || tracking_detections
+        || detection_filter;
     let latency = if stats_enabled { " latency=1" } else { "" };
     let sink_name = if stats_enabled {
         " name=frame_sink"
@@ -175,7 +178,10 @@ pub fn render_pipeline_with_features_and_motion_and_tracking(
     } else {
         ""
     };
-    let staging = output.naming == NamingMode::Timestamp || label_filter || output.raw_frames;
+    let staging = output.naming == NamingMode::Timestamp
+        || label_filter
+        || output.raw_frames
+        || detection_filter;
     let max_files = if index_enabled {
         String::new()
     } else {
@@ -293,7 +299,7 @@ pub fn render_pipeline_with_features_and_motion_and_tracking(
         .saturating_mul(1_000_000);
     let compositor_prefix = format!(
         "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency={compositor_latency} \
-         ! {Q_DROP_20} ! videoconvert n-threads=1"
+         ! {Q_DROP_20} ! videoconvert n-threads=1 ! video/x-raw,format=RGB"
     );
     let display_sink = output.display.as_ref().map(|target| match target {
         DisplayTarget::Sink(sink) => format!("{sink} sync=false"),
@@ -1412,7 +1418,7 @@ mod tests {
 
     #[test]
     fn file_paths_and_uris_are_quoted_in_the_pipeline() {
-        let detector = detector("yolov5", None, false, None);
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
         let pipeline =
             render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         assert!(pipeline.contains("uri=\"file:///tmp/a clip.mp4\""));
@@ -1423,7 +1429,7 @@ mod tests {
 
     #[test]
     fn counter_naming_keeps_the_counter_location_and_options() {
-        let detector = detector("yolov5", None, false, None);
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
         let pipeline =
             render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         assert!(pipeline.contains("location=\"/tmp/detections with space/cam0/frame%08d.jpg\""));
@@ -1468,7 +1474,7 @@ mod tests {
 
     #[test]
     fn metadata_default_pipeline_has_no_appsink_or_extra_messages() {
-        let detector = detector("yolov5", None, false, None);
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
         let pipeline =
             render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         assert!(!pipeline.contains("appsink"));
@@ -1480,7 +1486,7 @@ mod tests {
 
     #[test]
     fn index_enables_detection_events_and_supervisor_pruning_without_changing_counter_output() {
-        let detector = detector("yolov5", None, false, None);
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
         let mut output = output();
         output.max_files = Some(250);
         let indexed = render_pipeline_with_features(
@@ -1521,7 +1527,7 @@ mod tests {
 
     #[test]
     fn stats_enable_native_latency_and_the_detection_appsink_without_changing_output() {
-        let detector = detector("yolov5", None, false, None);
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
         let mut output = output();
         output.max_files = Some(250);
         let pipeline = render_pipeline_with_stats(
@@ -1627,8 +1633,41 @@ mod tests {
     }
 
     #[test]
-    fn tracking_disabled_renders_existing_pipelines_unchanged_and_enabled_adds_only_the_appsink() {
+    fn ungated_detectors_stage_frames_and_add_a_detection_sink_for_rust_filtering() {
         let detector = detector("yolov5", None, false, None);
+        let pipeline = render_pipeline_with_features(
+            &detector,
+            &camera(),
+            &output(),
+            &PipelineConfig::default(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pipeline.matches("appsink name=metadata_sink").count(), 1);
+        assert!(pipeline.contains(
+            "location=\"/tmp/detections with space/cam0/frame_pending%08d.jpg\" \
+             index=1 post-messages=true"
+        ));
+        assert!(!pipeline.contains("frame%08d.jpg\""));
+        assert!(!pipeline.contains("max-files"));
+    }
+
+    #[test]
+    fn compositor_output_is_forced_to_rgb_before_tensor_saving() {
+        let detector = detector("yolov5", None, false, None);
+        let pipeline =
+            render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
+        assert!(pipeline.contains(
+            "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency=100000000 \
+             ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0 \
+             ! videoconvert n-threads=1 ! video/x-raw,format=RGB"
+        ));
+    }
+
+    #[test]
+    fn tracking_disabled_renders_existing_pipelines_unchanged_and_enabled_adds_only_the_appsink() {
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
         let baseline =
             render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         let disabled = render_pipeline_with_features_and_motion_and_tracking(
@@ -1658,7 +1697,7 @@ mod tests {
         assert_eq!(tracking.matches("appsink name=metadata_sink").count(), 1);
         assert!(!tracking.contains("post-messages"));
         assert!(!tracking.contains("frame_pending"));
-        assert!(!tracking.contains("tensor_mux"));
+        assert!(tracking.contains("tensor_if"));
         assert!(tracking.contains("frame%08d.jpg"));
         assert!(tracking.contains(" index=7"));
         assert_ne!(tracking, baseline);
@@ -1892,7 +1931,7 @@ mod tests {
 
     #[test]
     fn multifilesink_gets_the_configured_file_cap() {
-        let detector = detector("yolov5", None, false, None);
+        let detector = detector("mobilenet-ssd-postprocess", Some([0, 1, 2, 3]), true, None);
         let mut output = output();
         output.max_files = Some(250);
         let pipeline =

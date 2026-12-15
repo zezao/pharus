@@ -598,8 +598,11 @@ Sidecars are written with exclusive creation and are never overwritten.
 - `detections` contains the detections above the configured/drawn threshold,
   using the configured label file. Boxes are in saved-frame pixels and match
   the native decoder/draw scaling; `normalized_box` has clamped 0 to 1
-  coordinates. An empty array is valid for a saved frame with no detections
-  (for example a non-gated YOLO pipeline).
+  coordinates. An empty array is only possible when detection decoding is not
+  active (for example an unsupported decoder or stats/metadata/index/tracking/
+  label-filter all disabled); when Rust detection decoding is active, frames
+  with no decoded detections are discarded before a final name or sidecar is
+  written, including for non-gated YOLO pipelines.
 - Rust tensor handling (C1/B1): the supervisor reads `GstSample`s from
   `metadata_sink`. Static `other/tensor`/`other/tensors` buffers hold one memory
   per tensor with raw native-endian elements; flexible buffers carry a 128-byte

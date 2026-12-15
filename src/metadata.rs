@@ -200,6 +200,10 @@ pub fn supports_detection_decoder(detector: &ResolvedDetector) -> bool {
     )
 }
 
+pub fn requires_detection_filter(detector: &ResolvedDetector) -> bool {
+    !detector.gate && supports_detection_decoder(detector)
+}
+
 fn validate_detector_decoder_for(detector: &ResolvedDetector, feature: &str) -> Result<()> {
     if supports_detection_decoder(detector) {
         Ok(())

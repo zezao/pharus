@@ -139,6 +139,12 @@ RTSP camera or video file
   pending files, so rejected frames do not consume counter numbers or write
   sidecars. The filter is frame-level: all detections above the threshold stay
   drawn and listed in any metadata sidecar.
+- Frames with no decoded detections are discarded instead of saved when a
+  Rust detection decoder is active (for example with default supervision stats,
+  metadata, label filters, indexing, or tracking). Non-gated detector modes
+  such as YOLO use the same `frame_pending` staging path as label filters, so
+  empty frames do not consume counter numbers or write sidecars, index rows, or
+  saved-frame events; SSD models already drop them with the native score gate.
 - Optional `output.raw_frames = true` also saves an unannotated sibling
   `<stem>_raw.jpg` next to each annotated frame (`frame00000001_raw.jpg` or
   `frame_...Z_raw.jpg`). The raw branch comes from the source before the overlay
@@ -308,15 +314,16 @@ RTSP camera or video file
   responsive cards with camera/RAW badges and skeleton/empty/error/
   image-unavailable states; frame detail with a 68/32 split, annotated/raw
   toggle, metadata, compact detections table, class-dot and class-colored
-  client-side normalized-box overlay with label+score chips, and
+  client-side normalized-box overlay for raw images with label+score chips
+  (annotated images already have the pipeline-drawn boxes), and
   Previous/Next plus `[`/`]` navigation in the loaded result set with
   deep-link result-set reconstruction via `/frames/{id}/neighbors`; and a
   latest saved-frame view explicitly labeled as the newest saved frame, not
   live video (off/2/5/10 s auto-refresh, manual refresh, hidden-tab pause, no
   overlapping requests, last-good-frame on transient errors). Latest polls
   `/frames?limit=1` and fetches `GET /frames/{id}` detail when the newest frame
-  id changes to populate detected objects and the real box overlay (omitted if
-  detail is unavailable). Additive read-only helpers `GET /cameras` and
+  id changes to populate detected objects (the annotated JPEG already carries
+  the box overlay). Additive read-only helpers `GET /cameras` and
   `GET /labels` support the filters. Disabled `/ui` routes return 404 without
   filesystem or index access; enabled routes serve only the embedded allowlist
   with strict GET/no-query handling, same-origin CSP

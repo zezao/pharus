@@ -384,18 +384,25 @@ export function FrameDetailView({
               </button>
             </div>
             {!rawAvailable ? <span className="no-raw-note">No raw image for this frame</span> : null}
-            <label className="checkbox-label">
+            <label
+              className="checkbox-label"
+              title={
+                view === 'annotated'
+                  ? 'Detection boxes are already drawn on annotated images; switch to Raw to show the client-side overlay'
+                  : undefined
+              }
+            >
               <input
                 type="checkbox"
                 aria-label="Show detection boxes"
                 checked={showOverlay}
-                disabled={detections.length === 0}
+                disabled={view !== 'raw' || detections.length === 0}
                 onChange={(event) =>
                   setShowOverlay((event.currentTarget as HTMLInputElement).checked)
                 }
               />
               <span>Show detection boxes</span>
-              <span className="client-hint">Client-side overlay</span>
+              <span className="client-hint">Raw view only</span>
             </label>
           </div>
         </div>
@@ -427,7 +434,7 @@ export function FrameDetailView({
               onLoaded={() => setCurrentImageLoaded(true)}
               onError={() => setCurrentImageLoaded(false)}
             />
-            {showOverlay && currentImageLoaded && detections.length > 0 ? (
+            {showOverlay && view === 'raw' && currentImageLoaded && detections.length > 0 ? (
               <DetectionOverlay
                 width={detail.width}
                 height={detail.height}

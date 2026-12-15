@@ -3218,6 +3218,8 @@ fn metrics_endpoint_exposes_camera_stats_and_stops_with_the_daemon() {
                 && response.contains("pharus_camera_up{camera=\"metrics\"} 1")
                 && metric_camera_value(&response, "pharus_camera_saved_total", "metrics")
                     .is_some_and(|value| value > 0)
+                && metric_camera_value(&response, "pharus_camera_detections_total", "metrics")
+                    .is_some_and(|value| value > 0)
             {
                 body = Some(response);
                 break;

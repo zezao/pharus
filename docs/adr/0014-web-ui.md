@@ -150,18 +150,19 @@ label, and paths/query values never enter Prometheus labels.
   disabled Raw control and note when no raw sibling exists, frame metadata
   including full UTC and Unix-ns timestamps, compact detections table (label
   with class dot/class id, score, pixel and normalized boxes), optional
-  client-side SVG detection-box overlay using `normalized_box` with
-  label-colored boxes and label+score chips, and Previous/Next navigation
-  within the loaded result set including `[`/`]` keyboard shortcuts.
+  client-side SVG detection-box overlay for the Raw view using `normalized_box`
+  with label-colored boxes and label+score chips (annotated images already have
+  the pipeline-drawn boxes), and Previous/Next navigation within the loaded
+  result set including `[`/`]` keyboard shortcuts.
 - **Latest saved frame:** clearly labeled as the newest saved detection frame,
   not live video. Optional segmented auto-refresh (off/2/5/10 seconds) polls
   the existing `/frames?limit=1` endpoint with optional camera/label filters,
   supports manual refresh, pauses while the tab is hidden, prevents overlapping
   requests, and keeps the last good frame on transient errors while showing
   status/error text. When the newest frame id changes, it fetches the existing
-  `GET /frames/{id}` detail to populate detected objects and the real
-  normalized-box overlay (omitting the overlay if detail is unavailable) and
-  offers an Open in Frame Detail action.
+  `GET /frames/{id}` detail to populate the detected objects table (the
+  annotated JPEG already carries the pipeline-drawn boxes, so the client does
+  not add a second overlay) and offers an Open in Frame Detail action.
 - **Graceful degradation:** an image 404 (disabled `api.serve_images`, pruned
   or stale row/file, missing raw sibling) renders an explicit image-unavailable
   placeholder without exposing paths or sidecars. The UI never requests

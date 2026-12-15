@@ -500,11 +500,7 @@ describe('Pharus web UI', () => {
     expect(within(detailsTable).getByText('[10, 20, 30, 40]')).toBeTruthy();
     expect(within(detailsTable).getByText('[0.100, 0.200, 0.300, 0.400]')).toBeTruthy();
     expect(screen.getByText('frame00000001_raw.jpg')).toBeTruthy();
-    const overlay1 = screen.getByRole('img', { name: 'Detection boxes overlay' });
-    expect(overlay1.querySelector('.det-group.det-person .detection-box')).not.toBeNull();
-    expect(
-      overlay1.querySelector('.det-group.det-person .detection-chip-text')?.textContent,
-    ).toBe('person 0.91');
+    expect(screen.queryByRole('img', { name: 'Detection boxes overlay' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '2s' }));
     await flushPromises(2);
@@ -531,8 +527,7 @@ describe('Pharus web UI', () => {
     const detailsTable2 = screen.getByRole('table');
     expect(within(detailsTable2).getByText('car')).toBeTruthy();
     expect(within(detailsTable2).queryByText('person')).toBeNull();
-    const overlay2 = screen.getByRole('img', { name: 'Detection boxes overlay' });
-    expect(overlay2.querySelector('.det-group.det-car .detection-box')).not.toBeNull();
+    expect(screen.queryByRole('img', { name: 'Detection boxes overlay' })).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
@@ -696,6 +691,13 @@ describe('Pharus web UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Annotated' }));
     const reloadedAnnotated = screen.getByAltText('Annotated saved frame 1 from cam0');
     fireEvent.load(reloadedAnnotated);
+    expect((screen.getByLabelText('Show detection boxes') as HTMLInputElement).disabled).toBe(
+      true,
+    );
+    expect(screen.queryByRole('img', { name: 'Detection boxes overlay' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Raw' }));
+    const reloadedRaw = screen.getByAltText('Raw saved frame 1 from cam0');
+    fireEvent.load(reloadedRaw);
     fireEvent.click(screen.getByLabelText('Show detection boxes'));
     const overlay = screen.getByRole('img', { name: 'Detection boxes overlay' });
     expect(overlay.querySelector('rect.detection-box')).not.toBeNull();
@@ -706,6 +708,8 @@ describe('Pharus web UI', () => {
     ).toBe('person 0.91');
     const personBox = overlay.querySelector('.det-group.det-person .detection-box');
     expect(Number(personBox?.getAttribute('x'))).toBeCloseTo(0.57 * 640, 4);
+    fireEvent.click(screen.getByRole('button', { name: 'Annotated' }));
+    expect(screen.queryByRole('img', { name: 'Detection boxes overlay' })).toBeNull();
 
     fireEvent.keyDown(document, { key: ']' });
     expect(onNavigate).toHaveBeenCalledWith('#/frames/2');

@@ -205,12 +205,15 @@ save-rate/cooldown drops come from the save `videorate`; inference latency is
 the `tensor_filter` average over the recent 10 inferences (`latency=1`);
 queue depth is sampled from the queues. Saved/rejected frames and detections
 are counted by the camera supervisor using the same detection `appsink` branch
-when the detector decoder mode is supported. No sidecars are written unless
+when the detector decoder mode is supported. Frames with no decoded detections
+are rejected in this path for non-gated detectors (for example YOLO), just as
+the native score gate drops them for SSD models. No sidecars are written unless
 `output.metadata = true`. Counters are cumulative since the camera supervisor
 started and survive pipeline restarts; `dropped` is detect-rate drops plus
-save-rate drops plus label-filter rejections (score-gated frames are not counted
-because `tensor_if` has no counter), saved frames count annotated/raw pairs
-once, and `pruned` counts cap/retention deletions without reducing `saved`.
+save-rate drops plus supervisor rejections (label-filter and empty-detection
+rejections; score-gated frames are not counted because `tensor_if` has no
+counter), saved frames count annotated/raw pairs once, and `pruned` counts
+cap/retention deletions without reducing `saved`.
 Set `[supervision] stats_interval_seconds = 0` to disable stats logging and
 its detection branch. Unsupported decoder modes log `detections=n/a`.
 
@@ -735,7 +738,8 @@ The UI is a Preact + TypeScript + Vite static bundle committed under
 - frame detail with a 68/32 split, annotated/raw toggle (Raw disabled with a
   note when no raw sibling exists), metadata, compact detections table (label
   with class dot/class ID, score, pixel box, normalized box), client-side SVG
-  box overlay using `normalized_box` with class colors and label+score chips,
+  box overlay for the Raw view using `normalized_box` with class colors and
+  label+score chips (annotated JPEGs already have pipeline-drawn boxes),
   and Previous/Next plus `[`/`]` keyboard navigation. Detail hashes carry the
   filter/sort context, and direct `#/frames/{id}` deep links reconstruct
   position and adjacent frames through `/frames/{id}/neighbors` (showing an
@@ -746,7 +750,7 @@ The UI is a Preact + TypeScript + Vite static bundle committed under
   pause while the tab is hidden, no overlapping requests, and last-good-frame
   retention with status/error on transient failures. When the newest frame id
   changes it fetches `GET /frames/{id}` detail for detected objects and the
-  real normalized-box overlay (omitted if detail is unavailable), with an Open
+  inspector detections and annotations already drawn in the JPEG, with an Open
   in Frame Detail action.
 
 Only `/ui`, `/ui/`, `/ui/index.html`, `/ui/assets/app.js`,

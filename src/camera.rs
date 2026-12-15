@@ -16,8 +16,8 @@ use crate::config::{
 };
 use crate::events::{CameraState, DaemonEvent, EventPublisher, FrameRejectReason};
 use crate::metadata::{
-    supports_detection_decoder, validate_tracking_detector, write_metadata_sidecar, Detection,
-    FrameMetadata, LabelFilter, MetadataCollector,
+    requires_detection_filter, supports_detection_decoder, validate_tracking_detector,
+    write_metadata_sidecar, Detection, FrameMetadata, LabelFilter, MetadataCollector,
 };
 use crate::model::ResolvedDetector;
 use crate::pipeline::{
@@ -188,6 +188,12 @@ fn run_camera(
     let mut stats = StatsTracker::new();
     let label_filter = LabelFilter::resolve(detector, &output.label_filter)?;
     let tracking_enabled = options.tracking.enabled;
+    let detection_filter = requires_detection_filter(detector)
+        && (output.metadata
+            || !output.label_filter.is_empty()
+            || collect_stats
+            || index_enabled
+            || tracking_enabled);
     if tracking_enabled {
         validate_tracking_detector(detector)?;
     }
@@ -216,7 +222,11 @@ fn run_camera(
         let camera_dir = output.root.join(&camera.id);
         fs::create_dir_all(&camera_dir)
             .with_context(|| format!("cannot create {}", camera_dir.display()))?;
-        if output.naming == NamingMode::Timestamp || label_filter.is_some() || output.raw_frames {
+        if output.naming == NamingMode::Timestamp
+            || label_filter.is_some()
+            || output.raw_frames
+            || detection_filter
+        {
             let removed = remove_pending_frames(&camera_dir)?;
             if removed > 0 {
                 eprintln!(
@@ -309,8 +319,11 @@ fn run_camera(
             }
         };
 
-        let needs_detections =
-            output.metadata || label_filter.is_some() || index_enabled || tracking_enabled;
+        let needs_detections = output.metadata
+            || label_filter.is_some()
+            || index_enabled
+            || tracking_enabled
+            || detection_filter;
         let collect_detections = needs_detections || (collect_stats && stats_detector_supported);
         let mut metadata = if collect_detections {
             match MetadataCollector::new(&runner, detector, camera) {
@@ -320,6 +333,12 @@ fn run_camera(
                         runner.stop();
                         return Err(error).with_context(|| {
                             format!("cannot prepare label filter for camera {}", camera.id)
+                        });
+                    }
+                    if detection_filter {
+                        runner.stop();
+                        return Err(error).with_context(|| {
+                            format!("cannot prepare detection filter for camera {}", camera.id)
                         });
                     }
                     if index_enabled {
@@ -390,6 +409,7 @@ fn run_camera(
             output,
             camera_dir: &camera_dir,
             label_filter: label_filter.as_ref(),
+            detection_filter,
             index_enabled,
             next_counter: start_index,
             pending: BTreeMap::new(),
@@ -548,6 +568,7 @@ struct SavedFrameHandler<'a> {
     output: &'a OutputConfig,
     camera_dir: &'a Path,
     label_filter: Option<&'a LabelFilter>,
+    detection_filter: bool,
     index_enabled: bool,
     next_counter: u64,
     pending: BTreeMap<u64, PendingFrame>,
@@ -561,6 +582,7 @@ impl SavedFrameHandler<'_> {
         self.output.naming == NamingMode::Timestamp
             || self.output.metadata
             || self.label_filter.is_some()
+            || self.detection_filter
             || self.output.raw_frames
             || self.index_enabled
     }
@@ -682,8 +704,10 @@ impl SavedFrameHandler<'_> {
         mut metadata: Option<&mut MetadataCollector>,
     ) {
         let now = SystemTime::now();
-        let needs_detections =
-            self.output.metadata || self.label_filter.is_some() || self.index_enabled;
+        let needs_detections = self.output.metadata
+            || self.label_filter.is_some()
+            || self.index_enabled
+            || self.detection_filter;
         let detections = if needs_detections {
             match metadata
                 .as_mut()
@@ -702,6 +726,22 @@ impl SavedFrameHandler<'_> {
         } else {
             Vec::new()
         };
+
+        if self.detection_filter && detections.is_empty() {
+            self.rejected = self.rejected.saturating_add(1);
+            emit(
+                self.events.as_ref(),
+                DaemonEvent::FrameRejected {
+                    camera_id: self.camera.id.clone(),
+                    reason: FrameRejectReason::NoDetections,
+                },
+            );
+            self.discard_file(&annotated_source);
+            if let Some(raw) = raw_source.as_deref() {
+                self.discard_file(raw);
+            }
+            return;
+        }
 
         if let Some(filter) = self.label_filter {
             if !filter.matches(&detections) {
@@ -741,8 +781,9 @@ impl SavedFrameHandler<'_> {
                 }
             }
         } else {
-            let staging =
-                self.output.naming == NamingMode::Timestamp || self.label_filter.is_some();
+            let staging = self.output.naming == NamingMode::Timestamp
+                || self.label_filter.is_some()
+                || self.detection_filter;
             let target = match self.output.naming {
                 NamingMode::Timestamp => {
                     match rename_to_timestamped(&annotated_source, self.camera_dir, now) {

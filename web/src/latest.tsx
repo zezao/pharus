@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { errorMessage, fetchFrameDetail, fetchLatestFrame } from './api';
-import { DetectionOverlay, detectionTone } from './frame-detail';
+import { detectionTone } from './frame-detail';
 import { FrameImage } from './frame-image';
 import { formatUtcTime, formatUtcTimestampFull } from './time';
 import type { CameraSummary, FrameDetail, FrameSummary } from './types';
@@ -442,14 +442,6 @@ export function LatestView({
                 onError={() => setImageFailed(true)}
               />
               {!imageFailed ? <span className="cam-badge">{frame.camera_id}</span> : null}
-              {!imageFailed && activeDetail && detections.length > 0 ? (
-                <DetectionOverlay
-                  width={activeDetail.width}
-                  height={activeDetail.height}
-                  detections={detections}
-                  label="Detection boxes overlay"
-                />
-              ) : null}
             </div>
           )}
         </div>
