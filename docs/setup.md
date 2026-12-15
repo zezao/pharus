@@ -585,23 +585,30 @@ The UI is a Preact + TypeScript + Vite static bundle committed under
 `web/dist` and embedded in the binary through an explicit allowlist in
 `src/ui.rs`; normal `cargo build` needs no Node. It provides:
 
-- an app shell with Pharus identity, `/health` status/version and frame/
-  detection totals, and light/dark themes via CSS custom properties;
-- a frames browser filtering by camera, label, UTC time presets or custom
-  from/to UTC inputs, and page size; newest-first frame cards with annotated
-  images when available, camera, UTC timestamp, filename, detection count, and
-  raw indicator; cursor `next_cursor` Load more pagination (no numbered total
-  pages); filters and cursor state preserved in the hash URL; loading, empty,
-  error/retry, and image-disabled states;
-- frame detail with annotated/raw toggle when a raw sibling exists and image
-  serving works, metadata, detections table (label, class ID, score, pixel box,
-  normalized box), optional client-side SVG box overlay using `normalized_box`,
-  and Previous/Next navigation within the loaded result set;
+- a dark-first app shell with the Bounding-Box Beacon mark, Pharus identity,
+  `/health` status badge/version and frame/detection totals, and persisted
+  light/dark themes via CSS custom properties and system fonts;
+- a frames browser filtering by camera, label, segmented UTC presets or custom
+  from/to UTC inputs (`YYYY-MM-DD HH:MM:SS UTC` or `YYYY-MM-DDTHH:MM:SS`), and
+  page size; responsive newest-first cards with annotated images when
+  available, camera and RAW badges, UTC timestamp, filename, and detection
+  count; cursor `next_cursor` Load more pagination with Back to newest (no
+  numbered total pages); filters and cursor state preserved in the hash URL;
+  loading skeleton, empty, error/retry, and image-unavailable states;
+- frame detail with a 68/32 split, annotated/raw toggle (Raw disabled with a
+  note when no raw sibling exists), metadata, compact detections table (label
+  with class dot/class ID, score, pixel box, normalized box), client-side SVG
+  box overlay using `normalized_box` with class colors and label+score chips,
+  and Previous/Next plus `[`/`]` keyboard navigation within the loaded result
+  set;
 - a latest saved-frame view explicitly labeled as the newest saved detection
-  frame, **not live video**, with off/2/5/10 second auto-refresh polling
-  `/frames?limit=1` (optional camera/label filters), manual refresh, pause while
-  the tab is hidden, no overlapping requests, and last-good-frame retention
-  with status/error on transient failures.
+  frame, **not live video**, with segmented off/2/5/10 second auto-refresh
+  polling `/frames?limit=1` (optional camera/label filters), manual refresh,
+  pause while the tab is hidden, no overlapping requests, and last-good-frame
+  retention with status/error on transient failures. When the newest frame id
+  changes it fetches `GET /frames/{id}` detail for detected objects and the
+  real normalized-box overlay (omitted if detail is unavailable), with an Open
+  in Frame Detail action.
 
 Only `/ui`, `/ui/`, `/ui/index.html`, `/ui/assets/app.js`,
 `/ui/assets/app.css`, and `/ui/favicon.svg` are served; unknown/traversal

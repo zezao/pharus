@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { App } from './app';
 import { FrameDetailView } from './frame-detail';
 import type { FrameDetail, FrameList, FrameSummary } from './types';
@@ -76,7 +76,9 @@ function installFetch(handler: FetchHandler) {
   return mock;
 }
 
-function baseHandler(overrides: Partial<Record<string, () => Response | Promise<Response>>> = {}): FetchHandler {
+function baseHandler(
+  overrides: Partial<Record<string, () => Response | Promise<Response>>> = {},
+): FetchHandler {
   return (url) => {
     if (overrides['/health'] && url === '/health') {
       return overrides['/health']();
@@ -115,9 +117,26 @@ function baseHandler(overrides: Partial<Record<string, () => Response | Promise<
   };
 }
 
+async function flushPromises(rounds = 12) {
+  for (let pass = 0; pass < 3; pass += 1) {
+    await act(async () => {
+      for (let index = 0; index < rounds; index += 1) {
+        await Promise.resolve();
+      }
+    });
+  }
+}
+
+function resetLocation(hash: string) {
+  window.history.replaceState(null, '', '/');
+  window.history.replaceState(null, '', hash);
+}
+
 describe('Pharus web UI', () => {
-  it('renders health, loads frames, and updates filter state in the URL', async () => {
-    window.history.replaceState(null, '', '/#/frames');
+  it('renders the dark-first shell, toggles theme, loads frames, and updates filter state in the URL', async () => {
+    resetLocation('/#/frames');
+    window.localStorage.clear();
+    document.documentElement.dataset.theme = '';
     const calls: string[] = [];
     installFetch((url, init) => {
       calls.push(url);
@@ -130,6 +149,12 @@ describe('Pharus web UI', () => {
               raw_filename: 'frame00000005_raw.jpg',
               detection_count: 3,
             }),
+            frameSummary({
+              id: 6,
+              filename: 'frame00000006.jpg',
+              raw_filename: null,
+              camera_id: 'cam1',
+            }),
           ]),
         );
       }
@@ -137,11 +162,35 @@ describe('Pharus web UI', () => {
     });
 
     render(<App />);
-    expect(await screen.findByText(/Version 1\.2\.3/)).toBeTruthy();
-    expect(screen.getByText('Frames 9')).toBeTruthy();
-    expect(screen.getByText('Detections 14')).toBeTruthy();
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to light theme' }));
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(window.localStorage.getItem('pharus-theme')).toBe('light');
+    expect(screen.getByRole('button', { name: 'Switch to dark theme' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to dark theme' }));
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(window.localStorage.getItem('pharus-theme')).toBe('dark');
+
+    expect(
+      screen.getByRole('img', { name: /Pharus Bounding-Box Beacon logo/i }),
+    ).toBeTruthy();
+    expect(await screen.findByText(/v1\.2\.3/)).toBeTruthy();
+    expect(await screen.findByText('Index healthy')).toBeTruthy();
+    expect(screen.getByText('9 frames')).toBeTruthy();
+    expect(screen.getByText('14 detections')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Frames' }).getAttribute('aria-current')).toBe(
+      'page',
+    );
+    expect(screen.getByRole('link', { name: 'Latest' })).toBeTruthy();
+    expect(
+      screen.getByText('Saved detection frames from the SQLite index, newest first.'),
+    ).toBeTruthy();
+
     expect(await screen.findByText('frame00000005.jpg')).toBeTruthy();
-    expect(screen.getByText('Raw available')).toBeTruthy();
+    expect(screen.getAllByText('RAW')).toHaveLength(1);
+    expect(screen.getAllByText('cam1').length).toBeGreaterThan(0);
+    expect(screen.getByText('3 det')).toBeTruthy();
+    expect(screen.getByText('Showing 2 loaded frames')).toBeTruthy();
     expect(await screen.findByRole('option', { name: 'cam0' })).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'cam0' } });
@@ -165,19 +214,61 @@ describe('Pharus web UI', () => {
     });
   });
 
-  it('applies custom UTC ranges and validates reversed ranges', async () => {
-    window.history.replaceState(null, '', '/#/frames');
+  it('honors a stored light preference and survives unavailable storage', async () => {
+    resetLocation('/#/frames');
+    window.localStorage.setItem('pharus-theme', 'light');
     installFetch((url, init) => {
       if (url.startsWith('/frames?')) {
         return jsonResponse(framePage([]));
       }
       return baseHandler()(url, init);
     });
+    const first = render(<App />);
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(screen.getByRole('button', { name: 'Switch to dark theme' })).toBeTruthy();
+    first.unmount();
+
+    const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage blocked');
+    });
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage blocked');
+    });
+    try {
+      document.documentElement.dataset.theme = '';
+      render(<App />);
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      fireEvent.click(screen.getByRole('button', { name: 'Switch to light theme' }));
+      expect(document.documentElement.dataset.theme).toBe('light');
+    } finally {
+      getItem.mockRestore();
+      setItem.mockRestore();
+    }
+  });
+
+  it('applies UTC presets and custom ranges in both accepted formats, and validates bad ranges', async () => {
+    resetLocation('/#/frames');
+    installFetch((url, init) => {
+      if (url.startsWith('/frames?')) {
+        return jsonResponse(framePage([]));
+      }
+      return baseHandler()(url, init);
+    });
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
 
     render(<App />);
-    fireEvent.change(await screen.findByLabelText('UTC time range'), { target: { value: 'custom' } });
+    const presetGroup = screen.getByRole('group', { name: 'UTC time presets' });
+    fireEvent.click(within(presetGroup).getByRole('button', { name: '15m' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    await waitFor(() => {
+      expect(window.location.hash).toBe(
+        '#/frames?from_unix_ns=1699999100000000000&to_unix_ns=1700000000000000000',
+      );
+    });
+    nowSpy.mockRestore();
+
     fireEvent.input(screen.getByLabelText('From (UTC)'), {
-      target: { value: '2023-11-14T22:00:00' },
+      target: { value: '2023-11-14 22:00:00 UTC' },
     });
     fireEvent.input(screen.getByLabelText('To (UTC)'), {
       target: { value: '2023-11-14T22:15:00' },
@@ -197,10 +288,20 @@ describe('Pharus web UI', () => {
     expect(window.location.hash).toBe(
       '#/frames?from_unix_ns=1699999200000000000&to_unix_ns=1700000100000000000',
     );
+
+    fireEvent.input(screen.getByLabelText('From (UTC)'), {
+      target: { value: '2023-02-30 00:00:00 UTC' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(
+      await screen.findByText(
+        'Enter valid UTC dates as YYYY-MM-DD HH:MM:SS UTC or YYYY-MM-DDTHH:MM:SS.',
+      ),
+    ).toBeTruthy();
   });
 
   it('drives cursor pagination with next_cursor and preserves cursor state in the URL', async () => {
-    window.history.replaceState(null, '', '/#/frames?camera=cam0&limit=2');
+    resetLocation('/#/frames?camera=cam0&limit=2');
     const calls: string[] = [];
     installFetch((url, init) => {
       calls.push(url);
@@ -227,6 +328,7 @@ describe('Pharus web UI', () => {
     expect(await screen.findByText('frame00000005.jpg')).toBeTruthy();
     expect(calls).toContain('/frames?camera=cam0&limit=2');
     expect(screen.queryByText(/page 2/i)).toBeNull();
+    expect(screen.getByText('Showing 1 loaded frame')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
     expect(await screen.findByText('frame00000004.jpg')).toBeTruthy();
@@ -235,21 +337,28 @@ describe('Pharus web UI', () => {
       expect(window.location.hash).toContain('cursor=v1.next');
     });
     expect(calls).toContain('/frames?camera=cam0&limit=2&cursor=v1.next');
+    expect(screen.getByText('Showing 2 loaded frames')).toBeTruthy();
     expect(screen.getByText('End of results')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Back to newest page' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Back to newest' }));
     await waitFor(() => {
       expect(window.location.hash).toBe('#/frames?camera=cam0&limit=2');
     });
   });
 
-  it('shows frame errors with retry and an empty state', async () => {
-    window.history.replaceState(null, '', '/#/frames');
+  it('shows a loading skeleton, frame errors with retry, and an empty state', async () => {
+    resetLocation('/#/frames');
     let attempts = 0;
+    let resolveFrames: ((response: Response) => void) | null = null;
     installFetch((url, init) => {
       if (url.startsWith('/frames?')) {
         attempts += 1;
         if (attempts === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFrames = resolve;
+          });
+        }
+        if (attempts === 2) {
           return jsonResponse(
             { error: { code: 'internal_error', message: 'index is unavailable' } },
             500,
@@ -261,20 +370,63 @@ describe('Pharus web UI', () => {
     });
 
     render(<App />);
+    expect(screen.getByRole('status', { name: 'Loading frames' })).toBeTruthy();
+    await act(async () => {
+      resolveFrames?.(jsonResponse(framePage([])));
+      for (let index = 0; index < 4; index += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(await screen.findByText('No frames match these filters')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'cam0' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
     expect(await screen.findByText('Could not load frames')).toBeTruthy();
     expect(screen.getByText('index is unavailable')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText('No saved frames found')).toBeTruthy();
+    expect(await screen.findByText('No frames match these filters')).toBeTruthy();
   });
 
-  it('auto-refreshes the latest saved frame without overlap, pauses hidden, and keeps the last good frame', async () => {
+  it('shows an image-unavailable placeholder and honest banner when frame images fail', async () => {
+    resetLocation('/#/frames');
+    installFetch((url, init) => {
+      if (url.startsWith('/frames?')) {
+        return jsonResponse(
+          framePage([
+            frameSummary({
+              id: 5,
+              filename: 'frame00000005.jpg',
+              raw_filename: 'frame00000005_raw.jpg',
+            }),
+            frameSummary({ id: 6, filename: 'frame00000006.jpg', raw_filename: null }),
+          ]),
+        );
+      }
+      return baseHandler()(url, init);
+    });
+    render(<App />);
+    const image5 = await screen.findByAltText('Annotated saved frame 5 from cam0');
+    expect(screen.getAllByText('RAW')).toHaveLength(1);
+    fireEvent.error(image5);
+    expect(await screen.findByText('No image available')).toBeTruthy();
+    expect(screen.getByText(/Metadata remains available\./)).toBeTruthy();
+    expect(screen.getAllByText('api.serve_images = false').length).toBeGreaterThan(0);
+  });
+
+  it('auto-refreshes latest without overlap, fetches detail for detected objects, pauses hidden, and keeps the last good frame', async () => {
     vi.useFakeTimers();
-    window.history.replaceState(null, '', '/#/latest');
-    const first = frameSummary({ id: 1, filename: 'frame00000001.jpg' });
+    resetLocation('/#/latest');
+    const first = frameSummary({
+      id: 1,
+      filename: 'frame00000001.jpg',
+      raw_filename: 'frame00000001_raw.jpg',
+    });
     const second = frameSummary({ id: 2, filename: 'frame00000002.jpg' });
     let latestCalls = 0;
     let resolvePending: ((response: Response) => void) | null = null;
+    const calls: string[] = [];
     installFetch((url, init) => {
+      calls.push(url);
       if (url === '/frames?limit=1') {
         latestCalls += 1;
         if (latestCalls === 1) {
@@ -290,18 +442,64 @@ describe('Pharus web UI', () => {
           500,
         );
       }
+      if (url === '/frames/1') {
+        return jsonResponse(
+          frameDetail({
+            id: 1,
+            filename: 'frame00000001.jpg',
+            raw_filename: 'frame00000001_raw.jpg',
+            detections: [
+              {
+                label: 'person',
+                class_id: 0,
+                score: 0.912,
+                box: { x: 10, y: 20, width: 30, height: 40 },
+                normalized_box: { xmin: 0.1, ymin: 0.2, xmax: 0.3, ymax: 0.4 },
+              },
+            ],
+          }),
+        );
+      }
+      if (url === '/frames/2') {
+        return jsonResponse(
+          frameDetail({
+            id: 2,
+            filename: 'frame00000002.jpg',
+            detections: [
+              {
+                label: 'car',
+                class_id: 2,
+                score: 0.815,
+                box: { x: 100, y: 80, width: 120, height: 60 },
+                normalized_box: { xmin: 0.2, ymin: 0.1, xmax: 0.5, ymax: 0.4 },
+              },
+            ],
+          }),
+        );
+      }
       return baseHandler()(url, init);
     });
 
     render(<App />);
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await flushPromises();
     expect(screen.getByText('frame00000001.jpg')).toBeTruthy();
-    expect(screen.getByText(/not live video/i)).toBeTruthy();
+    expect(screen.getByText(/Newest saved detection frame — not live video\./)).toBeTruthy();
+    expect(calls).toContain('/frames/1');
+    const detailsTable = screen.getByRole('table');
+    expect(within(detailsTable).getByText('person')).toBeTruthy();
+    expect(within(detailsTable).getByText('#0')).toBeTruthy();
+    expect(within(detailsTable).getByText('0.912')).toBeTruthy();
+    expect(within(detailsTable).getByText('[10, 20, 30, 40]')).toBeTruthy();
+    expect(within(detailsTable).getByText('[0.100, 0.200, 0.300, 0.400]')).toBeTruthy();
+    expect(screen.getByText('frame00000001_raw.jpg')).toBeTruthy();
+    const overlay1 = screen.getByRole('img', { name: 'Detection boxes overlay' });
+    expect(overlay1.querySelector('.det-group.det-person .detection-box')).not.toBeNull();
+    expect(
+      overlay1.querySelector('.det-group.det-person .detection-chip-text')?.textContent,
+    ).toBe('person 0.91');
 
-    fireEvent.change(screen.getByLabelText('Auto-refresh'), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: '2s' }));
+    await flushPromises(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
@@ -315,32 +513,99 @@ describe('Pharus web UI', () => {
 
     await act(async () => {
       resolvePending?.(jsonResponse(framePage([second], { limit: 1 })));
-      for (let index = 0; index < 6; index += 1) {
+      for (let index = 0; index < 8; index += 1) {
         await Promise.resolve();
       }
     });
+    await flushPromises();
     expect(screen.getByText('frame00000002.jpg')).toBeTruthy();
+    expect(calls).toContain('/frames/2');
+    const detailsTable2 = screen.getByRole('table');
+    expect(within(detailsTable2).getByText('car')).toBeTruthy();
+    expect(within(detailsTable2).queryByText('person')).toBeNull();
+    const overlay2 = screen.getByRole('img', { name: 'Detection boxes overlay' });
+    expect(overlay2.querySelector('.det-group.det-car .detection-box')).not.toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
-      await Promise.resolve();
-      await Promise.resolve();
+      for (let index = 0; index < 8; index += 1) {
+        await Promise.resolve();
+      }
     });
     expect(latestCalls).toBe(3);
-    expect(screen.getByText(/Refresh failed; showing the last good frame/)).toBeTruthy();
+    expect(screen.getByText(/Refresh failed — showing last good frame\./)).toBeTruthy();
     expect(screen.getByText('frame00000002.jpg')).toBeTruthy();
+    expect(within(screen.getByRole('table')).getByText('car')).toBeTruthy();
 
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     document.dispatchEvent(new Event('visibilitychange'));
+    await flushPromises(2);
     await act(async () => {
-      await Promise.resolve();
       await vi.advanceTimersByTimeAsync(4000);
     });
     expect(latestCalls).toBe(3);
     expect(screen.getByText(/Auto-refresh paused while the tab is hidden/)).toBeTruthy();
+    expect(screen.getByText('Paused while tab is hidden')).toBeTruthy();
   });
 
-  it('renders frame detail safely, toggles raw and overlays, and navigates the result set', async () => {
+  it('updates latest filter state in the URL and handles empty and image-unavailable states', async () => {
+    resetLocation('/#/latest');
+    const calls: string[] = [];
+    installFetch((url, init) => {
+      calls.push(url);
+      if (url.startsWith('/frames?')) {
+        return jsonResponse(framePage([]));
+      }
+      return baseHandler()(url, init);
+    });
+    const empty = render(<App />);
+    expect(await screen.findByText('No saved frames match these filters')).toBeTruthy();
+    expect(screen.getByText('Off').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'cam0' } });
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/latest?camera=cam0');
+    });
+    await waitFor(() => {
+      expect(calls).toContain('/frames?camera=cam0&limit=1');
+    });
+    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'person' } });
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/latest?camera=cam0&label=person');
+    });
+    await waitFor(() => {
+      expect(calls).toContain('/frames?camera=cam0&label=person&limit=1');
+    });
+    empty.unmount();
+
+    resetLocation('/#/latest');
+    installFetch((url, init) => {
+      if (url === '/frames?limit=1') {
+        return jsonResponse(framePage([frameSummary({ id: 3 })], { limit: 1 }));
+      }
+      if (url === '/frames/3') {
+        return jsonResponse(
+          { error: { code: 'internal_error', message: 'detail failed' } },
+          500,
+        );
+      }
+      return baseHandler()(url, init);
+    });
+    const unavailable = render(<App />);
+    await flushPromises();
+    expect(screen.getByText(/Detected objects unavailable: detail failed/)).toBeTruthy();
+    expect(screen.queryByRole('img', { name: 'Detection boxes overlay' })).toBeNull();
+    expect(screen.getByText('frame00000001.jpg')).toBeTruthy();
+    const latestImage = screen.getByAltText('Newest saved frame 3 from cam0');
+    fireEvent.error(latestImage);
+    await flushPromises(2);
+    expect(screen.getByText('Image unavailable')).toBeTruthy();
+    expect(screen.getByText(/Snapshot metadata remains available\./)).toBeTruthy();
+    expect(screen.queryByRole('img', { name: 'Detection boxes overlay' })).toBeNull();
+    unavailable.unmount();
+  });
+
+  it('renders frame detail safely, toggles raw and overlays, navigates by keyboard, and shows unavailable images', async () => {
+    resetLocation('/#/frames');
     const resultFrames = [
       frameSummary({ id: 1, filename: 'frame00000001.jpg' }),
       frameSummary({ id: 2, filename: 'frame00000002.jpg' }),
@@ -355,10 +620,17 @@ describe('Pharus web UI', () => {
             detections: [
               {
                 label: maliciousLabel,
-                class_id: 0,
+                class_id: 7,
                 score: 0.923,
                 box: { x: 10, y: 20, width: 30, height: 40 },
                 normalized_box: { xmin: 0.1, ymin: 0.2, xmax: 0.3, ymax: 0.4 },
+              },
+              {
+                label: 'person',
+                class_id: 0,
+                score: 0.91,
+                box: { x: 365, y: 97, width: 83, height: 166 },
+                normalized_box: { xmin: 0.57, ymin: 0.27, xmax: 0.7, ymax: 0.73 },
               },
             ],
           }),
@@ -380,59 +652,115 @@ describe('Pharus web UI', () => {
     expect(await screen.findByText(maliciousLabel)).toBeTruthy();
     expect(container.querySelector('script')).toBeNull();
     expect(container.querySelector('img[src="x"]')).toBeNull();
-    expect(screen.getByText('frame<script>evil()</script>.jpg')).toBeTruthy();
-    expect(screen.getByText('1 of 2')).toBeTruthy();
-    expect((screen.getByRole('button', { name: '← Previous' }) as HTMLButtonElement).disabled).toBe(
-      true,
+    expect(
+      screen.getByRole('heading', { name: 'frame<script>evil()</script>.jpg' }),
+    ).toBeTruthy();
+    expect(screen.getAllByText('frame<script>evil()</script>.jpg')).toHaveLength(2);
+    expect(screen.getByRole('link', { name: /Frames/ }).getAttribute('href')).toBe(
+      '#/frames?camera=cam0',
     );
+    expect(screen.getByText('Frame ID')).toBeTruthy();
+    expect(screen.getByText('1 of 2')).toBeTruthy();
+    expect(screen.getByText('2 detections')).toBeTruthy();
+    expect(screen.getByText('2')).toBeTruthy();
+    expect(screen.getByText('0.923')).toBeTruthy();
+    expect(screen.getByText('[10, 20, 30, 40]')).toBeTruthy();
+    expect(screen.getByText('[0.100, 0.200, 0.300, 0.400]')).toBeTruthy();
+    expect(screen.getByText('2023-11-14 22:13:20.000000000 UTC')).toBeTruthy();
+    expect(screen.getByText('1700000000000000000')).toBeTruthy();
+    expect(screen.getByText('frame00000001_raw.jpg')).toBeTruthy();
+    expect(
+      (screen.getByRole('button', { name: /Previous frame/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: /Next frame/ }) as HTMLButtonElement).disabled,
+    ).toBe(false);
 
     const annotatedImage = screen.getByAltText('Annotated saved frame 1 from cam0');
     fireEvent.load(annotatedImage);
     const rawButton = await screen.findByRole('button', { name: 'Raw' });
     fireEvent.click(rawButton);
     expect(screen.getByAltText('Raw saved frame 1 from cam0')).toBeTruthy();
-    expect(
-      (screen.getByRole('button', { name: 'Next →' }) as HTMLButtonElement).disabled,
-    ).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: 'Next →' }));
+    fireEvent.click(screen.getByRole('button', { name: /Next frame/ }));
     expect(onNavigate).toHaveBeenCalledWith('#/frames/2');
+    onNavigate.mockClear();
 
     fireEvent.click(screen.getByRole('button', { name: 'Annotated' }));
     const reloadedAnnotated = screen.getByAltText('Annotated saved frame 1 from cam0');
     fireEvent.load(reloadedAnnotated);
     fireEvent.click(screen.getByLabelText('Show detection boxes'));
-    expect(screen.getByRole('img', { name: 'Detection boxes overlay' })).toBeTruthy();
-    expect(container.querySelector('rect.detection-box')).not.toBeNull();
+    const overlay = screen.getByRole('img', { name: 'Detection boxes overlay' });
+    expect(overlay.querySelector('rect.detection-box')).not.toBeNull();
+    expect(overlay.querySelector('.det-group.det-person .detection-box')).not.toBeNull();
+    expect(overlay.querySelector('.det-group.det-other .detection-box')).not.toBeNull();
+    expect(
+      overlay.querySelector('.det-group.det-person .detection-chip-text')?.textContent,
+    ).toBe('person 0.91');
+    const personBox = overlay.querySelector('.det-group.det-person .detection-box');
+    expect(Number(personBox?.getAttribute('x'))).toBeCloseTo(0.57 * 640, 4);
+
+    fireEvent.keyDown(document, { key: ']' });
+    expect(onNavigate).toHaveBeenCalledWith('#/frames/2');
+    onNavigate.mockClear();
+    fireEvent.keyDown(document, { key: '[' });
+    expect(onNavigate).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Raw' }));
     fireEvent.error(screen.getByAltText('Raw saved frame 1 from cam0'));
     expect(screen.getByText('Image unavailable')).toBeTruthy();
+    expect(screen.getByText(/SQLite metadata and detection boxes remain intact\./)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Annotated' })).toBeTruthy();
   });
 
-  it('hides the raw toggle and shows a placeholder when annotated images are unavailable', async () => {
+  it('disables raw with a note when missing, shows empty detections and unavailable images, and supports [ / ] navigation', async () => {
+    resetLocation('/#/frames');
+    const resultFrames = [
+      frameSummary({ id: 1 }),
+      frameSummary({ id: 2 }),
+      frameSummary({ id: 3 }),
+    ];
     installFetch((url, init) => {
       if (url === '/frames/2') {
         return jsonResponse(
           frameDetail({
             id: 2,
-            raw_filename: 'frame00000002_raw.jpg',
+            filename: 'frame00000002.jpg',
+            raw_filename: null,
+            detections: [],
           }),
         );
       }
       return baseHandler()(url, init);
     });
+    const onNavigate = vi.fn();
     render(
       <FrameDetailView
         id={2}
-        resultFrames={[]}
+        resultFrames={resultFrames}
         backHash="#/frames"
-        onNavigate={vi.fn()}
+        onNavigate={onNavigate}
       />,
     );
-    const image = await screen.findByAltText('Annotated saved frame 2 from cam0');
+    await flushPromises();
+    expect(screen.getByText('2 of 3')).toBeTruthy();
+    const rawButton = screen.getByRole('button', { name: 'Raw' }) as HTMLButtonElement;
+    expect(rawButton.disabled).toBe(true);
+    expect(screen.getByText('No raw image for this frame')).toBeTruthy();
+    expect(screen.getByText('No decoded detections were stored for this frame.')).toBeTruthy();
+    expect((screen.getByLabelText('Show detection boxes') as HTMLInputElement).disabled).toBe(
+      true,
+    );
+
+    fireEvent.keyDown(document, { key: '[' });
+    expect(onNavigate).toHaveBeenCalledWith('#/frames/1');
+    onNavigate.mockClear();
+    fireEvent.keyDown(document, { key: ']' });
+    expect(onNavigate).toHaveBeenCalledWith('#/frames/3');
+
+    const image = screen.getByAltText('Annotated saved frame 2 from cam0');
     fireEvent.error(image);
     expect(screen.getByText('Image unavailable')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Raw' })).toBeNull();
+    expect(screen.getByText(/SQLite metadata and detection boxes remain intact\./)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Raw' })).toBeTruthy();
   });
 });

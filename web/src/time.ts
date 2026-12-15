@@ -35,7 +35,9 @@ export function utcInputToNs(value: string): string | null {
   if (!trimmed) {
     return '';
   }
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
+  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\s+UTC)?$/i.exec(
+    trimmed,
+  );
   if (!match) {
     return null;
   }
@@ -99,4 +101,19 @@ export function formatUtcTime(iso: string): string {
     return iso;
   }
   return date.toISOString().replace('T', ' ').replace(/\.\d+Z$/, 'Z');
+}
+
+export function formatUtcTimestampFull(iso: string): string {
+  if (!iso) {
+    return 'Unknown time';
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z$/.exec(iso);
+  if (match) {
+    return `${match[1]} ${match[2]} UTC`;
+  }
+  return iso.replace('T', ' ').replace(/Z$/, ' UTC');
 }

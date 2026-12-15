@@ -5,7 +5,13 @@ import {
   buildLatestHash,
   parseHash,
 } from './url';
-import { formatUtcTime, nsToUtcInput, presetRange, utcInputToNs } from './time';
+import {
+  formatUtcTime,
+  formatUtcTimestampFull,
+  nsToUtcInput,
+  presetRange,
+  utcInputToNs,
+} from './time';
 
 describe('hash routing and URL filter state', () => {
   it('parses default and detailed frame routes', () => {
@@ -83,13 +89,20 @@ describe('hash routing and URL filter state', () => {
 
   it('converts UTC inputs and presets using nanosecond strings', () => {
     expect(utcInputToNs('2023-11-14T22:13:20')).toBe('1700000000000000000');
+    expect(utcInputToNs('2023-11-14 22:13:20 UTC')).toBe('1700000000000000000');
+    expect(utcInputToNs('2023-11-14 22:13:20')).toBe('1700000000000000000');
     expect(nsToUtcInput('1700000000000000000')).toBe('2023-11-14T22:13:20');
     expect(utcInputToNs('')).toBe('');
     expect(utcInputToNs('not-a-date')).toBeNull();
     expect(utcInputToNs('2023-02-30T00:00:00')).toBeNull();
+    expect(utcInputToNs('2023-11-14 22:13:20 PST')).toBeNull();
     const preset = presetRange('1h', 1_700_000_000_000);
     expect(BigInt(preset.toUnixNs) - BigInt(preset.fromUnixNs)).toBe(3_600_000_000_000n);
     expect(presetRange('all')).toEqual({ fromUnixNs: '', toUnixNs: '' });
     expect(formatUtcTime('2023-11-14T22:13:20.000000000Z')).toBe('2023-11-14 22:13:20Z');
+    expect(formatUtcTimestampFull('2023-11-14T22:13:20.000000000Z')).toBe(
+      '2023-11-14 22:13:20.000000000 UTC',
+    );
+    expect(formatUtcTimestampFull('not-a-date')).toBe('not-a-date');
   });
 });

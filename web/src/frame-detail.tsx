@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, errorMessage, fetchFrameDetail } from './api';
 import { FrameImage } from './frame-image';
-import { formatUtcTime } from './time';
-import type { FrameDetail, FrameSummary } from './types';
+import { formatUtcTimestampFull } from './time';
+import type { Detection, FrameDetail, FrameSummary } from './types';
 import { buildFrameDetailHash } from './url';
 
 interface FrameDetailProps {
@@ -12,11 +12,129 @@ interface FrameDetailProps {
   onNavigate: (hash: string) => void;
 }
 
+type DetectionTone = 'person' | 'car' | 'dog' | 'other';
+
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) {
     return 0;
   }
   return Math.min(1, Math.max(0, value));
+}
+
+export function detectionTone(label: string): DetectionTone {
+  switch (label.trim().toLowerCase()) {
+    case 'person':
+      return 'person';
+    case 'car':
+      return 'car';
+    case 'dog':
+      return 'dog';
+    default:
+      return 'other';
+  }
+}
+
+function ChevronLeft() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m15 18-6-6 6-6" />
+    </svg>
+  );
+}
+
+function ChevronRight() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m9 18 6-6-6-6" />
+    </svg>
+  );
+}
+
+export function DetectionOverlay({
+  width,
+  height,
+  detections,
+  label,
+}: {
+  width: number;
+  height: number;
+  detections: Detection[];
+  label: string;
+}) {
+  const safeWidth = Number.isFinite(width) && width > 0 ? width : 1;
+  const safeHeight = Number.isFinite(height) && height > 0 ? height : 1;
+  return (
+    <svg
+      className="box-overlay boxes-overlay"
+      viewBox={`0 0 ${safeWidth} ${safeHeight}`}
+      preserveAspectRatio="xMidYMid meet"
+      role="img"
+      aria-label={label}
+    >
+      {detections.map((detection, index) => {
+        const xmin = clamp01(detection.normalized_box.xmin);
+        const ymin = clamp01(detection.normalized_box.ymin);
+        const xmax = clamp01(detection.normalized_box.xmax);
+        const ymax = clamp01(detection.normalized_box.ymax);
+        const x = xmin * safeWidth;
+        const y = ymin * safeHeight;
+        const boxWidth = Math.max(0, xmax - xmin) * safeWidth;
+        const boxHeight = Math.max(0, ymax - ymin) * safeHeight;
+        const chip = `${detection.label} ${detection.score.toFixed(2)}`;
+        const chipWidth = Math.max(46, chip.length * 6 + 10);
+        const chipHeight = 16;
+        const tone = detectionTone(detection.label);
+        return (
+          <g
+            key={`${detection.label}-${detection.class_id}-${index}`}
+            className={`det-group det-${tone}`}
+          >
+            <rect
+              className="detection-box"
+              x={x}
+              y={y}
+              width={boxWidth}
+              height={boxHeight}
+            >
+              <title>
+                {detection.label} ({detection.score.toFixed(3)})
+              </title>
+            </rect>
+            <rect
+              className="detection-chip-bg"
+              x={x}
+              y={y}
+              width={chipWidth}
+              height={chipHeight}
+            />
+            <text className="detection-chip-text" x={x + 5} y={y + 11}>
+              {chip}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
 }
 
 export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: FrameDetailProps) {
@@ -26,7 +144,6 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
   const [retryNonce, setRetryNonce] = useState(0);
   const [view, setView] = useState<'annotated' | 'raw'>('annotated');
   const [showOverlay, setShowOverlay] = useState(false);
-  const [annotatedLoaded, setAnnotatedLoaded] = useState(false);
   const [currentImageLoaded, setCurrentImageLoaded] = useState(false);
 
   useEffect(() => {
@@ -35,7 +152,6 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
     setError(null);
     setDetail(null);
     setView('annotated');
-    setAnnotatedLoaded(false);
     setCurrentImageLoaded(false);
     fetchFrameDetail(id, controller.signal)
       .then((frame) => {
@@ -65,24 +181,64 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
     currentIndex >= 0 && currentIndex < resultFrames.length - 1
       ? resultFrames[currentIndex + 1]
       : null;
+  const previousId = previousFrame?.id;
+  const nextId = nextFrame?.id;
+
+  useEffect(() => {
+    if (!detail) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tagName = target.tagName;
+        if (
+          tagName === 'INPUT' ||
+          tagName === 'TEXTAREA' ||
+          tagName === 'SELECT' ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      if (event.key === '[' && previousId !== undefined) {
+        event.preventDefault();
+        onNavigate(buildFrameDetailHash(previousId));
+      } else if (event.key === ']' && nextId !== undefined) {
+        event.preventDefault();
+        onNavigate(buildFrameDetailHash(nextId));
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [detail, previousId, nextId, onNavigate]);
 
   if (loading) {
     return (
-      <section className="panel">
+      <main className="container main-wrap">
         <div className="state-card" role="status">
           <h3>Loading frame {id}…</h3>
           <p className="muted">Reading index metadata and detections.</p>
         </div>
-      </section>
+      </main>
     );
   }
 
   if (error || !detail) {
     return (
-      <section className="panel">
-        <div className="detail-topbar">
+      <main className="container main-wrap">
+        <div className="detail-error-bar">
           <a href={backHash} className="back-link">
-            ← Back to frames
+            <ChevronLeft />
+            <span>Frames</span>
           </a>
         </div>
         <div className="state-card error-card" role="alert">
@@ -90,59 +246,45 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
           <p>{error ?? 'Frame unavailable.'}</p>
           <button
             type="button"
-            className="button-primary"
+            className="btn btn-primary"
             onClick={() => setRetryNonce((value) => value + 1)}
           >
             Retry
           </button>
         </div>
-      </section>
+      </main>
     );
   }
 
-  const rawAvailable = Boolean(detail.raw_filename) && annotatedLoaded;
+  const rawAvailable = Boolean(detail.raw_filename);
   const detections = detail.detections;
+  const detectionCountLabel = `${detections.length} ${
+    detections.length === 1 ? 'detection' : 'detections'
+  }`;
 
   return (
-    <section className="panel">
-      <div className="detail-topbar">
-        <a href={backHash} className="back-link">
-          ← Back to frames
-        </a>
-        <div className="detail-nav" aria-label="Result navigation">
-          <button
-            type="button"
-            className="button-secondary"
-            disabled={!previousFrame}
-            title="Previous (newer) frame in the current result set"
-            onClick={() => previousFrame && onNavigate(buildFrameDetailHash(previousFrame.id))}
-          >
-            ← Previous
-          </button>
-          <span className="muted small">
-            {currentIndex >= 0
-              ? `${currentIndex + 1} of ${resultFrames.length}`
-              : 'Not in the loaded result set'}
-          </span>
-          <button
-            type="button"
-            className="button-secondary"
-            disabled={!nextFrame}
-            title="Next (older) frame in the current result set"
-            onClick={() => nextFrame && onNavigate(buildFrameDetailHash(nextFrame.id))}
-          >
-            Next →
-          </button>
-        </div>
-      </div>
-
-      <div className="detail-layout">
-        <div className="detail-viewer-column">
-          <div className="viewer-toolbar">
-            <div className="segmented" role="group" aria-label="Image variant">
+    <main className="split-main">
+      <section aria-label="Frame viewport" className="viewport-col">
+        <div className="control-strip">
+          <div className="breadcrumb-group">
+            <a
+              href={backHash}
+              className="back-link"
+              title="Back to Frames (preserves loaded result set)"
+            >
+              <ChevronLeft />
+              <span>Frames</span>
+            </a>
+            <span className="breadcrumb-sep" aria-hidden="true">
+              /
+            </span>
+            <h1 className="filename-heading">{detail.filename}</h1>
+          </div>
+          <div className="controls-right">
+            <div className="seg-group" role="group" aria-label="Image source">
               <button
                 type="button"
-                className={view === 'annotated' ? 'is-active' : ''}
+                className="seg-btn"
                 aria-pressed={view === 'annotated'}
                 onClick={() => {
                   setCurrentImageLoaded(false);
@@ -151,33 +293,42 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
               >
                 Annotated
               </button>
-              {rawAvailable ? (
-                <button
-                  type="button"
-                  className={view === 'raw' ? 'is-active' : ''}
-                  aria-pressed={view === 'raw'}
-                  onClick={() => {
-                    setCurrentImageLoaded(false);
-                    setView('raw');
-                  }}
-                >
-                  Raw
-                </button>
-              ) : null}
+              <button
+                type="button"
+                className="seg-btn"
+                aria-pressed={view === 'raw'}
+                disabled={!rawAvailable}
+                title={!rawAvailable ? 'No raw image for this frame' : undefined}
+                onClick={() => {
+                  if (!rawAvailable) {
+                    return;
+                  }
+                  setCurrentImageLoaded(false);
+                  setView('raw');
+                }}
+              >
+                Raw
+              </button>
             </div>
+            {!rawAvailable ? <span className="no-raw-note">No raw image for this frame</span> : null}
             <label className="checkbox-label">
               <input
                 type="checkbox"
+                aria-label="Show detection boxes"
                 checked={showOverlay}
                 disabled={detections.length === 0}
                 onChange={(event) =>
                   setShowOverlay((event.currentTarget as HTMLInputElement).checked)
                 }
               />
-              Show detection boxes
+              <span>Show detection boxes</span>
+              <span className="client-hint">Client-side overlay</span>
             </label>
           </div>
-          <div className="frame-viewer">
+        </div>
+
+        <div className="viewport-stage">
+          <div className="image-frame">
             <FrameImage
               key={`${detail.id}-${view}`}
               src={view === 'raw' ? `/frames/${detail.id}/raw` : `/frames/${detail.id}/image`}
@@ -186,146 +337,151 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
                   ? `Raw saved frame ${detail.id} from ${detail.camera_id}`
                   : `Annotated saved frame ${detail.id} from ${detail.camera_id}`
               }
-              onLoaded={() => {
-                setCurrentImageLoaded(true);
-                if (view === 'annotated') {
-                  setAnnotatedLoaded(true);
-                }
-              }}
+              variant="detail"
+              onLoaded={() => setCurrentImageLoaded(true)}
               onError={() => setCurrentImageLoaded(false)}
             />
             {showOverlay && currentImageLoaded && detections.length > 0 ? (
-              <svg
-                className="box-overlay"
-                viewBox="0 0 1 1"
-                preserveAspectRatio="none"
-                role="img"
-                aria-label="Detection boxes overlay"
-              >
-                {detections.map((detection, index) => {
-                  const x = clamp01(detection.normalized_box.xmin);
-                  const y = clamp01(detection.normalized_box.ymin);
-                  const xmax = clamp01(detection.normalized_box.xmax);
-                  const ymax = clamp01(detection.normalized_box.ymax);
-                  const width = Math.max(0, xmax - x);
-                  const height = Math.max(0, ymax - y);
-                  return (
-                    <rect
-                      key={`${detection.label}-${detection.class_id}-${index}`}
-                      className="detection-box"
-                      x={x}
-                      y={y}
-                      width={width}
-                      height={height}
-                    >
-                      <title>
-                        {detection.label} ({detection.score.toFixed(3)})
-                      </title>
-                    </rect>
-                  );
-                })}
-              </svg>
+              <DetectionOverlay
+                width={detail.width}
+                height={detail.height}
+                detections={detections}
+                label="Detection boxes overlay"
+              />
             ) : null}
           </div>
-          {detections.length > 0 ? (
-            <p className="muted small">
-              Client-side box overlay uses the stored normalized boxes. It is drawn only in your
-              browser.
-            </p>
-          ) : null}
         </div>
 
-        <div className="detail-info-column">
-          <div className="info-card">
-            <h2>Frame {detail.id}</h2>
-            <p className="muted small">
-              {view === 'raw' && detail.raw_filename
-                ? 'Showing the unannotated raw sibling.'
-                : 'Showing the annotated saved JPEG.'}
-            </p>
-            <dl className="metadata-grid">
-              <div>
-                <dt>Camera</dt>
-                <dd>{detail.camera_id}</dd>
-              </div>
-              <div>
-                <dt>UTC timestamp</dt>
-                <dd>
-                  <time dateTime={detail.timestamp} title={detail.timestamp}>
-                    {formatUtcTime(detail.timestamp)}
-                  </time>
-                </dd>
-              </div>
-              <div>
-                <dt>Filename</dt>
-                <dd className="mono">{detail.filename}</dd>
-              </div>
-              <div>
-                <dt>Raw sibling</dt>
-                <dd className="mono">{detail.raw_filename ?? 'None'}</dd>
-              </div>
-              <div>
-                <dt>Dimensions</dt>
-                <dd>
-                  {detail.width}×{detail.height}
-                </dd>
-              </div>
-              <div>
-                <dt>Detections</dt>
-                <dd>{detections.length}</dd>
-              </div>
-              <div>
-                <dt>Timestamp (Unix ns)</dt>
-                <dd className="mono">{String(detail.timestamp_unix_ns)}</dd>
-              </div>
-              <div>
-                <dt>Frame ID</dt>
-                <dd>{detail.id}</dd>
-              </div>
-            </dl>
-          </div>
+        <footer className="viewport-footer">
+          <button
+            type="button"
+            className="btn"
+            disabled={!previousFrame}
+            title="Previous (newer) frame in the current result set"
+            onClick={() => previousFrame && onNavigate(buildFrameDetailHash(previousFrame.id))}
+          >
+            <ChevronLeft />
+            <span>Previous frame</span>
+            <kbd>[</kbd>
+          </button>
+          <span className="pos-indicator">
+            {currentIndex >= 0
+              ? `${currentIndex + 1} of ${resultFrames.length}`
+              : 'Not in the loaded result set'}
+          </span>
+          <button
+            type="button"
+            className="btn"
+            disabled={!nextFrame}
+            title="Next (older) frame in the current result set"
+            onClick={() => nextFrame && onNavigate(buildFrameDetailHash(nextFrame.id))}
+          >
+            <kbd>]</kbd>
+            <span>Next frame</span>
+            <ChevronRight />
+          </button>
+        </footer>
+      </section>
 
-          <div className="info-card table-card">
-            <h3>Detections</h3>
-            {detections.length === 0 ? (
-              <p className="muted">No decoded detections were stored for this frame.</p>
-            ) : (
-              <div className="table-scroll">
-                <table className="detections-table">
-                  <thead>
-                    <tr>
-                      <th>Label</th>
-                      <th>Class ID</th>
-                      <th>Score</th>
-                      <th>Pixel box (x, y, w, h)</th>
-                      <th>Normalized box (xmin, ymin, xmax, ymax)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {detections.map((detection, index) => (
-                      <tr key={`${detection.label}-${detection.class_id}-${index}`}>
-                        <td>{detection.label}</td>
-                        <td>{detection.class_id}</td>
-                        <td>{detection.score.toFixed(3)}</td>
-                        <td className="mono">
-                          {detection.box.x}, {detection.box.y}, {detection.box.width},{' '}
-                          {detection.box.height}
-                        </td>
-                        <td className="mono">
-                          {detection.normalized_box.xmin.toFixed(4)},{' '}
-                          {detection.normalized_box.ymin.toFixed(4)},{' '}
-                          {detection.normalized_box.xmax.toFixed(4)},{' '}
-                          {detection.normalized_box.ymax.toFixed(4)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+      <aside aria-label="Frame inspector" className="inspector-col">
+        <div className="inspector-head">
+          <h2>Frame metadata</h2>
+          <span className="count-badge">{detectionCountLabel}</span>
         </div>
-      </div>
-    </section>
+        <dl className="kv-list">
+          <div className="kv-row">
+            <dt>Frame ID</dt>
+            <dd>{detail.id}</dd>
+          </div>
+          <div className="kv-row">
+            <dt>Camera</dt>
+            <dd>{detail.camera_id}</dd>
+          </div>
+          <div className="kv-row">
+            <dt>Dimensions</dt>
+            <dd>
+              {detail.width} × {detail.height}
+            </dd>
+          </div>
+          <div className="kv-row">
+            <dt>Filename</dt>
+            <dd>{detail.filename}</dd>
+          </div>
+          <div className="kv-row">
+            <dt>Raw filename</dt>
+            <dd>{detail.raw_filename ?? 'none'}</dd>
+          </div>
+          <div className="kv-row">
+            <dt>Timestamp (UTC)</dt>
+            <dd>
+              <time dateTime={detail.timestamp} title={detail.timestamp}>
+                {formatUtcTimestampFull(detail.timestamp)}
+              </time>
+            </dd>
+          </div>
+          <div className="kv-row kv-row-secondary">
+            <dt>Timestamp (Unix ns)</dt>
+            <dd>{String(detail.timestamp_unix_ns)}</dd>
+          </div>
+          <div className="kv-row">
+            <dt>Detection count</dt>
+            <dd>{detections.length}</dd>
+          </div>
+        </dl>
+
+        <div className="inspector-head">
+          <h2>Detections</h2>
+          <span className="inspector-hint">Class · Score · Bounds</span>
+        </div>
+        {detections.length === 0 ? (
+          <div className="empty-detections">
+            No decoded detections were stored for this frame.
+          </div>
+        ) : (
+          <div className="det-table-wrap">
+            <table className="det-table">
+              <thead>
+                <tr>
+                  <th scope="col">Label</th>
+                  <th scope="col">Score</th>
+                  <th scope="col">Pixel / Norm Box</th>
+                </tr>
+              </thead>
+              <tbody>
+                {detections.map((detection, index) => (
+                  <tr key={`${detection.label}-${detection.class_id}-${index}`}>
+                    <td>
+                      <span className="label-cell">
+                        <span
+                          className={`class-dot det-${detectionTone(detection.label)}`}
+                          aria-hidden="true"
+                        />
+                        <span>{detection.label}</span>
+                        <span className="class-id">#{detection.class_id}</span>
+                      </span>
+                    </td>
+                    <td>{detection.score.toFixed(3)}</td>
+                    <td>
+                      <div className="box-lines">
+                        <span>
+                          [{detection.box.x}, {detection.box.y}, {detection.box.width},{' '}
+                          {detection.box.height}]
+                        </span>
+                        <span className="box-norm">
+                          [{detection.normalized_box.xmin.toFixed(3)},{' '}
+                          {detection.normalized_box.ymin.toFixed(3)},{' '}
+                          {detection.normalized_box.xmax.toFixed(3)},{' '}
+                          {detection.normalized_box.ymax.toFixed(3)}]
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </aside>
+    </main>
   );
 }

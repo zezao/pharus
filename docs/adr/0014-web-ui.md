@@ -129,28 +129,38 @@ label, and paths/query values never enter Prometheus labels.
 
 ### UI behavior and safety
 
-- **App shell:** Pharus identity, health status/version/frame/detection totals
-  from `GET /health`, navigation, and a light/dark theme using CSS custom
-  properties (system preference plus a local toggle). No external fonts or
-  assets are loaded.
+- **App shell:** dark-first Operations Console styled with the Bounding-Box
+  Beacon local SVG mark (shared by the header and favicon), compact sticky
+  56px top bar, Pharus identity/version, `/health` status badge and frame/
+  detection totals, Frames/Latest navigation, and a persisted light/dark
+  toggle via CSS custom properties. Uses system sans/mono stacks with inline
+  SVG icons only; no external fonts or assets are loaded.
 - **Frames browser:** camera and label selects loaded from `/cameras` and
-  `/labels`, UTC time-range presets plus custom `from`/`to` UTC inputs, page
-  size, Clear/Apply actions, newest-first frame grid/list with annotated image
-  when available, camera, UTC timestamp, filename, detection count, and raw
-  indicator. Cursor pagination uses `next_cursor` (`Load more`, no numbered
-  total pages) and preserves filter and cursor state in the hash URL.
-  Loading, empty, error/retry, and image-unavailable states are explicit.
-- **Frame detail:** large annotated image from `/frames/{id}/image`,
-  annotated/raw toggle when a raw sibling exists and image serving works,
-  metadata fields, detections table (label, class id, score, pixel box,
-  normalized box), optional client-side SVG detection-box overlay using
-  `normalized_box`, and Previous/Next navigation within the currently loaded
-  result set.
+  `/labels`, segmented UTC presets plus custom `from`/`to` UTC inputs
+  accepting `YYYY-MM-DD HH:MM:SS UTC` and `YYYY-MM-DDTHH:MM:SS`, page size,
+  Clear/Apply actions, and a 3/2/1-column responsive card grid with annotated
+  image when available, camera badge, RAW badge only when a raw sibling exists,
+  UTC timestamp, filename, and detection count. Cursor pagination uses
+  `next_cursor` (`Load more`, no numbered total pages) with `Back to newest`
+  and preserves filter/cursor state in the hash URL. Loading skeleton, empty,
+  error/retry, and image-unavailable placeholder/banner states are explicit.
+- **Frame detail:** desktop 68/32 split (stacked on narrow screens), large 16:9
+  annotated image from `/frames/{id}/image`, annotated/raw toggle with a
+  disabled Raw control and note when no raw sibling exists, frame metadata
+  including full UTC and Unix-ns timestamps, compact detections table (label
+  with class dot/class id, score, pixel and normalized boxes), optional
+  client-side SVG detection-box overlay using `normalized_box` with
+  label-colored boxes and label+score chips, and Previous/Next navigation
+  within the loaded result set including `[`/`]` keyboard shortcuts.
 - **Latest saved frame:** clearly labeled as the newest saved detection frame,
-  not live video. Optional auto-refresh (off/2/5/10 seconds) polls the existing
-  `/frames?limit=1` endpoint with optional camera/label filters, supports manual
-  refresh, pauses while the tab is hidden, prevents overlapping requests, and
-  keeps the last good frame on transient errors while showing status/error text.
+  not live video. Optional segmented auto-refresh (off/2/5/10 seconds) polls
+  the existing `/frames?limit=1` endpoint with optional camera/label filters,
+  supports manual refresh, pauses while the tab is hidden, prevents overlapping
+  requests, and keeps the last good frame on transient errors while showing
+  status/error text. When the newest frame id changes, it fetches the existing
+  `GET /frames/{id}` detail to populate detected objects and the real
+  normalized-box overlay (omitting the overlay if detail is unavailable) and
+  offers an Open in Frame Detail action.
 - **Graceful degradation:** an image 404 (disabled `api.serve_images`, pruned
   or stale row/file, missing raw sibling) renders an explicit image-unavailable
   placeholder without exposing paths or sidecars. The UI never requests
@@ -252,9 +262,11 @@ on `/frames`. There are no mutation endpoints.
   embedded allowlist/header/content-type/GET-only/query/disabled/unknown/
   traversal/slow-client/shutdown UI route behavior; `/cameras` and `/labels`
   read-only ordering, empty results, method/query errors, and existing API
-  compatibility; frontend URL/filter/cursor-state, latest auto-refresh/no-
-  overlap/hidden-pause/last-good-frame, escaping/overlay/raw/image-error, and
-  error/empty/disabled states; and an end-to-end CPU daemon test serving `/ui`,
+  compatibility; frontend URL/filter/cursor-state, UTC input formats,
+  dark-first theme persistence/toggle, latest auto-refresh/no-overlap/hidden-
+  pause/last-good-frame plus detail fetch/detected objects, frame-detail
+  keyboard navigation/overlay/raw-disabled/escaping, and error/empty/image-
+  unavailable states; and an end-to-end CPU daemon test serving `/ui`,
   assets, helper endpoints, latest `/frames?limit=1`, images/raw, and clean
   SIGINT shutdown.
 - Remaining limitations: no live video/WebRTC/streaming, no thumbnails or range

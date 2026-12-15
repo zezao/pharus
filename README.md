@@ -237,16 +237,22 @@ RTSP camera or video file
   (`http://127.0.0.1:8080/ui/`). The production assets are committed under
   `web/dist` and embedded in the binary through an explicit allowlist, so
   `cargo build` needs no Node; `npm --prefix web ci && npm --prefix web run
-  build` rebuilds them. The UI has a health/version/totals shell with
-  light/dark themes, a frames browser with camera/label/UTC time-range filters
-  and cursor `next_cursor` Load more pagination (filters and cursor kept in the
-  hash URL), frame detail with annotated/raw toggle (when
-  `api.serve_images = true`), detections table, client-side normalized-box
-  overlay, and previous/next navigation in the loaded result set, and a latest
-  saved-frame view that polls `/frames?limit=1` and is explicitly labeled as
-  the newest saved frame, not live video (off/2/5/10 s auto-refresh, manual
-  refresh, hidden-tab pause, no overlapping requests, last-good-frame on
-  transient errors). Additive read-only helpers `GET /cameras` and
+  build` rebuilds them. The UI is a dark-first Operations Console shell with
+  the Bounding-Box Beacon mark, `/health` status/version/totals, and a
+  persisted light/dark theme using system fonts and inline SVG icons. It has a
+  frames browser with camera/label/UTC time presets or custom UTC inputs,
+  cursor `next_cursor` Load more pagination and Back to newest (filters and
+  cursor kept in the hash URL), responsive cards with camera/RAW badges and
+  skeleton/empty/error/image-unavailable states; frame detail with a 68/32
+  split, annotated/raw toggle, metadata, compact detections table, class-dot
+  and class-colored client-side normalized-box overlay with label+score chips,
+  and Previous/Next plus `[`/`]` navigation in the loaded result set; and a
+  latest saved-frame view explicitly labeled as the newest saved frame, not
+  live video (off/2/5/10 s auto-refresh, manual refresh, hidden-tab pause, no
+  overlapping requests, last-good-frame on transient errors). Latest polls
+  `/frames?limit=1` and fetches `GET /frames/{id}` detail when the newest frame
+  id changes to populate detected objects and the real box overlay (omitted if
+  detail is unavailable). Additive read-only helpers `GET /cameras` and
   `GET /labels` support the filters. Disabled `/ui` routes return 404 without
   filesystem or index access; enabled routes serve only the embedded allowlist
   with strict GET/no-query handling, same-origin CSP

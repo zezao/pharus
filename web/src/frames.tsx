@@ -41,6 +41,14 @@ interface FilterDraft {
   limit: number;
 }
 
+const TIME_PRESETS: { value: TimePreset; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: '15m', label: '15m' },
+  { value: '1h', label: '1h' },
+  { value: '24h', label: '24h' },
+  { value: '7d', label: '7d' },
+];
+
 function draftFromFilters(filters: FrameFilters): FilterDraft {
   const hasRange = Boolean(filters.fromUnixNs || filters.toUnixNs);
   return {
@@ -60,40 +68,108 @@ function withCurrentOption(options: string[], current: string): string[] {
   return [current, ...options];
 }
 
-function FrameCard({ frame }: { frame: FrameSummary }) {
+function WarningIcon() {
   return (
-    <article className="frame-card">
-      <a
-        className="frame-card-link"
-        href={buildFrameDetailHash(frame.id)}
-        aria-label={`Open frame ${frame.id} from ${frame.camera_id}`}
-      >
-        <div className="frame-card-media">
-          <FrameImage
-            src={`/frames/${frame.id}/image`}
-            alt={`Annotated saved frame ${frame.id} from ${frame.camera_id}`}
-          />
-        </div>
-        <div className="frame-card-body">
-          <div className="frame-card-topline">
-            <span className="badge camera-badge">{frame.camera_id}</span>
-            {frame.raw_filename ? (
-              <span className="badge raw-badge" title={frame.raw_filename}>
-                Raw available
-              </span>
-            ) : null}
-          </div>
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+      <path d="M12 9v4" />
+      <path d="M12 17h.01" />
+    </svg>
+  );
+}
+
+function EmptyIcon() {
+  return (
+    <svg
+      width="24"
+      height="24"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="empty-state-icon"
+      aria-hidden="true"
+    >
+      <path d="M13.013 3H2l8 9.46V19l4 2v-8.54l.9-1.055" />
+      <path d="m22 3-5 5" />
+      <path d="m17 3 5 5" />
+    </svg>
+  );
+}
+
+function FrameCard({
+  frame,
+  onImageError,
+}: {
+  frame: FrameSummary;
+  onImageError: (id: number) => void;
+}) {
+  const detLabel = `${frame.detection_count} ${
+    frame.detection_count === 1 ? 'detection' : 'detections'
+  }`;
+  return (
+    <a
+      className="frame-card"
+      href={buildFrameDetailHash(frame.id)}
+      aria-label={`Open frame ${frame.id} from ${frame.camera_id}`}
+    >
+      <div className="frame-thumb">
+        <FrameImage
+          src={`/frames/${frame.id}/image`}
+          alt={`Annotated saved frame ${frame.id} from ${frame.camera_id}`}
+          variant="card"
+          onError={() => onImageError(frame.id)}
+        />
+        <span className="overlay-badge corner-tl">{frame.camera_id}</span>
+        {frame.raw_filename ? (
+          <span className="overlay-badge overlay-badge-raw corner-tr" title={frame.raw_filename}>
+            RAW
+          </span>
+        ) : null}
+      </div>
+      <div className="frame-meta">
+        <span className="frame-filename" title={frame.filename}>
+          {frame.filename}
+        </span>
+        <span className="frame-meta-right">
           <time className="frame-time" dateTime={frame.timestamp} title={frame.timestamp}>
-            {formatUtcTime(frame.timestamp)}
+            {formatUtcTime(frame.timestamp).replace(/Z$/, ' UTC')}
           </time>
-          <div className="frame-filename">{frame.filename}</div>
-          <div className="frame-meta">
-            {frame.detection_count} {frame.detection_count === 1 ? 'detection' : 'detections'} ·{' '}
-            {frame.width}×{frame.height}
+          <span className="det-badge" title={detLabel}>
+            {frame.detection_count} det
+          </span>
+        </span>
+      </div>
+    </a>
+  );
+}
+
+function FramesSkeleton() {
+  return (
+    <div className="frames-grid skeleton-grid" role="status" aria-label="Loading frames">
+      <span className="sr-only">Loading frames…</span>
+      {Array.from({ length: 6 }, (_, index) => (
+        <div className="skeleton-card" key={index} aria-hidden="true">
+          <div className="skeleton-media" />
+          <div className="skeleton-footer">
+            <div className="skeleton-bar skeleton-bar-filename" />
+            <div className="skeleton-bar skeleton-bar-meta" />
           </div>
         </div>
-      </a>
-    </article>
+      ))}
+    </div>
   );
 }
 
@@ -117,6 +193,7 @@ export function FramesBrowser({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [failedImages, setFailedImages] = useState<Set<number>>(() => new Set());
   const requestRef = useRef(0);
   const moreControllerRef = useRef<AbortController | null>(null);
 
@@ -140,6 +217,7 @@ export function FramesBrowser({
     setLoadingMore(false);
     setError(null);
     setFrames([]);
+    setFailedImages(new Set());
     setHasMore(false);
     setNextCursor(null);
     setLoadedCursor(cursor);
@@ -204,6 +282,11 @@ export function FramesBrowser({
     return [...PAGE_SIZE_OPTIONS, draft.limit].sort((left, right) => left - right);
   }, [draft.limit]);
 
+  function selectPreset(preset: TimePreset) {
+    setFormError(null);
+    setDraft((current) => ({ ...current, preset, fromInput: '', toInput: '' }));
+  }
+
   function applyFilters(event: Event) {
     event.preventDefault();
     let fromUnixNs = '';
@@ -212,7 +295,9 @@ export function FramesBrowser({
       const parsedFrom = utcInputToNs(draft.fromInput);
       const parsedTo = utcInputToNs(draft.toInput);
       if (parsedFrom === null || parsedTo === null) {
-        setFormError('Enter valid UTC dates as YYYY-MM-DDTHH:MM:SS.');
+        setFormError(
+          'Enter valid UTC dates as YYYY-MM-DD HH:MM:SS UTC or YYYY-MM-DDTHH:MM:SS.',
+        );
         return;
       }
       if (parsedFrom && parsedTo && BigInt(parsedFrom) > BigInt(parsedTo)) {
@@ -243,6 +328,17 @@ export function FramesBrowser({
     setFormError(null);
     setDraft(draftFromFilters({ ...EMPTY_FILTERS, limit: DEFAULT_LIMIT }));
     onNavigate(buildFramesHash({ filters: { ...EMPTY_FILTERS }, cursor: null }));
+  }
+
+  function markImageFailed(id: number) {
+    setFailedImages((current) => {
+      if (current.has(id)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.add(id);
+      return next;
+    });
   }
 
   async function loadMore() {
@@ -288,227 +384,250 @@ export function FramesBrowser({
   }
 
   const hasLoadedCursor = Boolean(loadedCursor);
+  const loadedSummary = `Showing ${frames.length} loaded ${
+    frames.length === 1 ? 'frame' : 'frames'
+  }`;
 
   return (
-    <section className="panel">
-      <div className="panel-heading">
-        <div>
-          <h2>Frames</h2>
-          <p className="muted">
-            Indexed saved detection frames, newest first. No numbered pages: use cursor paging.
-          </p>
+    <>
+      <div className="title-strip">
+        <div className="container title-strip-inner">
+          <div className="title-group">
+            <h1>Frames</h1>
+            <p>Saved detection frames from the SQLite index, newest first.</p>
+          </div>
         </div>
-        <span className="count-pill">{frames.length} loaded</span>
       </div>
 
-      <form className="filters" onSubmit={applyFilters}>
-        <div className="filter-grid">
-          <div className="field">
-            <label htmlFor="filter-camera">Camera</label>
-            <select
-              id="filter-camera"
-              value={draft.camera}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  camera: (event.currentTarget as HTMLSelectElement).value,
-                }))
-              }
-            >
-              <option value="">All cameras</option>
-              {cameraOptions.map((camera) => (
-                <option key={camera} value={camera}>
-                  {camera}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="filter-label">Label</label>
-            <select
-              id="filter-label"
-              value={draft.label}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  label: (event.currentTarget as HTMLSelectElement).value,
-                }))
-              }
-            >
-              <option value="">All labels</option>
-              {labelOptions.map((label) => (
-                <option key={label} value={label}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="filter-time">UTC time range</label>
-            <select
-              id="filter-time"
-              value={draft.preset}
-              onChange={(event) => {
-                const value = (event.currentTarget as HTMLSelectElement)
-                  .value as TimePresetSelection;
-                setDraft((current) => ({ ...current, preset: value }));
-              }}
-            >
-              <option value="all">Any time</option>
-              <option value="15m">Last 15 minutes</option>
-              <option value="1h">Last hour</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="7d">Last 7 days</option>
-              <option value="custom">Custom UTC range</option>
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="filter-limit">Page size</label>
-            <select
-              id="filter-limit"
-              value={draft.limit}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  limit: Number((event.currentTarget as HTMLSelectElement).value),
-                }))
-              }
-            >
-              {limitOptions.map((limit) => (
-                <option key={limit} value={limit}>
-                  {limit}
-                </option>
-              ))}
-            </select>
-          </div>
-          {draft.preset === 'custom' ? (
-            <>
-              <div className="field">
-                <label htmlFor="filter-from">From (UTC)</label>
-                <input
-                  id="filter-from"
-                  type="datetime-local"
-                  step="1"
-                  value={draft.fromInput}
-                  onInput={(event) =>
-                    setDraft((current) => ({
-                      ...current,
-                      fromInput: (event.currentTarget as HTMLInputElement).value,
-                    }))
-                  }
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="filter-to">To (UTC)</label>
-                <input
-                  id="filter-to"
-                  type="datetime-local"
-                  step="1"
-                  value={draft.toInput}
-                  onInput={(event) =>
-                    setDraft((current) => ({
-                      ...current,
-                      toInput: (event.currentTarget as HTMLInputElement).value,
-                    }))
-                  }
-                />
-              </div>
-            </>
-          ) : null}
-        </div>
-        <div className="filter-actions">
-          <button type="button" className="button-secondary" onClick={clearFilters}>
-            Clear
-          </button>
-          <button type="submit" className="button-primary">
-            Apply
-          </button>
-        </div>
-        {formError ? (
-          <p className="form-error" role="alert">
-            {formError}
-          </p>
-        ) : null}
-        {optionsError ? (
-          <p className="muted small">
-            Camera and label suggestions are unavailable ({optionsError}). Filters still work.
-          </p>
-        ) : null}
-      </form>
-
-      {loading ? (
-        <div className="state-card" role="status">
-          <h3>Loading frames…</h3>
-          <p className="muted">Querying the read-only index.</p>
-        </div>
-      ) : error && frames.length === 0 ? (
-        <div className="state-card error-card" role="alert">
-          <h3>Could not load frames</h3>
-          <p>{error}</p>
-          <button
-            type="button"
-            className="button-primary"
-            onClick={() => setRetryNonce((value) => value + 1)}
-          >
-            Retry
-          </button>
-        </div>
-      ) : frames.length === 0 ? (
-        <div className="state-card">
-          <h3>No saved frames found</h3>
-          <p className="muted">No indexed frames match the current filters.</p>
-          <button type="button" className="button-secondary" onClick={clearFilters}>
-            Clear filters
-          </button>
-        </div>
-      ) : (
-        <>
-          {error ? (
-            <div className="error-banner" role="alert">
-              <p>Loading more frames failed: {error}</p>
-              <button
-                type="button"
-                className="button-secondary"
-                onClick={() => void loadMore()}
-              >
-                Retry
-              </button>
-            </div>
-          ) : null}
-          <div className="frames-grid">
-            {frames.map((frame) => (
-              <FrameCard key={frame.id} frame={frame} />
-            ))}
-          </div>
-          <div className="pagination">
-            {hasLoadedCursor ? (
-              <button
-                type="button"
-                className="button-secondary"
-                onClick={() =>
-                  onNavigate(buildFramesHash({ filters, cursor: null }))
+      <section aria-label="Frame filters" className="toolbar">
+        <form className="container toolbar-inner" onSubmit={applyFilters}>
+          <div className="toolbar-controls">
+            <div className="field-group">
+              <label htmlFor="filter-camera" className="field-label">
+                Camera
+              </label>
+              <select
+                id="filter-camera"
+                className="field-select"
+                value={draft.camera}
+                onChange={(event) =>
+                  setDraft((current) => ({
+                    ...current,
+                    camera: (event.currentTarget as HTMLSelectElement).value,
+                  }))
                 }
               >
-                Back to newest page
-              </button>
-            ) : (
-              <span />
-            )}
-            {hasMore && nextCursor ? (
-              <button
-                type="button"
-                className="button-primary"
-                disabled={loadingMore}
-                onClick={() => void loadMore()}
+                <option value="">All cameras</option>
+                {cameraOptions.map((camera) => (
+                  <option key={camera} value={camera}>
+                    {camera}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field-group">
+              <label htmlFor="filter-label" className="field-label">
+                Label
+              </label>
+              <select
+                id="filter-label"
+                className="field-select"
+                value={draft.label}
+                onChange={(event) =>
+                  setDraft((current) => ({
+                    ...current,
+                    label: (event.currentTarget as HTMLSelectElement).value,
+                  }))
+                }
               >
-                {loadingMore ? 'Loading more…' : 'Load more'}
-              </button>
-            ) : (
-              <span className="muted small">End of results</span>
-            )}
+                <option value="">All labels</option>
+                {labelOptions.map((label) => (
+                  <option key={label} value={label}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="seg-group" role="group" aria-label="UTC time presets">
+              {TIME_PRESETS.map((preset) => (
+                <button
+                  key={preset.value}
+                  type="button"
+                  className="seg-btn"
+                  aria-pressed={draft.preset === preset.value}
+                  onClick={() => selectPreset(preset.value)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <div className="utc-range">
+              <div className="utc-input-wrap">
+                <label htmlFor="filter-from" className="field-label">
+                  From (UTC)
+                </label>
+                <input
+                  id="filter-from"
+                  type="text"
+                  className="utc-input"
+                  value={draft.fromInput}
+                  placeholder="YYYY-MM-DD HH:MM:SS UTC"
+                  onInput={(event) => {
+                    setFormError(null);
+                    setDraft((current) => ({
+                      ...current,
+                      preset: 'custom',
+                      fromInput: (event.currentTarget as HTMLInputElement).value,
+                    }));
+                  }}
+                />
+              </div>
+              <div className="utc-input-wrap">
+                <label htmlFor="filter-to" className="field-label">
+                  To (UTC)
+                </label>
+                <input
+                  id="filter-to"
+                  type="text"
+                  className="utc-input"
+                  value={draft.toInput}
+                  placeholder="YYYY-MM-DD HH:MM:SS UTC"
+                  onInput={(event) => {
+                    setFormError(null);
+                    setDraft((current) => ({
+                      ...current,
+                      preset: 'custom',
+                      toInput: (event.currentTarget as HTMLInputElement).value,
+                    }));
+                  }}
+                />
+              </div>
+            </div>
+            <div className="field-group">
+              <label htmlFor="filter-limit" className="field-label">
+                Page size
+              </label>
+              <select
+                id="filter-limit"
+                className="field-select"
+                value={draft.limit}
+                onChange={(event) =>
+                  setDraft((current) => ({
+                    ...current,
+                    limit: Number((event.currentTarget as HTMLSelectElement).value),
+                  }))
+                }
+              >
+                {limitOptions.map((limit) => (
+                  <option key={limit} value={limit}>
+                    {limit}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
-        </>
-      )}
-    </section>
+          <div className="toolbar-actions">
+            <button type="button" className="btn btn-secondary" onClick={clearFilters}>
+              Clear
+            </button>
+            <button type="submit" className="btn btn-primary">
+              Apply
+            </button>
+          </div>
+          {formError ? (
+            <p className="form-error toolbar-message" role="alert">
+              {formError}
+            </p>
+          ) : null}
+          {optionsError ? (
+            <p className="muted small toolbar-message">
+              Camera and label suggestions are unavailable ({optionsError}). Filters still work.
+            </p>
+          ) : null}
+        </form>
+      </section>
+
+      <main className="container main-wrap">
+        {loading ? (
+          <FramesSkeleton />
+        ) : error && frames.length === 0 ? (
+          <div className="state-card error-card" role="alert">
+            <h3>Could not load frames</h3>
+            <p>{error}</p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setRetryNonce((value) => value + 1)}
+            >
+              Retry
+            </button>
+          </div>
+        ) : frames.length === 0 ? (
+          <section aria-label="No matching frames" className="empty-state">
+            <EmptyIcon />
+            <div>
+              <h2>No frames match these filters</h2>
+              <p>Adjust camera, label, or UTC time range to inspect saved detections.</p>
+            </div>
+            <button type="button" className="btn btn-primary" onClick={clearFilters}>
+              Clear filters
+            </button>
+          </section>
+        ) : (
+          <>
+            {failedImages.size > 0 ? (
+              <div className="banner banner-warning" role="alert">
+                <div className="banner-left">
+                  <WarningIcon />
+                  <span>
+                    Image serving may be disabled (<span className="mono">api.serve_images = false</span>
+                    ) or one or more frame files are missing or pruned. Metadata remains available.
+                  </span>
+                </div>
+              </div>
+            ) : null}
+            {error ? (
+              <div className="error-banner" role="alert">
+                <p>Loading more frames failed: {error}</p>
+                <button type="button" className="btn btn-secondary" onClick={() => void loadMore()}>
+                  Retry
+                </button>
+              </div>
+            ) : null}
+            <section className="frames-grid" aria-label="Saved detection frames">
+              {frames.map((frame) => (
+                <FrameCard key={frame.id} frame={frame} onImageError={markImageFailed} />
+              ))}
+            </section>
+            <footer className="pagination-footer">
+              <span className="mono loaded-summary">{loadedSummary}</span>
+              <div className="pagination-actions">
+                {hasLoadedCursor ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => onNavigate(buildFramesHash({ filters, cursor: null }))}
+                  >
+                    Back to newest
+                  </button>
+                ) : null}
+                {hasMore && nextCursor ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={loadingMore}
+                    onClick={() => void loadMore()}
+                  >
+                    {loadingMore ? 'Loading more…' : 'Load more'}
+                  </button>
+                ) : (
+                  <span className="muted small">End of results</span>
+                )}
+              </div>
+            </footer>
+          </>
+        )}
+      </main>
+    </>
   );
 }
