@@ -70,10 +70,54 @@ evaluation_interval_ms = 0      # min PTS interval between diffs; 0 = every fram
   again.
 - `evaluation_interval_ms > 0` compares frames using buffer PTS instead of
   running the diff on every detection-rate buffer. Between evaluations the
-  previous trigger/hold state is kept. With the default `0`, every
-  detection-rate frame is evaluated.
+  current hold state is kept. With the default `0`, every detection-rate frame
+  is evaluated.
 - All example configs and configs without a `[motion]` table continue to parse
   and validate with motion gating disabled.
+
+### Why downscaled luma differencing
+
+Motion is primarily a visible brightness/structure change: moving objects
+change edges and regions. Comparing luma (brightness) rather than RGB is
+roughly 3x cheaper in bytes and comparisons, is more tolerant of chroma noise
+and video compression artifacts, and is sufficient for gating whether a frame
+is worth running through the detector. Decoding is done only on the temporary
+downscaled analysis copy; the original RGB frame is forwarded unchanged when
+motion triggers. Integer luma uses BT.601-style weights
+`(77*R + 150*G + 29*B + 128) >> 8` so green contributes most and blue least.
+
+The decision pipeline is:
+
+1. Analyze at the detection rate after `videorate` and downscale by center
+   sampling to `analysis_width` x `analysis_height` (default `64x48`, 3,072
+   bytes versus ~921,600 RGB pixels at 1280x720). Downscaling bounds CPU and
+   memory cost and suppresses small sensor/compression flicker; the tradeoff is
+   reduced sensitivity to objects smaller than the analysis sampling grid.
+2. Store the first analyzed frame as the baseline and drop it (no previous
+   frame to compare).
+3. Compare current and previous luma pixels, counting a pixel as changed when
+   `abs_diff >= pixel_threshold` (default `25`).
+4. Trigger motion only when changed pixels meet
+   `max(1, ceil(min_changed_ratio * pixel_count))` (default 2%, 62 of 3072
+   pixels). The two thresholds reject isolated noise and small changed areas.
+5. Update the baseline to the current frame on every evaluation, so a scene
+   change triggers once and does not keep triggering against an old background.
+6. On motion, record the buffer PTS and keep triggering while
+   `current_pts - last_motion_pts <= hold_seconds` (default 2.0 s). This is
+   hysteresis to bridge short gaps/slow motion and avoid detector churn; zero
+   means per-frame gating.
+7. If `evaluation_interval_ms > 0`, evaluate the diff only at that PTS interval
+   and reuse the current hold state between evaluations; zero evaluates every
+   detection-rate frame.
+8. Reset the baseline and skip the current frame on first frame, dimension or
+   caps/format change, `DISCONT` (seek/flush), and backwards PTS rewinds.
+
+The two thresholds have distinct jobs: `pixel_threshold` suppresses per-pixel
+noise, while `min_changed_ratio` suppresses small isolated regions. Luma
+differencing can miss color-only changes with identical brightness, and global
+lighting changes or scene cuts trigger motion (once for a scene cut because the
+baseline updates). Those limitations are the cost of a small, portable,
+dependency-free gate.
 
 ### Built-in motion element and placement
 
@@ -224,9 +268,9 @@ Negative:
   This is additive and only selected when motion gating is enabled; it is
   covered by render/integration tests, but the custom elements are part of this
   binary rather than an external plugin.
-- `evaluation_interval_ms` uses buffer PTS and holds the last decision between
-  evaluations, so a very large interval can delay detecting brief events between
-  evaluations. The default evaluates every detection-rate frame.
+- `evaluation_interval_ms` uses buffer PTS and reuses the current hold state
+  between evaluations, so a very large interval can delay detecting brief events
+  between evaluations. The default evaluates every detection-rate frame.
 - Static operation produces no `FrameSaved` events or detections by design;
   latency remains `n/a` until a motion-triggered inference occurs.
 

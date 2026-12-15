@@ -44,8 +44,8 @@ with deep-link context, and latest saved-frame polling (not live video). Optiona
 GStreamer element compares downscaled RGB luma frames before `tensor_filter`
 and drops static frames so the detector is not invoked, while the raw/display
 path stays live. Motion gating is disabled by default and leaves existing
-pipelines, logs, and metrics unchanged. The CPU backend and the single-pipeline
-fallback remain available.
+pipelines, logs, and metrics unchanged. The CPU backend remains available, and
+the single-pipeline fallback remains documented.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -303,6 +303,97 @@ RTSP camera or video file
   [ADR 0014](docs/adr/0014-web-ui.md) and
   [ADR 0015](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 
+## How motion gating works
+
+Optional `[motion]` gating answers one question before inference: **did the
+scene visibly change since the previous analyzed frame?** It uses downscaled
+luma frame differencing.
+
+### Why luma?
+
+- **Motion is primarily a brightness/structure change.** Moving objects change
+  edges and regions in the image; comparing brightness catches most movement
+  without comparing three color channels.
+- **It is about 3x less data and work.** RGB needs three bytes and three
+  comparisons per pixel; luma needs one byte and one comparison. A default
+  `64x48` analysis frame is only 3,072 bytes.
+- **It is noise-resistant.** Video codecs store luma separately from chroma
+  and often subsample/noisy chroma; luma differencing avoids many color
+  compression artifacts.
+- **It does not degrade the detector.** The analysis luma frame is a temporary
+  downscaled copy; the original RGB frame is still passed unchanged to
+  `tensor_filter` when motion triggers.
+- **Tradeoff:** two different colors with identical brightness can look
+  unchanged, and brightness-only changes (for example lights switching on) do
+  trigger motion.
+
+Pharus computes integer luma from sampled RGB pixels with BT.601-style
+weights: `(77*R + 150*G + 29*B + 128) >> 8` (green contributes most, blue
+least).
+
+### Decision logic
+
+1. **Rate limit and downscale.** Motion runs on the detection branch after
+   `videorate` (`detect_fps`) and before `tensor_converter`/`tensor_filter`.
+   Each RGB frame is center-sampled into an
+   `analysis_width x analysis_height` luma image (default `64x48`). This cuts
+   work from roughly 921,000 pixels at 1280x720 to 3,072, and suppresses tiny
+   sensor/compression flicker. The tradeoff is spatial sensitivity: objects
+   smaller than the sampling grid may be missed.
+2. **Keep a baseline.** The first frame has nothing to compare against, so it
+   becomes the baseline and is dropped without running the detector. That is
+   why a static clip does not save frame 1.
+3. **Per-pixel threshold.** Each pixel counts as changed when
+   `abs(current_luma - previous_luma) >= pixel_threshold` (default `25`,
+   range `1..=255`). This ignores small noise; lower values are more sensitive,
+   higher values are more tolerant.
+4. **Minimum changed area.** A single noisy pixel must not trigger the
+   detector. Pharus counts changed pixels and requires at least
+   `max(1, ceil(min_changed_ratio * total_pixels))`. With defaults
+   `64x48` and `0.02`, that is `ceil(0.02 * 3072) = 62` changed pixels.
+5. **Trigger or drop.** If enough pixels changed, the original RGB frame passes
+   through unchanged and the detector runs normally. Otherwise the buffer is
+   dropped with GStreamer's dropped-buffer flow return, so
+   `tensor_converter` and `tensor_filter` never see it.
+6. **Update the baseline.** The current luma frame becomes the new baseline.
+   Motion is therefore detected against the previous analyzed frame, not a
+   permanent background: a scene change triggers once, then the new scene
+   becomes the baseline.
+7. **Hold time (hysteresis).** After a motion trigger, Pharus records the
+   buffer PTS and keeps forwarding frames while
+   `current_pts - last_motion_pts <= hold_seconds` (default `2.0`). This bridges
+   short gaps in slow motion and avoids rapid detector start/stop churn. Set
+   `hold_seconds = 0` for strict per-frame gating.
+8. **Optional evaluation interval.** With `evaluation_interval_ms > 0`, the
+   diff only runs when PTS time since the last evaluation reaches the interval;
+   between evaluations the diff is skipped and the current hold state is reused.
+   Default `0` evaluates every detection-rate frame. Large intervals save diff
+   work but can delay detecting brief events.
+9. **Deterministic resets.** The baseline resets and the current frame is
+   skipped on the first frame, dimension/caps/format changes, a seek or
+   discontinuity flag, and backwards PTS rewinds (for example after a loop or
+   restart). This prevents stale comparisons or stuck hold state.
+
+```text
+detection-rate RGB frame
+  -> downscale to luma (analysis_width x analysis_height)
+  -> first frame / caps change / seek? yes -> store baseline, drop
+  -> evaluation interval not reached? yes -> reuse hold state
+  -> diff vs previous baseline, changed if abs_diff >= pixel_threshold
+  -> changed area >= min_changed_ratio? yes -> motion, update last_motion_pts
+  -> motion or within hold_seconds?
+       yes -> pass original RGB buffer to tensor_filter
+       no  -> drop buffer before tensor_filter
+```
+
+`motion_evaluated` counts inspected frames, `motion_triggered` counts frames
+forwarded to the detector (including held frames and the held window), and
+`motion_skipped` counts dropped frames including the first baseline frame. On
+a static source, `motion_triggered=0` and `latency_ms=n/a` show that
+`tensor_filter` was not invoked. See
+[ADR 0016](docs/adr/0016-motion-gating.md) for implementation and liveness
+details.
+
 ## Layout
 
 ```
@@ -327,10 +418,12 @@ src/
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
 web/              # Preact + TypeScript + Vite UI source, tests, and committed dist
-tests/            # CPU, Coral, RTSP, compositor, and lifecycle tests
+tests/            # CPU, Coral, RTSP, display, compositor, and lifecycle tests
 tools/rtsp-test-launch/ # vendored gst-rtsp-server test-launch source
 spikes/shared-detector/ # contention harness used by Spike 0001
 scripts/          # coral-usbip, RTSP helper, and test-asset preparation
+docker/           # Prometheus and Grafana provisioning and dashboard
+docker-compose.observability.yml # optional local metrics stack
 config/
   pharus.coral-usb.example.toml
   pharus.coral-rtsp-demo.example.toml
@@ -340,6 +433,7 @@ config/
 samples/          # local-asset instructions and expected layout
 docs/
   setup.md        # Ubuntu/Debian, Coral, NNStreamer, RTSP demo
+  deployment.md   # trusted reverse-proxy TLS/auth boundary
   roadmap.md
   rfc/
   adr/
@@ -352,8 +446,8 @@ docs/
 `pharus-rtsp-server` serves the cameras of a Pharus TOML as local RTSP streams,
 so the live path can be exercised without a camera. A camera with an
 `rtsp://` URI is served at that URI; its `video` field names the local file. A
-`file://` camera is served on `[rtsp_server].base_port` with its ID as the
-mount. Videos loop by default.
+`file://` camera is served starting at `[rtsp_server].base_port` (incremented
+per camera) with its ID as the mount. Videos loop by default.
 
 Build the small `gst-rtsp-server` helper once, then start the streams:
 

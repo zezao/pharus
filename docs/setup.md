@@ -326,11 +326,11 @@ pruned frames separately and keep cumulative `saved` counts unchanged.
 #### Optional motion gating (C2)
 
 Motion gating skips detector inference while a scene is static. It is disabled
-by default; add an opt-in `[motion]` table to enable it:
+by default; add an opt-in `[motion]` table with `enabled = true` to enable it:
 
 ```toml
 [motion]
-enabled = false               # true enables the built-in motion gate
+enabled = true                # default false; true enables the built-in motion gate
 analysis_width = 64           # downscaled luma width, 8..=320
 analysis_height = 48          # downscaled luma height, 8..=320
 pixel_threshold = 25          # changed-pixel luma delta, 1..=255
@@ -342,14 +342,18 @@ evaluation_interval_ms = 0    # min PTS between diffs; 0 = every detect frame
 When enabled, a small built-in Rust GStreamer element (`motiongate`) is placed
 on the detection branch after the detection `videorate` and before
 `videoscale`/`tensor_converter`/`tensor_filter`. It center-samples each RGB frame
-into a downscaled luma image, compares it with the previous analysis frame
-(`abs_diff >= pixel_threshold`), and triggers when at least
+into a downscaled luma image (luma is ~3x cheaper than RGB, matches visible
+brightness/edge changes, and is more tolerant of chroma noise; the original RGB
+frame still goes to the detector unchanged), compares it with the previous
+analysis frame (`abs_diff >= pixel_threshold`), and triggers when at least
 `max(1, ceil(min_changed_ratio * pixels))` pixels changed. Triggered frames pass
 through unchanged; skipped frames are dropped before inference so `tensor_filter`
 is not invoked. `hold_seconds` keeps the detector active after the last motion
 to avoid churn and catch slow movement; `evaluation_interval_ms` can reduce diff
 work at the cost of delayed detection. The first frame, caps/dimension changes,
 and seek/discontinuity reset the baseline and are skipped deterministically.
+The README's "How motion gating works" section and [ADR 0016](adr/0016-motion-gating.md)
+explain the full decision flow and tradeoffs.
 
 The raw/display video path stays live at the source rate, and a static source
 still reaches EOS cleanly. Skipped frames produce no detector inference, JPEGs,

@@ -5,3 +5,4 @@ pharus.zip
 /models/
 /videos/
 /web/node_modules/
+/config/pharus.toml
