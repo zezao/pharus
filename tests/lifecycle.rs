@@ -3342,6 +3342,7 @@ request_timeout_ms = 2000
 default_limit = 5
 max_limit = 20
 serve_images = true
+serve_ui = true
 
 [[cameras]]
 id = "api"
@@ -3512,6 +3513,85 @@ fn api_serves_indexed_images_cursor_pages_and_metrics_with_the_daemon() {
         detail_response.starts_with("HTTP/1.1 200 OK\r\n"),
         "{detail_response}"
     );
+
+    let ui_response = api_http_get(api_address, "/ui").unwrap();
+    assert!(
+        ui_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{ui_response}"
+    );
+    assert!(
+        ui_response.contains("Content-Type: text/html; charset=utf-8\r\n"),
+        "{ui_response}"
+    );
+    assert!(
+        ui_response.contains(
+            "Content-Security-Policy: default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'\r\n"
+        ),
+        "{ui_response}"
+    );
+    assert!(
+        ui_response.contains("X-Content-Type-Options: nosniff\r\n"),
+        "{ui_response}"
+    );
+    let (ui_headers, ui_body) = ui_response.split_once("\r\n\r\n").unwrap();
+    assert!(ui_headers.starts_with("HTTP/1.1 200 OK"));
+    assert!(ui_body.contains("/ui/assets/app.js"), "{ui_body}");
+    assert!(ui_body.contains("/ui/assets/app.css"), "{ui_body}");
+
+    let js_response = api_http_get(api_address, "/ui/assets/app.js").unwrap();
+    assert!(
+        js_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{js_response}"
+    );
+    assert!(
+        js_response.contains("Content-Type: text/javascript; charset=utf-8\r\n"),
+        "{js_response}"
+    );
+    let css_response = api_http_get(api_address, "/ui/assets/app.css").unwrap();
+    assert!(
+        css_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{css_response}"
+    );
+    assert!(
+        css_response.contains("Content-Type: text/css; charset=utf-8\r\n"),
+        "{css_response}"
+    );
+
+    let cameras_response = api_http_get(api_address, "/cameras").unwrap();
+    assert!(
+        cameras_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{cameras_response}"
+    );
+    let cameras = api_response_json(&cameras_response);
+    let camera_list = cameras["cameras"].as_array().unwrap();
+    let camera = camera_list
+        .iter()
+        .find(|camera| camera["camera_id"] == "api")
+        .expect("API helper did not list the indexed camera");
+    assert!(camera["frame_count"].as_u64().unwrap() >= 1);
+    assert!(camera["latest_timestamp"]
+        .as_str()
+        .is_some_and(|timestamp| timestamp.ends_with('Z')));
+    assert!(camera["latest_timestamp_unix_ns"].as_u64().is_some());
+
+    let labels_response = api_http_get(api_address, "/labels").unwrap();
+    assert!(
+        labels_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{labels_response}"
+    );
+    let labels = api_response_json(&labels_response);
+    assert!(labels["labels"].is_array(), "{labels}");
+
+    let latest_response = api_http_get(api_address, "/frames?limit=1").unwrap();
+    assert!(
+        latest_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{latest_response}"
+    );
+    let latest = api_response_json(&latest_response);
+    assert_eq!(latest["limit"], 1);
+    let latest_frames = latest["frames"].as_array().unwrap();
+    assert_eq!(latest_frames.len(), 1, "{latest}");
+    assert_eq!(latest_frames[0]["camera_id"], "api");
 
     let metrics_body = metrics_http_get(metrics_address).unwrap();
     assert!(

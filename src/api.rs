@@ -12,9 +12,10 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::config::{is_safe_camera_id, ApiConfig};
-use crate::index::{FrameCursor, FrameQuery, FrameSummary, SqliteIndex};
+use crate::index::{CameraSummary, FrameCursor, FrameQuery, FrameSummary, SqliteIndex};
 use crate::metrics::{ApiMetrics, ApiRoute, ApiStatus};
 use crate::pipeline::{parse_frame_name, parse_raw_frame_name};
+use crate::ui::{find_embedded_asset, is_ui_path, EmbeddedAsset, UI_CSP};
 
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 const JPEG_CONTENT_TYPE: &str = "image/jpeg";
@@ -31,6 +32,7 @@ struct ApiState {
     database_path: PathBuf,
     output_root: Option<PathBuf>,
     serve_images: bool,
+    serve_ui: bool,
     max_connections: usize,
     request_timeout: Duration,
     default_limit: usize,
@@ -82,6 +84,7 @@ impl ApiServer {
             database_path: index_path.to_path_buf(),
             output_root: canonical_output_root,
             serve_images: config.serve_images,
+            serve_ui: config.serve_ui,
             max_connections: config.max_connections,
             request_timeout: Duration::from_millis(config.request_timeout_ms),
             default_limit: config.default_limit,
@@ -270,11 +273,10 @@ impl<'a> RequestAccounting<'a> {
 }
 
 fn classify_route(path: &str) -> ApiRoute {
-    if path == "/health" {
-        return ApiRoute::Health;
-    }
-    if path == "/frames" {
-        return ApiRoute::Frames;
+    match path {
+        "/health" => return ApiRoute::Health,
+        "/frames" => return ApiRoute::Frames,
+        _ => {}
     }
     let Some(rest) = path.strip_prefix("/frames/") else {
         return ApiRoute::Unknown;
@@ -484,6 +486,16 @@ struct FrameListResponse<'a> {
 }
 
 #[derive(Serialize)]
+struct CamerasResponse {
+    cameras: Vec<CameraSummary>,
+}
+
+#[derive(Serialize)]
+struct LabelsResponse {
+    labels: Vec<String>,
+}
+
+#[derive(Serialize)]
 struct ErrorResponse<'a> {
     error: ErrorBody<'a>,
 }
@@ -565,6 +577,98 @@ fn handle_get(
             }
         };
         return respond_frames(stream, state, shutdown, &filter, accounting);
+    }
+
+    if path == "/cameras" || path == "/labels" {
+        let pairs = match parse_query(query) {
+            Ok(pairs) => pairs,
+            Err(message) => {
+                return send_error(
+                    stream,
+                    "400 Bad Request",
+                    "",
+                    "invalid_query",
+                    &message,
+                    shutdown,
+                    state.request_timeout,
+                    accounting,
+                );
+            }
+        };
+        if !pairs.is_empty() {
+            return send_error(
+                stream,
+                "400 Bad Request",
+                "",
+                "invalid_query",
+                "this endpoint accepts no query parameters",
+                shutdown,
+                state.request_timeout,
+                accounting,
+            );
+        }
+        if path == "/cameras" {
+            return respond_cameras(stream, state, shutdown, accounting);
+        }
+        return respond_labels(stream, state, shutdown, accounting);
+    }
+
+    if is_ui_path(path) {
+        if !state.serve_ui {
+            return send_error(
+                stream,
+                "404 Not Found",
+                "",
+                "not_found",
+                "route not found",
+                shutdown,
+                state.request_timeout,
+                accounting,
+            );
+        }
+        let pairs = match parse_query(query) {
+            Ok(pairs) => pairs,
+            Err(message) => {
+                let headers = ui_security_headers();
+                return send_error(
+                    stream,
+                    "400 Bad Request",
+                    &headers,
+                    "invalid_query",
+                    &message,
+                    shutdown,
+                    state.request_timeout,
+                    accounting,
+                );
+            }
+        };
+        if !pairs.is_empty() {
+            let headers = ui_security_headers();
+            return send_error(
+                stream,
+                "400 Bad Request",
+                &headers,
+                "invalid_query",
+                "this endpoint accepts no query parameters",
+                shutdown,
+                state.request_timeout,
+                accounting,
+            );
+        }
+        let Some(asset) = find_embedded_asset(path) else {
+            let headers = ui_security_headers();
+            return send_error(
+                stream,
+                "404 Not Found",
+                &headers,
+                "not_found",
+                "route not found",
+                shutdown,
+                state.request_timeout,
+                accounting,
+            );
+        };
+        return send_ui_asset(stream, asset, shutdown, state.request_timeout, accounting);
     }
 
     if let Some(rest) = path.strip_prefix("/frames/") {
@@ -733,6 +837,110 @@ fn respond_health(
         state.request_timeout,
         accounting,
     )
+}
+
+fn respond_cameras(
+    stream: &mut TcpStream,
+    state: &ApiState,
+    shutdown: &AtomicBool,
+    accounting: &mut RequestAccounting<'_>,
+) -> io::Result<()> {
+    let Some(index) = open_reader(state) else {
+        return send_internal_error(stream, shutdown, state.request_timeout, accounting);
+    };
+    let cameras = match index.camera_summaries() {
+        Ok(cameras) => cameras,
+        Err(error) => {
+            eprintln!(
+                "pharus: api: camera summary query failed for {}: {error:#}",
+                state.database_path.display()
+            );
+            return send_internal_error(stream, shutdown, state.request_timeout, accounting);
+        }
+    };
+    let response = CamerasResponse { cameras };
+    send_json(
+        stream,
+        "200 OK",
+        "",
+        &response,
+        shutdown,
+        state.request_timeout,
+        accounting,
+    )
+}
+
+fn respond_labels(
+    stream: &mut TcpStream,
+    state: &ApiState,
+    shutdown: &AtomicBool,
+    accounting: &mut RequestAccounting<'_>,
+) -> io::Result<()> {
+    let Some(index) = open_reader(state) else {
+        return send_internal_error(stream, shutdown, state.request_timeout, accounting);
+    };
+    let labels = match index.labels() {
+        Ok(labels) => labels,
+        Err(error) => {
+            eprintln!(
+                "pharus: api: label query failed for {}: {error:#}",
+                state.database_path.display()
+            );
+            return send_internal_error(stream, shutdown, state.request_timeout, accounting);
+        }
+    };
+    let response = LabelsResponse { labels };
+    send_json(
+        stream,
+        "200 OK",
+        "",
+        &response,
+        shutdown,
+        state.request_timeout,
+        accounting,
+    )
+}
+
+fn ui_security_headers() -> String {
+    format!(
+        "Content-Security-Policy: {UI_CSP}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-cache\r\n"
+    )
+}
+
+fn send_ui_asset(
+    stream: &mut TcpStream,
+    asset: &EmbeddedAsset,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+    accounting: &mut RequestAccounting<'_>,
+) -> io::Result<()> {
+    accounting.record(ApiStatus::Ok, None);
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n\
+         {}\
+         Connection: close\r\n\
+         \r\n",
+        asset.content_type,
+        asset.body.len(),
+        ui_security_headers()
+    );
+    let deadline = Instant::now() + timeout;
+    write_all_with_deadline(stream, headers.as_bytes(), shutdown, deadline)?;
+    for chunk in asset.body.chunks(IMAGE_CHUNK_BYTES) {
+        if shutdown.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "api UI response interrupted",
+            ));
+        }
+        write_all_with_deadline(stream, chunk, shutdown, deadline)?;
+    }
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn respond_frames(
@@ -1638,6 +1846,7 @@ mod tests {
             default_limit: 2,
             max_limit: 5,
             serve_images: false,
+            serve_ui: false,
         }
     }
 
@@ -2104,6 +2313,12 @@ mod tests {
     fn config_with_serve_images(serve_images: bool) -> ApiConfig {
         let mut api = config();
         api.serve_images = serve_images;
+        api
+    }
+
+    fn config_with_ui(serve_ui: bool) -> ApiConfig {
+        let mut api = config();
+        api.serve_ui = serve_ui;
         api
     }
 
@@ -3065,5 +3280,305 @@ mod tests {
         assert_error(&response, "400 Bad Request", "invalid_query");
         assert!(directory.path().exists());
         server.stop();
+    }
+
+    #[test]
+    fn camera_and_label_helpers_are_ordered_read_only_and_strict() {
+        let (directory, path) = fixture();
+        let before = fs::read(&path).unwrap();
+        let server = ApiServer::start(&path, directory.path(), &config()).unwrap();
+        let address = server.local_addr();
+
+        let (headers, cameras) = get_json(address, "/cameras");
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(headers.contains("Content-Type: application/json; charset=utf-8"));
+        let cameras = cameras["cameras"].as_array().unwrap();
+        assert_eq!(cameras.len(), 3);
+        assert_eq!(cameras[0]["camera_id"], "cam0");
+        assert_eq!(cameras[0]["frame_count"], 2);
+        assert_eq!(
+            cameras[0]["latest_timestamp_unix_ns"],
+            1_700_000_001_000_000_000u64
+        );
+        assert_eq!(
+            cameras[0]["latest_timestamp"],
+            timestamp(1_700_000_001_000_000_000)
+        );
+        assert_eq!(cameras[1]["camera_id"], "cam1");
+        assert_eq!(cameras[1]["frame_count"], 1);
+        assert_eq!(cameras[2]["camera_id"], "cam2");
+        assert_eq!(cameras[2]["frame_count"], 1);
+
+        let (headers, labels) = get_json(address, "/labels");
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(headers.contains("Content-Type: application/json; charset=utf-8"));
+        assert_eq!(
+            labels["labels"],
+            serde_json::json!(["car", "dog", "person"])
+        );
+
+        for route in [
+            "/cameras?camera=cam0",
+            "/cameras?limit=1",
+            "/labels?x=1",
+            "/labels?limit=1",
+        ] {
+            let response = send_request(
+                address,
+                format!("GET {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            assert_error(&response, "400 Bad Request", "invalid_query");
+        }
+        for route in ["/cameras", "/labels"] {
+            let response = send_request(
+                address,
+                format!("POST {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            assert_error(&response, "405 Method Not Allowed", "method_not_allowed");
+            assert!(response.contains("Allow: GET\r\n"), "{response}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let response = send_request(address, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        let response = send_request(address, b"GET /frames HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        let response = send_request(
+            address,
+            b"GET /frames/1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        server.stop();
+
+        let empty_directory = tempfile::tempdir().unwrap();
+        let empty_path = empty_directory.path().join("empty.sqlite3");
+        drop(SqliteIndex::open(&empty_path).unwrap());
+        let server = ApiServer::start(&empty_path, empty_directory.path(), &config()).unwrap();
+        let (_, cameras) = get_json(server.local_addr(), "/cameras");
+        assert_eq!(cameras["cameras"], serde_json::json!([]));
+        let (_, labels) = get_json(server.local_addr(), "/labels");
+        assert_eq!(labels["labels"], serde_json::json!([]));
+        fs::remove_file(&empty_path).unwrap();
+        let response = send_request(
+            server.local_addr(),
+            b"GET /cameras HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_error(&response, "500 Internal Server Error", "internal_error");
+        server.stop();
+    }
+
+    #[test]
+    fn ui_routes_serve_embedded_assets_with_security_headers_and_strict_requests() {
+        let (directory, path) = fixture();
+        let missing_root = directory.path().join("missing-output-root");
+        let server = ApiServer::start(&path, &missing_root, &config_with_ui(true)).unwrap();
+        let address = server.local_addr();
+
+        let expected_csp = "Content-Security-Policy: default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'";
+        for route in ["/ui", "/ui/", "/ui/index.html"] {
+            let response = send_request_bytes(
+                address,
+                format!("GET {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            let (headers, body) = split_binary_response(&response);
+            assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+            assert!(
+                headers.contains("Content-Type: text/html; charset=utf-8\r\n"),
+                "{headers}"
+            );
+            assert!(headers.contains(expected_csp), "{headers}");
+            assert!(
+                headers.contains("X-Content-Type-Options: nosniff\r\n"),
+                "{headers}"
+            );
+            assert!(headers.contains("Connection: close"), "{headers}");
+            assert!(
+                headers.contains(&format!("Content-Length: {}\r\n", body.len())),
+                "{headers}"
+            );
+            let text = String::from_utf8(body).unwrap();
+            assert!(text.contains("/ui/assets/app.js"), "{text}");
+            assert!(text.contains("/ui/assets/app.css"), "{text}");
+        }
+
+        let response = send_request_bytes(
+            address,
+            b"GET /ui/assets/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (headers, body) = split_binary_response(&response);
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(
+            headers.contains("Content-Type: text/javascript; charset=utf-8\r\n"),
+            "{headers}"
+        );
+        assert!(headers.contains(expected_csp), "{headers}");
+        assert!(
+            headers.contains("X-Content-Type-Options: nosniff\r\n"),
+            "{headers}"
+        );
+        assert!(String::from_utf8(body).unwrap().contains("Pharus"));
+
+        let response = send_request_bytes(
+            address,
+            b"GET /ui/assets/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (headers, body) = split_binary_response(&response);
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(
+            headers.contains("Content-Type: text/css; charset=utf-8\r\n"),
+            "{headers}"
+        );
+        assert!(headers.contains(expected_csp), "{headers}");
+        assert!(
+            headers.contains("X-Content-Type-Options: nosniff\r\n"),
+            "{headers}"
+        );
+        assert!(String::from_utf8(body).unwrap().contains("--accent"));
+
+        let response = send_request_bytes(
+            address,
+            b"GET /ui/favicon.svg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let (headers, body) = split_binary_response(&response);
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(
+            headers.contains("Content-Type: image/svg+xml\r\n"),
+            "{headers}"
+        );
+        assert!(String::from_utf8(body).unwrap().starts_with("<svg"));
+
+        for route in [
+            "/ui/assets/missing.js",
+            "/ui/unknown",
+            "/ui/../Cargo.toml",
+            "/ui/assets/../index.html",
+            "/ui//assets/app.js",
+            "/ui/assets/app.js/",
+            "/ui/index.htm",
+        ] {
+            let response = send_request(
+                address,
+                format!("GET {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            assert_error(&response, "404 Not Found", "not_found");
+            assert!(!response.contains("[package]"), "{response}");
+            assert!(!response.contains("name = \"pharus\""), "{response}");
+        }
+        for route in [
+            "/ui?x=1",
+            "/ui/?x=1",
+            "/ui/assets/app.js?limit=1",
+            "/ui/favicon.svg?x=1",
+            "/ui?x",
+        ] {
+            let response = send_request(
+                address,
+                format!("GET {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            assert_error(&response, "400 Bad Request", "invalid_query");
+        }
+        for route in ["/ui", "/ui/assets/app.js", "/ui/favicon.svg"] {
+            let response = send_request(
+                address,
+                format!("POST {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            assert_error(&response, "405 Method Not Allowed", "method_not_allowed");
+            assert!(response.contains("Allow: GET\r\n"), "{response}");
+        }
+        assert!(!missing_root.exists());
+
+        let response = send_request(address, b"GET /cameras HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        let response = send_request(address, b"GET /labels HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+
+        fs::remove_file(&path).unwrap();
+        let response = send_request_bytes(address, b"GET /ui HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (headers, _) = split_binary_response(&response);
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        let response = send_request(address, b"GET /cameras HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_error(&response, "500 Internal Server Error", "internal_error");
+        server.stop();
+    }
+
+    #[test]
+    fn disabled_ui_routes_return_404_without_filesystem_or_index_access() {
+        let (directory, path) = fixture();
+        let missing_root = directory.path().join("missing-output-root");
+        let mut api = config_with_ui(false);
+        assert!(!api.serve_ui);
+        api.bind = "127.0.0.1:0".to_string();
+        let server = ApiServer::start(&path, &missing_root, &api).unwrap();
+        let address = server.local_addr();
+        fs::remove_file(&path).unwrap();
+
+        for route in [
+            "/ui",
+            "/ui/",
+            "/ui/index.html",
+            "/ui/assets/app.js",
+            "/ui/assets/app.css",
+            "/ui/favicon.svg",
+            "/ui/unknown",
+            "/ui?x=1",
+            "/ui/../Cargo.toml",
+        ] {
+            let response = send_request(
+                address,
+                format!("GET {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            assert_error(&response, "404 Not Found", "not_found");
+        }
+        let response = send_request(address, b"POST /ui HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_error(&response, "405 Method Not Allowed", "method_not_allowed");
+        assert!(!missing_root.exists());
+        server.stop();
+    }
+
+    #[test]
+    fn slow_ui_clients_time_out_are_isolated_and_shutdown_promptly() {
+        let (directory, path) = fixture();
+        let mut api = config_with_ui(true);
+        api.request_timeout_ms = 250;
+        api.max_connections = 2;
+        let server = ApiServer::start(&path, directory.path(), &api).unwrap();
+        let address = server.local_addr();
+        let metrics = server.metrics();
+
+        let mut slow = TcpStream::connect(address).unwrap();
+        slow.write_all(b"GET /ui HTTP/1.1\r\nHost: ").unwrap();
+        let started = Instant::now();
+        let response = send_request(
+            address,
+            b"GET /ui/assets/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a slow UI client delayed another request"
+        );
+
+        slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut timed_out = String::new();
+        slow.read_to_string(&mut timed_out).unwrap();
+        assert_error(&timed_out, "408 Request Timeout", "request_timeout");
+
+        let mut slow_shutdown = TcpStream::connect(address).unwrap();
+        slow_shutdown
+            .write_all(b"GET /ui HTTP/1.1\r\nHost: ")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && metrics.snapshot().active_connections == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(metrics.snapshot().active_connections >= 1);
+        let started = Instant::now();
+        server.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "API shutdown blocked on a slow UI client"
+        );
+        drop(slow);
+        drop(slow_shutdown);
     }
 }

@@ -53,6 +53,9 @@ enabled = false               # optional SQLite index of saved frames and detect
 path = "pharus-index.sqlite3" # database file; created only when enabled
 
 [api]
+# Read-only JSON API and optional embedded /ui UI; loopback by default, no TLS/auth,
+# no live video/WebRTC, no sidecar/arbitrary-file serving, and no external assets.
+# Keep bind on loopback or put it behind a trusted authenticated proxy.
 enabled = false               # optional read-only JSON query API; requires index.enabled
 bind = "127.0.0.1:8080"       # loopback IP:PORT by default
 max_connections = 16          # bounded concurrent API connections/workers
@@ -60,6 +63,7 @@ request_timeout_ms = 2000     # request/response timeout in milliseconds
 default_limit = 50            # default GET /frames page size
 max_limit = 200               # maximum GET /frames page size
 serve_images = false          # true serves indexed JPEGs at /frames/{id}/image and /raw
+serve_ui = false              # true serves the embedded read-only web UI at /ui (requires api.enabled)
 
 [pipeline]
 compositor_latency_ms = 100  # pair video and overlay frames; avoids duplicate saves

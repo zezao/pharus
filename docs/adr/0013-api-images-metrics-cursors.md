@@ -10,6 +10,7 @@
   - [ADR 0010](0010-events-and-metrics.md)
   - [ADR 0011](0011-sqlite-index.md)
   - [ADR 0012](0012-http-query-api.md)
+  - [ADR 0014](0014-web-ui.md)
 
 ## Context
 
@@ -224,6 +225,9 @@ remain valid after the cursor row is pruned.
 
 ## Follow-up
 
+- Done in [ADR 0014](0014-web-ui.md): the embedded read-only web UI at `/ui`
+  and `/cameras`/`/labels` helper endpoints, preserving the existing fixed API
+  metric route/status series.
 - Covered by tests: `serve_images` config defaults/validation and example
   config parsing; annotated/raw image success, headers, missing raw, missing,
   pruned and stale ids, unsafe/traversal/symlink/sidecar/non-regular rejection,

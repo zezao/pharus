@@ -114,6 +114,14 @@ pub struct FramePage {
     pub has_more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CameraSummary {
+    pub camera_id: String,
+    pub frame_count: u64,
+    pub latest_timestamp: String,
+    pub latest_timestamp_unix_ns: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FrameDetail {
     pub id: i64,
@@ -583,6 +591,50 @@ impl SqliteIndex {
             self.connection
                 .query_row("SELECT COUNT(*) FROM detections", [], |row| row.get(0))?;
         u64::try_from(count).context("stored detection count is negative")
+    }
+
+    pub fn camera_summaries(&self) -> Result<Vec<CameraSummary>> {
+        let mut statement = self.connection.prepare(
+            "SELECT f.camera_id, COUNT(*) AS frame_count, \
+             (SELECT f2.timestamp FROM frames f2 \
+              WHERE f2.camera_id = f.camera_id \
+              ORDER BY f2.timestamp_unix_ns DESC, f2.filename DESC LIMIT 1) AS latest_timestamp, \
+             MAX(f.timestamp_unix_ns) AS latest_timestamp_unix_ns \
+             FROM frames f GROUP BY f.camera_id ORDER BY f.camera_id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut cameras = Vec::new();
+        for row in rows {
+            let (camera_id, frame_count, latest_timestamp, latest_timestamp_unix_ns) = row?;
+            cameras.push(CameraSummary {
+                camera_id,
+                frame_count: u64::try_from(frame_count)
+                    .context("stored camera frame count is negative")?,
+                latest_timestamp,
+                latest_timestamp_unix_ns: u64::try_from(latest_timestamp_unix_ns)
+                    .context("stored camera timestamp is negative")?,
+            });
+        }
+        Ok(cameras)
+    }
+
+    pub fn labels(&self) -> Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT DISTINCT label FROM detections ORDER BY label ASC")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut labels = Vec::new();
+        for row in rows {
+            labels.push(row?);
+        }
+        Ok(labels)
     }
 
     pub fn checkpoint(&mut self) -> Result<()> {
@@ -1209,6 +1261,58 @@ mod tests {
         assert_eq!(detail.detections[1].label, "car");
         assert!(reader.frame_detail(999_999).unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn camera_summaries_and_labels_are_ordered_empty_safe_and_read_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("helpers.sqlite3");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        for frame in [
+            query_frame(
+                "cam1",
+                "frame00000001.jpg",
+                1_000,
+                vec![detection("person", 0, 0.9)],
+            ),
+            query_frame(
+                "cam0",
+                "frame00000001.jpg",
+                1_000,
+                vec![detection("person", 0, 0.9), detection("car", 2, 0.8)],
+            ),
+            query_frame(
+                "cam0",
+                "frame00000002.jpg",
+                2_000,
+                vec![detection("dog", 16, 0.6)],
+            ),
+        ] {
+            index.record_frame(&frame).unwrap();
+        }
+        drop(index);
+        let before = fs::read(&path).unwrap();
+
+        let reader = SqliteIndex::open_read_only(&path).unwrap();
+        let cameras = reader.camera_summaries().unwrap();
+        assert_eq!(cameras.len(), 2);
+        assert_eq!(cameras[0].camera_id, "cam0");
+        assert_eq!(cameras[0].frame_count, 2);
+        assert_eq!(cameras[0].latest_timestamp_unix_ns, 2_000);
+        assert_eq!(cameras[0].latest_timestamp, timestamp_text(2_000).unwrap());
+        assert_eq!(cameras[1].camera_id, "cam1");
+        assert_eq!(cameras[1].frame_count, 1);
+        assert_eq!(cameras[1].latest_timestamp_unix_ns, 1_000);
+        assert_eq!(reader.labels().unwrap(), vec!["car", "dog", "person"]);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(reader);
+
+        let empty_directory = tempfile::tempdir().unwrap();
+        let empty_path = empty_directory.path().join("empty.sqlite3");
+        drop(SqliteIndex::open(&empty_path).unwrap());
+        let reader = SqliteIndex::open_read_only(&empty_path).unwrap();
+        assert!(reader.camera_summaries().unwrap().is_empty());
+        assert!(reader.labels().unwrap().is_empty());
     }
 
     #[test]

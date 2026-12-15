@@ -180,6 +180,8 @@ pub struct ApiConfig {
     pub max_limit: usize,
     #[serde(default)]
     pub serve_images: bool,
+    #[serde(default)]
+    pub serve_ui: bool,
 }
 
 impl Default for ApiConfig {
@@ -192,6 +194,7 @@ impl Default for ApiConfig {
             default_limit: default_api_default_limit(),
             max_limit: default_api_max_limit(),
             serve_images: false,
+            serve_ui: false,
         }
     }
 }
@@ -212,6 +215,9 @@ impl ApiConfig {
                 "api.default_limit must be between 1 and api.max_limit ({})",
                 self.max_limit
             );
+        }
+        if self.serve_ui && !self.enabled {
+            bail!("api.serve_ui requires api.enabled = true and index.enabled = true");
         }
         self.bind_addr()?;
         Ok(())
@@ -717,6 +723,7 @@ mod tests {
         assert_eq!(api.default_limit, 50);
         assert_eq!(api.max_limit, 200);
         assert!(!api.serve_images);
+        assert!(!api.serve_ui);
         assert_eq!(api.bind_addr().unwrap().to_string(), "127.0.0.1:8080");
         let defaults = ApiConfig::default();
         assert!(!defaults.enabled);
@@ -726,6 +733,7 @@ mod tests {
         assert_eq!(defaults.default_limit, 50);
         assert_eq!(defaults.max_limit, 200);
         assert!(!defaults.serve_images);
+        assert!(!defaults.serve_ui);
         defaults.validate().unwrap();
     }
 
@@ -740,6 +748,30 @@ mod tests {
         enabled.validate().unwrap();
 
         let bad_type: Result<ApiConfig, _> = toml::from_str("serve_images = \"yes\"\n");
+        assert!(bad_type.is_err());
+    }
+
+    #[test]
+    fn api_serve_ui_parses_defaults_off_and_requires_enabled_api() {
+        let disabled: ApiConfig = toml::from_str("").unwrap();
+        assert!(!disabled.serve_ui);
+        disabled.validate().unwrap();
+
+        let enabled: ApiConfig =
+            toml::from_str("enabled = true\nbind = \"127.0.0.1:0\"\nserve_ui = true\n").unwrap();
+        assert!(enabled.serve_ui);
+        enabled.validate().unwrap();
+
+        let without_api: ApiConfig = toml::from_str("serve_ui = true\n").unwrap();
+        let error = without_api.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("api.serve_ui requires api.enabled"),
+            "{error:#}"
+        );
+
+        let bad_type: Result<ApiConfig, _> = toml::from_str("serve_ui = \"yes\"\n");
         assert!(bad_type.is_err());
     }
 
@@ -882,6 +914,7 @@ height = 240
         assert_eq!(config.api.default_limit, 50);
         assert_eq!(config.api.max_limit, 200);
         assert!(!config.api.serve_images);
+        assert!(!config.api.serve_ui);
         config.validate().unwrap();
 
         let indexed: Config = toml::from_str(&base(
@@ -946,6 +979,24 @@ height = 240
         .unwrap();
         assert!(api_with_images.api.serve_images);
         api_with_images.validate().unwrap();
+
+        let api_with_ui: Config = toml::from_str(&base(
+            "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n\
+             [api]\nenabled = true\nbind = \"127.0.0.1:0\"\nserve_ui = true\n",
+        ))
+        .unwrap();
+        assert!(api_with_ui.api.serve_ui);
+        api_with_ui.validate().unwrap();
+
+        let api_ui_without_api: Config =
+            toml::from_str(&base("[index]\nenabled = true\n[api]\nserve_ui = true\n")).unwrap();
+        let error = api_ui_without_api.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("api.serve_ui requires api.enabled"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -979,6 +1030,7 @@ height = 240
             );
             assert_eq!(config.api.max_limit, DEFAULT_API_MAX_LIMIT, "{name}");
             assert!(!config.api.serve_images, "{name}");
+            assert!(!config.api.serve_ui, "{name}");
             assert!(!config.metrics.enabled, "{name}");
             assert!(!config.index.enabled, "{name}");
         }

@@ -11,6 +11,7 @@
   - [ADR 0010](0010-events-and-metrics.md)
   - [ADR 0011](0011-sqlite-index.md)
   - [ADR 0013](0013-api-images-metrics-cursors.md)
+  - [ADR 0014](0014-web-ui.md)
 
 ## Context
 
@@ -301,9 +302,10 @@ future endpoint can add richer filters deliberately.
   request/lifecycle metrics in the existing Prometheus endpoint, and opaque
   cursor pagination for `/frames` while keeping offset paging and existing
   JSON response fields.
-- E4 web UI can consume `/health`, `/frames`, `/frames/{id}`, and, when enabled,
-  `/frames/{id}/image` and `/frames/{id}/raw`; thumbnails/range requests still
-  need their own design.
+- Done in [ADR 0014](0014-web-ui.md): an embedded read-only web UI under
+  `/ui` (`api.serve_ui`, default false) consuming `/health`, `/cameras`,
+  `/labels`, `/frames`, `/frames/{id}`, and, when enabled, `/frames/{id}/image`
+  and `/frames/{id}/raw`; thumbnails/range requests still need their own design.
 - Consider connection reuse/pooling if request volume grows; keep result and
   worker bounds.
 - If public deployment is needed, add TLS/auth or document a reverse-proxy

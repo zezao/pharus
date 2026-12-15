@@ -134,6 +134,20 @@ From the repository root:
 cargo build --release
 ```
 
+The web UI's production assets are committed under `web/dist` and embedded in
+the binary, so a normal `cargo build` needs no Node installation. Rebuild them
+only after changing files under `web/`, with Node 22.12+ (24 or 26 also work):
+
+```bash
+npm --prefix web ci
+npm --prefix web run build
+npm --prefix web test
+```
+
+`web/package.json`, `web/package-lock.json`, TypeScript/Vite configuration, and
+the Preact source stay in `web/`. The visible production files are the fixed
+names `index.html`, `assets/app.js`, `assets/app.css`, and `favicon.svg`.
+
 ## 5. Get the demo assets
 
 `models/` and `videos/` are intentionally not committed. Put the models, the
@@ -457,6 +471,7 @@ request_timeout_ms = 2000      # request/response deadline (1..=60000 ms)
 default_limit = 50             # GET /frames default page size
 max_limit = 200                # GET /frames maximum page size (1..=1000)
 serve_images = false           # true serves indexed JPEGs at /frames/{id}/image and /raw
+serve_ui = false               # true serves embedded read-only UI under /ui (requires api.enabled)
 ```
 
 Start Pharus with both enabled, then query from another terminal:
@@ -470,6 +485,8 @@ curl 'http://127.0.0.1:8080/frames?from_unix_ns=1700000000000000000&to_unix_ns=1
 curl http://127.0.0.1:8080/frames/1
 curl -o frame.jpg http://127.0.0.1:8080/frames/1/image   # requires serve_images = true
 curl -o frame_raw.jpg http://127.0.0.1:8080/frames/1/raw # requires serve_images = true
+curl http://127.0.0.1:8080/cameras                       # UI filter helper
+curl http://127.0.0.1:8080/labels                        # UI filter helper
 ```
 
 Endpoints and behavior:
@@ -493,6 +510,11 @@ Endpoints and behavior:
   duplicate, empty, or malformed parameters return `400`.
 - `GET /frames/{id}` returns one frame with its `detections` array (label,
   class_id, score, `box`, `normalized_box`), or `404` if missing.
+- `GET /cameras` returns `{"cameras":[{camera_id, frame_count,
+  latest_timestamp, latest_timestamp_unix_ns}, ...]}` ordered by camera ID;
+  `GET /labels` returns distinct indexed `{"labels":[...]}` ordered
+  alphabetically. Both are read-only, GET-only, reject query parameters, and
+  return empty arrays for an empty index.
 - With `api.serve_images = true`, `GET /frames/{id}/image` serves the indexed
   annotated JPEG and `GET /frames/{id}/raw` serves its indexed raw sibling
   (`404` when the row has no raw sibling). With the default `false`, both
@@ -527,10 +549,83 @@ disk. It has no TLS, authentication, authorization, CORS, keep-alive,
 compression, range requests, or thumbnails; the default bind is loopback, so
 keep it local or place it behind a trusted authenticated proxy before exposing
 it, and remember that filesystem permissions plus `output.root` are part of the
-security boundary. API counters are in-memory and reset on daemon restart. See
+security boundary. API counters are in-memory and reset on daemon restart. The
+existing fixed-label `pharus_api_*` series are unchanged; helper/UI requests use
+the existing `unknown` route label. See
 [ADR 0012](adr/0012-http-query-api.md) and
 [ADR 0013](adr/0013-api-images-metrics-cursors.md) for the schemas, security
 limits, and tradeoffs.
+
+### Optional embedded web UI
+
+The E4 web UI is opt-in and served only by the existing API listener. Enable
+the index, API, and UI (and `serve_images` if you want frame images/raw):
+
+```toml
+[index]
+enabled = true
+path = "pharus-index.sqlite3"
+
+[api]
+enabled = true
+bind = "127.0.0.1:8080"
+serve_images = true           # optional; needed for frame/raw images
+serve_ui = true               # default false; requires api.enabled + index
+```
+
+Start Pharus with that config and open:
+
+```text
+http://127.0.0.1:8080/ui/
+http://127.0.0.1:8080/ui/#/frames/1
+http://127.0.0.1:8080/ui/#/latest
+```
+
+The UI is a Preact + TypeScript + Vite static bundle committed under
+`web/dist` and embedded in the binary through an explicit allowlist in
+`src/ui.rs`; normal `cargo build` needs no Node. It provides:
+
+- an app shell with Pharus identity, `/health` status/version and frame/
+  detection totals, and light/dark themes via CSS custom properties;
+- a frames browser filtering by camera, label, UTC time presets or custom
+  from/to UTC inputs, and page size; newest-first frame cards with annotated
+  images when available, camera, UTC timestamp, filename, detection count, and
+  raw indicator; cursor `next_cursor` Load more pagination (no numbered total
+  pages); filters and cursor state preserved in the hash URL; loading, empty,
+  error/retry, and image-disabled states;
+- frame detail with annotated/raw toggle when a raw sibling exists and image
+  serving works, metadata, detections table (label, class ID, score, pixel box,
+  normalized box), optional client-side SVG box overlay using `normalized_box`,
+  and Previous/Next navigation within the loaded result set;
+- a latest saved-frame view explicitly labeled as the newest saved detection
+  frame, **not live video**, with off/2/5/10 second auto-refresh polling
+  `/frames?limit=1` (optional camera/label filters), manual refresh, pause while
+  the tab is hidden, no overlapping requests, and last-good-frame retention
+  with status/error on transient failures.
+
+Only `/ui`, `/ui/`, `/ui/index.html`, `/ui/assets/app.js`,
+`/ui/assets/app.css`, and `/ui/favicon.svg` are served; unknown/traversal
+assets return JSON `404`. UI routes are GET-only, reject query parameters, use
+the existing bounded workers/timeouts/shutdown checks, and never read the
+filesystem or SQLite. With `serve_ui = false` (default), `/ui` and all asset
+routes return `404` without filesystem or index access. UI responses include
+the same-origin CSP `default-src 'self'; img-src 'self'; script-src 'self';
+style-src 'self'`, `X-Content-Type-Options: nosniff`, and `Cache-Control:
+no-cache`. There are no external CDN, font, or image requests; all index values
+are rendered as escaped text. Images/raw still depend on `api.serve_images =
+true` and the path-safe image routes; missing/pruned images or disabled image
+serving show an explicit placeholder, and sidecars/arbitrary files are never
+served.
+
+Limits: the UI has no live video, WebRTC, HLS, or streaming endpoints; latest
+refresh polls saved index frames. It has no TLS or authentication, no CORS,
+no keep-alive/compression, no thumbnails/range requests, no numbered total
+pages, no server-side persisted UI state, and direct detail deep links do not
+reconstruct the previous result set. Keep the loopback default or place it
+behind a trusted authenticated proxy. Native GStreamer WebRTC live viewing is
+a deferred roadmap F6 direction (preferred over external restreamers such as
+go2rtc), not part of E4. Rebuild the committed bundle with `npm --prefix web ci && npm --prefix web run build` after changing `web/`. See
+[ADR 0014](adr/0014-web-ui.md).
 
 ## 8. Verification
 
@@ -539,6 +634,9 @@ Coral tests at the same time; concurrent USB access can abort the device
 session.
 
 ```bash
+npm --prefix web ci
+npm --prefix web run build
+npm --prefix web test
 cargo fmt --check
 cargo clippy --all-targets
 cargo test
@@ -549,10 +647,13 @@ meson test -C /path/to/nnstreamer/build \
 The Pharus tests skip cleanly when the CPU model, the videos, the RTSP helper,
 the `inter` plugin, the NNStreamer GStreamer elements, or the Coral is missing.
 The NNStreamer USB tests skip cleanly when no Coral is present. Statistics,
-events, metrics, SQLite index, and HTTP query API integration tests use the same
-CPU model and NNStreamer skip guards; unit tests for config, events, Prometheus
-formatting, SQLite storage/queue/read-only queries, and API routing/query/
-worker behavior run without NNStreamer or hardware.
+events, metrics, SQLite index, HTTP query API, and embedded web UI integration
+tests use the same CPU model and NNStreamer skip guards; unit tests for config,
+events, Prometheus formatting, SQLite storage/queue/read-only queries, embedded
+UI assets, API routing/query/worker behavior, and frontend Vitest tests run
+without NNStreamer or hardware. Rebuild `web/dist` with the npm commands above
+when changing `web/` source; normal `cargo build` and `cargo test` use the
+committed bundle.
 The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper
 build, and `cargo test` on Ubuntu. It downloads the public CPU model and
 generates small synthetic MP4 clips with `scripts/prepare-test-assets`, then
@@ -639,3 +740,12 @@ Coral tests stay disabled in CI.
   no mutation endpoint; keep it on loopback or behind a trusted proxy. See
   [ADR 0012](adr/0012-http-query-api.md) and
   [ADR 0013](adr/0013-api-images-metrics-cursors.md).
+- **The web UI at `/ui` returns 404 or shows unavailable images.** The UI is
+  off unless `api.serve_ui = true` and requires `api.enabled = true` with
+  `index.enabled = true`. Images and the annotated/raw toggle require
+  `api.serve_images = true`; stale/pruned files or missing raw siblings show
+  the image-unavailable placeholder. There is no live video, WebRTC, HLS, or
+  streaming, no external CDN/fonts/assets, and no TLS/auth; keep loopback or a
+  trusted authenticated proxy. If `web/` source changed, rebuild the committed
+  `web/dist` with `npm --prefix web ci && npm --prefix web run build`. See
+  [ADR 0014](adr/0014-web-ui.md).

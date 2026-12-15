@@ -11,6 +11,7 @@
   - [ADR 0009](0009-camera-statistics.md)
   - [ADR 0012](0012-http-query-api.md)
   - [ADR 0013](0013-api-images-metrics-cursors.md)
+  - [ADR 0014](0014-web-ui.md)
 
 ## Context
 

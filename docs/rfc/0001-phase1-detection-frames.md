@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 15)
+- Status: Accepted (revision 16)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -17,6 +17,7 @@
   - [ADR 0011](../adr/0011-sqlite-index.md)
   - [ADR 0012](../adr/0012-http-query-api.md)
   - [ADR 0013](../adr/0013-api-images-metrics-cursors.md)
+  - [ADR 0014](../adr/0014-web-ui.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -42,9 +43,11 @@ Three rules shape the design:
    outside the media path publishes typed events on a bounded non-blocking
    channel, serves a small Prometheus endpoint, can consume those events in
    an optional SQLite index, and serves an optional read-only JSON query API
-   over that index ([ADR 0010](../adr/0010-events-and-metrics.md),
+   over that index plus an optional embedded read-only web UI on the same
+   listener ([ADR 0010](../adr/0010-events-and-metrics.md),
    [ADR 0011](../adr/0011-sqlite-index.md),
-   [ADR 0012](../adr/0012-http-query-api.md)).
+   [ADR 0012](../adr/0012-http-query-api.md),
+   [ADR 0014](../adr/0014-web-ui.md)).
 2. **Finish a thin slice.** One camera end to end, then many. A demoable result
    beats an ambitious design.
 3. **Runnable by a stranger.** Someone with no camera and no Coral can run
@@ -79,7 +82,9 @@ Anything not in this document is in the [roadmap](../roadmap.md).
   health metrics, and bounded API metrics in Prometheus text format, optionally
   record saved frames and their decoded detections in a SQLite index, and
   optionally serve a loopback-default read-only HTTP query API over that index
-  with opt-in saved JPEG/raw image serving and cursor or bounded offset paging.
+  with opt-in saved JPEG/raw image serving, cursor or bounded offset paging, and
+  an optional embedded read-only web UI under `/ui` with helper endpoints for
+  camera/label filters and latest saved-frame polling (no live video).
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -91,8 +96,11 @@ Anything not in this document is in the [roadmap](../roadmap.md).
 Everything below is deferred to the [roadmap](../roadmap.md):
 
 - Downstream application consumers beyond the optional typed event channel,
-  read-only metrics endpoint, SQLite index, and read-only HTTP query API: MQTT,
-  web UI, Home Assistant.
+  read-only metrics endpoint, SQLite index, read-only HTTP query API, and
+  embedded read-only web UI: MQTT and Home Assistant.
+- Live video, WebRTC/HLS streaming, and restreamers (future roadmap F6; a future
+  live view should prefer native GStreamer WebRTC components over external
+  restreamers such as go2rtc).
 - Motion gating, tracking, zones, masks, review items.
 - Video recording and clips.
 - Multiple detectors, other accelerators, hardware decoding.
@@ -111,7 +119,9 @@ gates, encodes, and writes the JPEG (and the paired raw JPEG when enabled, A6).
 The optional SQLite index is off by default and consumes the typed event stream
 on a dedicated bounded writer thread. The optional HTTP query API is also off
 by default, requires the index, and reads it through separate read-only SQLite
-connections in bounded worker threads.
+connections in bounded worker threads. The optional web UI (`api.serve_ui = false` by default) is served only by that API listener from embedded static
+assets, requires `api.enabled = true` (and therefore the index), and remains
+read-only and non-live.
 
 ## 3. Decisions at a Glance
 
@@ -127,6 +137,7 @@ connections in bounded worker threads.
 | D11 | Optional SQLite index of saved frames and detections fed by the typed event stream through a bounded writer queue | [ADR 0011](../adr/0011-sqlite-index.md) | Accepted |
 | D12 | Optional read-only, loopback-default HTTP JSON query API over the SQLite index with bounded workers, timeouts, and pages | [ADR 0012](../adr/0012-http-query-api.md) | Accepted |
 | D13 | Opt-in path-safe saved-frame image serving, API metrics in Prometheus, and opaque cursor pagination for the HTTP API | [ADR 0013](../adr/0013-api-images-metrics-cursors.md) | Accepted |
+| D14 | Optional embedded read-only web UI under `/ui` (Preact/TypeScript/Vite assets, no live video or external assets) with `/cameras` and `/labels` helper endpoints | [ADR 0014](../adr/0014-web-ui.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -155,7 +166,7 @@ connections in bounded worker threads.
 | Per-camera statistics | Native `videorate` in/out/drop, queue levels, `tensor_filter latency=1`, `multifilesink` stats; Rust supervisor samples properties, counts finalized/rejected/pruned frames, and reuses the appsink decoder for detection counts |
 | Daemon events and metrics | Camera supervisors call non-blocking `try_send` into a bounded `sync_channel`; a consumer thread updates in-memory metrics state; an optional `TcpListener` thread serves `GET /metrics` in Prometheus text format without touching camera pipelines |
 | Optional SQLite index | Event consumer forwards `FrameSaved`/`FramePruned` events with non-blocking `try_send` to a bounded queue; a dedicated `pharus-index` thread owns `rusqlite` and writes saved frames/detections/removals |
-| Optional HTTP query API | A dedicated `pharus-api` listener thread and bounded per-connection workers answer read-only `GET` requests from separate read-only SQLite connections; opt-in image serving streams validated files from `output.root`, cursor queries use the indexed keyset order, and API metrics are recorded atomically for the optional Prometheus endpoint; camera supervisors and the index writer never perform HTTP work |
+| Optional HTTP query API | A dedicated `pharus-api` listener thread and bounded per-connection workers answer read-only `GET` requests from separate read-only SQLite connections; opt-in image serving streams validated files from `output.root`, cursor queries use the indexed keyset order, and API metrics are recorded atomically for the optional Prometheus endpoint; camera supervisors and the index writer never perform HTTP work. The optional `/ui` web UI serves embedded static assets and additive `/cameras`/`/labels` helpers from the same listener |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -882,6 +893,75 @@ serve_images = false            # true serves indexed JPEGs at /frames/{id}/imag
   [ADR 0012](../adr/0012-http-query-api.md) and
   [ADR 0013](../adr/0013-api-images-metrics-cursors.md).
 
+### 7.8 Optional embedded web UI
+
+`[api]` adds `serve_ui`, a boolean defaulting to `false`:
+
+```toml
+[api]
+enabled = true                  # required for the UI
+serve_images = false            # true serves indexed JPEGs at /frames/{id}/image and /raw
+serve_ui = false                # true serves the embedded read-only web UI under /ui
+```
+
+- The web UI is a small Preact + TypeScript + Vite application under `web/`.
+  Its production build (`web/dist`, fixed filenames `index.html`,
+  `assets/app.js`, `assets/app.css`, and `favicon.svg`, base `/ui/`) is
+  committed and embedded in the Rust binary through an explicit allowlist in
+  `src/ui.rs` (`include_bytes!`). Normal `cargo build` needs no Node; UI
+  changes rebuild with `npm --prefix web ci && npm --prefix web run build`.
+  The same-origin UI loads no external CDN, fonts, images, or assets, renders
+  all values as escaped text (no unsafe `innerHTML`), and uses hash routes
+  such as `/ui/#/frames`, `/ui/#/frames/{id}`, and `/ui/#/latest`.
+- `api.serve_ui = true` requires `api.enabled = true` and therefore
+  `index.enabled = true`; invalid combinations fail config validation. The UI
+  has no separate listener. With the default `false`, `/ui` and all `/ui/...`
+  paths return the normal JSON `404 not_found` without SQLite, filesystem, or
+  asset access.
+- When enabled, only the explicit embedded allowlist is served (`/ui`, `/ui/`,
+  `/ui/index.html`, `/ui/assets/app.js`, `/ui/assets/app.css`,
+  `/ui/favicon.svg`) with exact content types. UI routes accept only `GET`, no
+  query parameters, and the existing bounded API workers, deadlines, header
+  limit, and shutdown checks. Unknown assets, traversal attempts, and arbitrary
+  files return JSON `404`. UI responses set the same-origin CSP
+  `default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'`,
+  `X-Content-Type-Options: nosniff`, and `Cache-Control: no-cache`.
+- Two minimal read-only helpers over the index support the UI:
+  `GET /cameras` returns `{"cameras":[{camera_id, frame_count,
+  latest_timestamp, latest_timestamp_unix_ns}, ...]}` ordered by camera ID;
+  `GET /labels` returns `{"labels":[...]}` with distinct indexed labels ordered
+  by label. Both are GET-only, reject query parameters, use the existing
+  read-only SQLite worker path, and return empty arrays on an empty index.
+  Existing `/health`, `/frames`, `/frames/{id}`, `/image`, `/raw`, and fixed
+  `pharus_api_*` metric route/status series behavior is unchanged; helper/UI
+  requests use the existing `unknown` route label.
+- The app shell shows Pharus health/status from `/health` (version and
+  frame/detection totals) and supports light/dark themes with CSS custom
+  properties. The frames browser filters by camera, label, UTC time presets or
+  custom UTC from/to, and page size; it lists newest-first frame cards with
+  annotated images when enabled, camera, UTC timestamp, filename, detection
+  count, and raw indicator; cursor pagination uses `next_cursor` with Load
+  more (no numbered total pages); filter and cursor state are preserved in the
+  hash URL. Loading, empty, error/retry, and image-disabled states are shown.
+- Frame detail shows the annotated image (or raw sibling when present and
+  image serving works), metadata, a detections table (label, class ID, score,
+  pixel box, normalized box), an optional client-side SVG box overlay from
+  `normalized_box`, and Previous/Next navigation within the loaded result set.
+  The latest saved-frame view is explicitly labeled as the newest saved
+  detection frame, not live video; it polls `/frames?limit=1` (with optional
+  camera/label filters) at off/2/5/10 second intervals, supports manual
+  refresh, pauses while the tab is hidden, never overlaps requests, and keeps
+  the last good frame with status/error on transient failures.
+- Images and raw siblings still require `api.serve_images = true` and the
+  path-safe routes from ADR 0013; the UI never requests sidecars or arbitrary
+  files. Missing/stale/pruned images and disabled image serving show an
+  explicit unavailable placeholder. The UI remains loopback-default and has no
+  TLS or auth; enabling it adds neither live video nor WebRTC/streaming.
+  Native GStreamer WebRTC live viewing is deferred to roadmap F6 and needs its
+  own design; external restreamers such as go2rtc are not required.
+- The stack, embedding, security limits, and future live direction are recorded
+  in [ADR 0014](../adr/0014-web-ui.md).
+
 ## 8. Camera Lifecycle and Supervision
 
 Each camera has one supervisor thread (standard library threads, no async
@@ -988,6 +1068,8 @@ max_connections = 16         # bounded concurrent connections/workers
 request_timeout_ms = 2000    # request/response deadline in milliseconds
 default_limit = 50           # GET /frames default page size
 max_limit = 200              # GET /frames maximum page size
+serve_images = false         # true serves indexed JPEGs at /frames/{id}/image and /raw
+serve_ui = false             # true serves the embedded read-only web UI under /ui
 
 [[cameras]]
 id = "cam0"
@@ -1044,10 +1126,12 @@ Validation:
   `api.bind` defaults to `127.0.0.1:8080` and must parse as an `IP:PORT`
   `SocketAddr`; `api.max_connections` is in `1..=256`,
   `api.request_timeout_ms` in `1..=60000`, `api.max_limit` in `1..=1000`,
-  `api.default_limit` in `1..=api.max_limit`, and `api.serve_images` defaults
-  to `false`; an enabled listener that cannot bind fails startup with the
-  address in the error, and `serve_images = true` with a missing/unusable
-  directory `output.root` fails startup with the root path;
+  `api.default_limit` in `1..=api.max_limit`, `api.serve_images` defaults to
+  `false`, and `api.serve_ui` defaults to `false` and requires
+  `api.enabled = true` (and therefore `index.enabled = true`); an enabled
+  listener that cannot bind fails startup with the address in the error, and
+  `serve_images = true` with a missing/unusable directory `output.root` fails
+  startup with the root path;
 - `loop` is only allowed for `file://` URIs;
 - every URI and path inserted into the pipeline template is parse-safe or
   passed through the tested quoting helper.
@@ -1173,6 +1257,18 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   filesystem access when disabled; API Prometheus series/labels/counters/
   summary, connection rejections, error accounting, disabled-metrics internal
   collection, and existing B4 output compatibility are covered.
+- Web UI config/embedded serving/helpers: `[api] serve_ui` defaults to
+  `false`, requires `api.enabled = true`, and all example configs parse;
+  embedded asset allowlist/content types/CSP/nosniff headers, GET-only and
+  no-query strictness, disabled UI returning 404 without filesystem or index
+  access, unknown/traversal/non-allowlisted assets returning 404, bounded
+  worker/timeout/shutdown behavior, no arbitrary file exposure, existing API
+  metrics compatibility, and `/cameras` and `/labels` read-only ordering, empty
+  results, method/query handling, and existing API endpoint compatibility are
+  covered. Frontend URL/filter state,
+  cursor pagination/URL state, latest saved-frame auto-refresh/no-overlap/
+  hidden-pause/last-good-frame behavior, escaping, raw/overlay/image-error,
+  empty, and error states are covered by frontend tests.
 - Backoff schedule and reset.
 
 ### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
@@ -1225,6 +1321,11 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   `metrics.enabled = true`, a CPU daemon test additionally serves annotated and
   raw JPEGs matching disk, cursor-paginates through `/frames`, exposes
   `pharus_api_*` counters at `/metrics`, and stops both listeners on SIGINT.
+- A UI-enabled CPU daemon with the index, API, UI, and optionally
+  `serve_images = true`/`raw_frames = true` serves `/ui` HTML/assets with CSP
+  and nosniff headers, answers `/cameras`, `/labels`, and latest
+  `/frames?limit=1`, serves frames/images/raw through the existing routes, and
+  stops cleanly on SIGINT.
 - An index-enabled CPU daemon records saved frames (and raw siblings when
   enabled) with timestamps/dimensions/detections in SQLite across restarts,
   writes no sidecars when metadata is off, matches sidecar detections when
@@ -1256,15 +1357,15 @@ stays local because large assets are not committed. Optional structured
 detection metadata (roadmap C1/B1), label filters (roadmap A4), raw frames
 (roadmap A6), per-camera statistics (roadmap B2), typed events (roadmap B3),
 the Prometheus metrics endpoint (roadmap B4), the SQLite index (roadmap E1),
-and the read-only HTTP query API (roadmap E3) with its image-serving, API
-metrics, and cursor-pagination follow-ups are implemented and documented; the
-HTTP query API design is in
+the read-only HTTP query API (roadmap E3) with its image-serving, API metrics,
+and cursor-pagination follow-ups, and the embedded read-only web UI (roadmap
+E4) are implemented and documented; the HTTP query API design is in
 [ADR 0012](../adr/0012-http-query-api.md) and
-[ADR 0013](../adr/0013-api-images-metrics-cursors.md). Metadata, label filters,
-raw frames, metrics, the SQLite index, image serving, and the HTTP query API
-are opt-in features,
-while stats logs are on by default and can be disabled with
-`supervision.stats_interval_seconds = 0`.
+[ADR 0013](../adr/0013-api-images-metrics-cursors.md), and the web UI design is
+in [ADR 0014](../adr/0014-web-ui.md). Metadata, label filters, raw frames,
+metrics, the SQLite index, image serving, the HTTP query API, and the web UI
+are opt-in features, while stats logs are on by default and can be disabled
+with `supervision.stats_interval_seconds = 0`.
 
 - **M0: Spec.** This RFC and the ADRs reviewed and approved.
 - **M1: Spike 0001** on the USB Coral. D5, D5c, or D5b recorded in ADR 0001.
@@ -1379,6 +1480,17 @@ while stats logs are on by default and can be disabled with
     mutation endpoints or sidecar parsing. See
     [ADR 0012](../adr/0012-http-query-api.md) and
     [ADR 0013](../adr/0013-api-images-metrics-cursors.md).
+8i. **Web UI scope and exposure.** The E4 UI is opt-in (`api.serve_ui =
+    false` default, requires the API and index), served only under `/ui` from
+    embedded allowlisted assets with same-origin CSP/nosniff headers, no
+    external CDN/fonts/assets, and strict GET/no-query/hash routing. It is
+    read-only and non-live: latest polling returns the newest saved index
+    frame, not camera video, and images still require `api.serve_images =
+    true` with path-safe serving. There is no TLS/auth, numbered pages,
+    thumbnail/range serving, or live WebRTC/streaming; keep loopback or a
+    trusted authenticated proxy. Native GStreamer WebRTC live viewing is
+    deferred to roadmap F6 and needs its own design. See
+    [ADR 0014](../adr/0014-web-ui.md).
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.
@@ -1419,6 +1531,12 @@ while stats logs are on by default and can be disabled with
   opt-in ([ADR 0011](../adr/0011-sqlite-index.md)).
 - **Rust-native inference without NNStreamer** (TFLite bindings with the
   EdgeTPU delegate). A last resort if both topologies fail. Not planned.
+- **Server-rendered UI, a separate UI listener, runtime filesystem assets, or
+  an external restreamer.** Rejected for E4: embedded Preact/TypeScript/Vite
+  assets served under `/ui` on the existing API listener keep `cargo build`
+  Node-free, avoid runtime asset paths, and remain read-only/non-live. Native
+  GStreamer WebRTC is the preferred future live direction over go2rtc or
+  MediaMTX ([ADR 0014](../adr/0014-web-ui.md)).
 
 ## 16. References
 

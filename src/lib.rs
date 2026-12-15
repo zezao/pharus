@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod model;
 pub mod pipeline;
 pub mod stats;
+pub mod ui;
 
 pub use api::{ApiServer, MAX_API_CURSOR_BYTES, MAX_API_OFFSET};
 pub use camera::{
@@ -30,7 +31,7 @@ pub use events::{
     EventCountersSnapshot, EventPublisher, EventReceiver, EventSendError, FrameRejectReason,
 };
 pub use index::{
-    FrameCursor, FrameDetail, FrameFile, FramePage, FrameQuery, FrameSummary,
+    CameraSummary, FrameCursor, FrameDetail, FrameFile, FramePage, FrameQuery, FrameSummary,
     IndexCountersSnapshot, IndexHandle, IndexService, IndexedFrame, SqliteIndex,
     INDEX_QUEUE_CAPACITY,
 };
