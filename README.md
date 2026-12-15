@@ -303,6 +303,74 @@ RTSP camera or video file
   [ADR 0014](docs/adr/0014-web-ui.md) and
   [ADR 0015](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 
+## Frame flow through the application
+
+Solid arrows are always present; dashed arrows are optional or enabled by
+configuration. When motion gating is disabled (the default), the `motiongate`
+branch is absent and the save path keeps the original native
+`tensor_if`/`tensor_demux` (or direct save) behavior.
+
+### Per-camera media pipeline
+
+```mermaid
+flowchart LR
+    SRC["uridecodebin3<br/>RTSP camera or video file"] --> PACE["identity sync=true<br/>file:// pacing"]
+    PACE --> SRCQ["queue (leaky)"] --> NORMALIZE["videoconvert + videoscale<br/>camera width x height, RGB"] --> RAWTEE["tee raw"]
+
+    RAWTEE --> VIDQ["queue (leaky)"] --> COMP0["compositor sink_0<br/>raw video"]
+
+    RAWTEE --> DETQ["queue (leaky)"] --> RATE["videorate name=rate<br/>detect_fps"] --> MOTION{"motion.enabled?"}
+    MOTION -->|"yes"| MGATE["motiongate<br/>downscale to luma, frame diff, hold"]
+    MGATE -->|"skipped: no motion"| DROP["drop buffer before<br/>tensor_converter and tensor_filter"]
+    MGATE -->|"triggered"| DETSCALE
+    MOTION -->|"no: default"| DETSCALE["videoscale<br/>detector input RGB"]
+    DETSCALE --> TCONV["tensor_converter"] --> TFILTER["tensor_filter<br/>shared Coral or CPU"] --> DETTEE["tee det"]
+
+    DETTEE --> OVQ["queue (leaky)"] --> OVDEC["tensor_decoder<br/>mode=bounding_boxes"] --> OVQ2["queue (leaky)"] --> COMP1["compositor sink_1<br/>box overlay"]
+
+    COMP0 --> COMP["compositor name=comp<br/>raw plus overlay, latency"]
+    COMP1 --> COMP
+    COMP --> VIEWQ["queue (leaky) -> videoconvert"] --> VIEWTEE{"display enabled?"}
+    VIEWTEE -->|"yes: tee view"| DISPQ["queue (leaky) -> videoconvert"] --> DISPSINK["display sink<br/>intervideosink or per-camera sink"]
+    VIEWTEE -->|"save path"| SAVERATE["queue (leaky) -> videorate name=save_rate<br/>cooldown_seconds or detect_fps"] --> ANNTO["tensor_converter<br/>annotated frame tensor"]
+
+    RAWTEE -.->|"raw_frames = true"| RAWSAVE["queue (leaky) -> videorate name=save_rate_raw<br/>-> tensor_converter<br/>raw frame tensor"]
+
+    DETTEE -.->|"optional detection branch"| APPSINK["queue (leaky) -> appsink name=metadata_sink<br/>Rust tensor decode and PTS queue"]
+    APPSINK -.-> META["metrics detection counts, metadata,<br/>label-filter decisions, index detections"]
+
+    ANNTO --> PAIR["save score gate + tensor pairing<br/>motion on: tensor_mux + optional scoregate<br/>motion off: native tensor_if/tensor_demux or direct save"]
+    DETTEE -->|"detector tensors"| PAIR
+    RAWSAVE -.->|"raw frame tensor"| PAIR
+
+    PAIR --> DIRECT["tensor_decoder mode=direct_video"] --> JPEG["videoconvert -> jpegenc"] --> MFS["multifilesink<br/>counter name or frame_pending staging"]
+```
+
+### Supervisor, output, and application handoff
+
+```mermaid
+flowchart LR
+    MFS["multifilesink writes JPEG<br/>and posts GstMultiFileSink message<br/>filename, index, PTS"] --> SUP["camera supervisor bus loop<br/>SavedFrameHandler + MetadataCollector"]
+    APPSINK["optional metadata appsink<br/>decoded detections keyed by PTS"] -.-> SUP
+
+    SUP --> PAIRFRAME["pair annotated/raw by PTS<br/>if raw_frames = true"]
+    PAIRFRAME --> LABEL{"label_filter<br/>matches?"}
+    LABEL -->|"no"| DISCARD["delete staging files<br/>emit FrameRejected"]
+    LABEL -->|"yes or no filter"| RENAME["rename to final counter or UTC timestamp<br/>collision-safe suffix, pairs moved together"]
+    RENAME --> SIDECAR["if metadata = true<br/>write JSON sidecar for annotated/raw"]
+    SIDECAR --> SAVED["emit FrameSaved<br/>filenames, time, dimensions, detections"]
+
+    SAVED --> EVENTS["typed DaemonEvent channel<br/>bounded, non-blocking try_send"]
+    DISCARD --> EVENTS
+    PRUNE["caps / retention pruning"] --> PRUNED["emit FramePruned"] --> EVENTS
+    STATS["periodic and final stats samples"] --> EVENTS
+
+    EVENTS --> METRICS["MetricsStore and stats logs<br/>optional GET /metrics"]
+    EVENTS --> INDEX["optional SQLite index writer"]
+    INDEX --> API["optional read-only HTTP API<br/>/frames, detail, neighbors, images"]
+    API -.-> UI["optional embedded web UI under /ui"]
+```
+
 ## How motion gating works
 
 Optional `[motion]` gating answers one question before inference: **did the
