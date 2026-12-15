@@ -29,7 +29,12 @@ function frameSummary(overrides: Partial<FrameSummary> = {}): FrameSummary {
 
 function framePage(
   frames: FrameSummary[],
-  options: { hasMore?: boolean; nextCursor?: string | null; limit?: number } = {},
+  options: {
+    hasMore?: boolean;
+    nextCursor?: string | null;
+    limit?: number;
+    total?: number | null;
+  } = {},
 ): FrameList {
   return {
     frames,
@@ -38,6 +43,7 @@ function framePage(
     count: frames.length,
     has_more: options.hasMore ?? false,
     next_cursor: options.nextCursor ?? null,
+    total: options.total === undefined ? frames.length : options.total,
   };
 }
 
@@ -190,7 +196,7 @@ describe('Pharus web UI', () => {
     expect(screen.getAllByText('RAW')).toHaveLength(1);
     expect(screen.getAllByText('cam1').length).toBeGreaterThan(0);
     expect(screen.getByText('3 det')).toBeTruthy();
-    expect(screen.getByText('Showing 2 loaded frames')).toBeTruthy();
+    expect(screen.getByText('Showing 2 of 2 matching frames')).toBeTruthy();
     expect(await screen.findByRole('option', { name: 'cam0' })).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'cam0' } });
@@ -202,7 +208,7 @@ describe('Pharus web UI', () => {
       expect(window.location.hash).toBe('#/frames?camera=cam0&label=person&limit=10');
     });
     await waitFor(() => {
-      expect(calls).toContain('/frames?camera=cam0&label=person&limit=10');
+      expect(calls).toContain('/frames?camera=cam0&label=person&limit=10&include_total=true');
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
@@ -210,7 +216,7 @@ describe('Pharus web UI', () => {
       expect(window.location.hash).toBe('#/frames');
     });
     await waitFor(() => {
-      expect(calls).toContain('/frames?limit=50');
+      expect(calls).toContain('/frames?limit=50&include_total=true');
     });
   });
 
@@ -309,6 +315,7 @@ describe('Pharus web UI', () => {
         return jsonResponse(
           framePage([frameSummary({ id: 4, filename: 'frame00000004.jpg', camera_id: 'cam0' })], {
             limit: 2,
+            total: 2,
           }),
         );
       }
@@ -318,6 +325,7 @@ describe('Pharus web UI', () => {
             hasMore: true,
             nextCursor: 'v1.next',
             limit: 2,
+            total: 2,
           }),
         );
       }
@@ -326,9 +334,9 @@ describe('Pharus web UI', () => {
 
     render(<App />);
     expect(await screen.findByText('frame00000005.jpg')).toBeTruthy();
-    expect(calls).toContain('/frames?camera=cam0&limit=2');
+    expect(calls).toContain('/frames?camera=cam0&limit=2&include_total=true');
     expect(screen.queryByText(/page 2/i)).toBeNull();
-    expect(screen.getByText('Showing 1 loaded frame')).toBeTruthy();
+    expect(screen.getByText('Showing 1 of 2 matching frames')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
     expect(await screen.findByText('frame00000004.jpg')).toBeTruthy();
@@ -336,8 +344,8 @@ describe('Pharus web UI', () => {
     await waitFor(() => {
       expect(window.location.hash).toContain('cursor=v1.next');
     });
-    expect(calls).toContain('/frames?camera=cam0&limit=2&cursor=v1.next');
-    expect(screen.getByText('Showing 2 loaded frames')).toBeTruthy();
+    expect(calls).toContain('/frames?camera=cam0&limit=2&include_total=true&cursor=v1.next');
+    expect(screen.getByText('Showing 2 of 2 matching frames')).toBeTruthy();
     expect(screen.getByText('End of results')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Back to newest' }));
@@ -763,4 +771,162 @@ describe('Pharus web UI', () => {
     expect(screen.getByText(/SQLite metadata and detection boxes remain intact\./)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Raw' })).toBeTruthy();
   });
+  it('supports oldest-first sorting, honest totals, and detail links carrying result-set context', async () => {
+    resetLocation('/#/frames');
+    const calls: string[] = [];
+    installFetch((url, init) => {
+      calls.push(url);
+      if (url.startsWith('/frames?')) {
+        return jsonResponse(
+          framePage([frameSummary({ id: 5, filename: 'frame00000005.jpg' })], {
+            total: 12,
+          }),
+        );
+      }
+      return baseHandler()(url, init);
+    });
+
+    render(<App />);
+    expect(await screen.findByText('frame00000005.jpg')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'oldest' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/frames?sort=oldest');
+    });
+    await waitFor(() => {
+      expect(calls).toContain('/frames?limit=50&sort=oldest&include_total=true');
+    });
+    expect(await screen.findByText('Showing 1 of 12 matching frames')).toBeTruthy();
+    expect(
+      screen.getByText('Saved detection frames from the SQLite index, oldest first.'),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('link', { name: 'Open frame 5 from cam0' }).getAttribute('href'),
+    ).toBe('#/frames/5?sort=oldest');
+  });
+
+  it('reconstructs frame-detail previous/next context from filter state on a deep link', async () => {
+    resetLocation('/#/frames/7?camera=cam0&label=person&limit=10&sort=oldest');
+    const calls: string[] = [];
+    installFetch((url, init) => {
+      calls.push(url);
+      if (url === '/frames/7') {
+        return jsonResponse(
+          frameDetail({ id: 7, filename: 'frame00000007.jpg' }),
+        );
+      }
+      if (url === '/frames/7/neighbors?camera=cam0&label=person&sort=oldest') {
+        return jsonResponse({
+          id: 7,
+          in_result: true,
+          position: 2,
+          total: 5,
+          previous: frameSummary({ id: 6, filename: 'frame00000006.jpg', camera_id: 'cam0' }),
+          next: frameSummary({ id: 8, filename: 'frame00000008.jpg', camera_id: 'cam0' }),
+        });
+      }
+      if (url === '/frames/8') {
+        return jsonResponse(
+          frameDetail({ id: 8, filename: 'frame00000008.jpg' }),
+        );
+      }
+      if (url === '/frames/8/neighbors?camera=cam0&label=person&sort=oldest') {
+        return jsonResponse({
+          id: 8,
+          in_result: true,
+          position: 3,
+          total: 5,
+          previous: frameSummary({ id: 7, filename: 'frame00000007.jpg', camera_id: 'cam0' }),
+          next: frameSummary({ id: 9, filename: 'frame00000009.jpg', camera_id: 'cam0' }),
+        });
+      }
+      return baseHandler()(url, init);
+    });
+
+    render(<App />);
+    expect(await screen.findByText('2 of 5')).toBeTruthy();
+    expect(calls).toContain('/frames/7/neighbors?camera=cam0&label=person&sort=oldest');
+    const backLink = screen
+      .getAllByRole('link', { name: /Frames/ })
+      .find((link) => link.getAttribute('href')?.includes('camera=cam0'));
+    expect(backLink?.getAttribute('href')).toBe(
+      '#/frames?camera=cam0&label=person&limit=10&sort=oldest',
+    );
+    expect(
+      (screen.getByRole('button', { name: /Previous frame/ }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: /Next frame/ }));
+    await waitFor(() => {
+      expect(window.location.hash).toBe(
+        '#/frames/8?camera=cam0&label=person&limit=10&sort=oldest',
+      );
+    });
+    expect(await screen.findByText('3 of 5')).toBeTruthy();
+    expect(calls).toContain('/frames/8/neighbors?camera=cam0&label=person&sort=oldest');
+  });
+
+  it('shows not-in-result context and retries failed result-set reconstruction', async () => {
+    resetLocation('/#/frames');
+    const context = {
+      filters: {
+        camera: 'cam0',
+        label: '',
+        fromUnixNs: '',
+        toUnixNs: '',
+        limit: 50,
+        sort: 'newest' as const,
+      },
+      cursor: null,
+    };
+    let attempts = 0;
+    installFetch((url, init) => {
+      if (url === '/frames/7') {
+        return jsonResponse(frameDetail({ id: 7 }));
+      }
+      if (url === '/frames/7/neighbors?camera=cam0') {
+        attempts += 1;
+        if (attempts === 1) {
+          return jsonResponse(
+            { error: { code: 'internal_error', message: 'context failed' } },
+            500,
+          );
+        }
+        return jsonResponse({
+          id: 7,
+          in_result: false,
+          position: null,
+          total: 3,
+          previous: null,
+          next: null,
+        });
+      }
+      return baseHandler()(url, init);
+    });
+
+    const first = render(
+      <FrameDetailView
+        id={7}
+        resultFrames={[]}
+        backHash="#/frames?camera=cam0"
+        context={context}
+        onNavigate={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByText(/Result-set context unavailable: context failed/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry context' }));
+    expect(
+      await screen.findByText('Not in the filtered result set (3 matching)'),
+    ).toBeTruthy();
+    expect(
+      (first.getByRole('button', { name: /Previous frame/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (first.getByRole('button', { name: /Next frame/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    first.unmount();
+  });
+
 });

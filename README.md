@@ -31,14 +31,16 @@ camera health and event-channel drop accounting; it is disabled by default. An
 optional `[index] enabled = true` SQLite index records saved frames, optional
 raw siblings, and decoded detections from the typed event stream, also disabled
 by default. An optional read-only HTTP query API (`[api] enabled = true`, which
-requires the index) serves health/status, filtered frame listings with bounded
-offset or opaque cursor paging, and frame details with detections as JSON on
-loopback by default. Optional `api.serve_images = true` adds path-safe
-`/frames/{id}/image` and `/frames/{id}/raw` JPEG serving, and API request/
-lifecycle metrics are exposed as additive `pharus_api_*` series on the
-existing Prometheus endpoint. Optional `api.serve_ui = true` serves an embedded
-read-only web UI under `/ui` with `/cameras` and `/labels` helpers, saved-frame
-browsing/detail, and latest saved-frame polling (not live video). The CPU
+requires the index) serves health/status, filtered sorted frame listings with
+optional honest totals and bounded offset or opaque cursor paging, frame
+details with detections, and detail neighbor context as JSON on loopback by
+default. Optional `api.serve_images = true` adds path-safe
+`/frames/{id}/image` and `/frames/{id}/raw` JPEG serving with single byte-range
+support, and API request/lifecycle metrics are exposed as additive
+`pharus_api_*` series on the existing Prometheus endpoint. Optional
+`api.serve_ui = true` serves an embedded read-only web UI under `/ui` with
+`/cameras` and `/labels` helpers, sorted/totalled saved-frame browsing/detail
+with deep-link context, and latest saved-frame polling (not live video). The CPU
 backend and the single-pipeline fallback remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
@@ -206,15 +208,19 @@ RTSP camera or video file
   `[index] enabled = true`) to serve JSON over the SQLite index at `bind`
   (default `127.0.0.1:8080`, loopback only). `GET /health` returns index
   status/version and frame/detection counts; `GET /frames` lists frame
-  summaries newest first with optional `camera`, `label`, `from_unix_ns`,
-  `to_unix_ns`, `limit`, and bounded `offset` or opaque `cursor` paging
-  (mutually exclusive; `next_cursor` is nullable); `GET /frames/{id}` returns
-  one frame with its detections. Optional `api.serve_images = true` (default
-  `false`) adds `GET /frames/{id}/image` for the indexed annotated JPEG and
-  `GET /frames/{id}/raw` for its indexed raw sibling; paths come from the
-  SQLite row, filenames/camera IDs are validated, symlink escapes and sidecars
-  are rejected via canonicalization under `output.root`, and files stream in
-  bounded chunks with timeout/shutdown checks. API queries use separate
+  summaries with optional `camera`, `label`, `from_unix_ns`, `to_unix_ns`,
+  `limit`, `sort=newest|oldest` (newest first by default), opt-in
+  `include_total=true` filtered totals, and bounded `offset` or opaque
+  `cursor` paging (mutually exclusive; `next_cursor` is nullable);
+  `GET /frames/{id}` returns one frame with its detections, and
+  `GET /frames/{id}/neighbors` reconstructs filtered previous/next detail
+  context. Optional `api.serve_images = true` (default `false`) adds
+  `GET /frames/{id}/image` for the indexed annotated JPEG and
+  `GET /frames/{id}/raw` for its indexed raw sibling, including single
+  HTTP byte-range responses (`206`/`416`) with `Accept-Ranges` and nosniff;
+  paths come from the SQLite row, filenames/camera IDs are validated, symlink
+  escapes and sidecars are rejected via canonicalization under `output.root`,
+  and files stream in bounded chunks with timeout/shutdown checks. API queries use separate
   read-only SQLite connections with busy timeouts and concurrent WAL readers,
   parameterized queries, deterministic ordering, bounded pages
   (`default_limit = 50`, `max_limit = 200`), bounded concurrent connections
@@ -226,11 +232,14 @@ RTSP camera or video file
   `pharus_api_*` Prometheus series (request/route/status counters, active
   connections, connection rejections, query/internal errors, and duration
   summary) exposed only by the existing `/metrics` endpoint when enabled.
-  There are no mutation endpoints and no sidecar serving; the API has no TLS or
-  auth, so keep the default loopback bind or front it with a trusted proxy. The
-  API and image serving are off by default and do not change media pipelines
-  or camera supervision. See [ADR 0012](docs/adr/0012-http-query-api.md) and
-  [ADR 0013](docs/adr/0013-api-images-metrics-cursors.md).
+  There are no mutation endpoints and no sidecar serving; the API has no
+  built-in TLS or auth, so keep the default loopback bind or follow the
+  trusted reverse-proxy/TLS/auth deployment guide. The API and image serving
+  are off by default and do not change media pipelines or camera supervision.
+  See [ADR 0012](docs/adr/0012-http-query-api.md),
+  [ADR 0013](docs/adr/0013-api-images-metrics-cursors.md),
+  [ADR 0015](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md), and
+  [docs/deployment.md](docs/deployment.md).
 - Optional embedded web UI: set `api.serve_ui = true` (default `false`,
   requires `api.enabled = true` and the SQLite index) to serve a read-only
   Preact + TypeScript + Vite app from the existing API listener at `/ui`
@@ -241,12 +250,14 @@ RTSP camera or video file
   the Bounding-Box Beacon mark, `/health` status/version/totals, and a
   persisted light/dark theme using system fonts and inline SVG icons. It has a
   frames browser with camera/label/UTC time presets or custom UTC inputs,
-  cursor `next_cursor` Load more pagination and Back to newest (filters and
-  cursor kept in the hash URL), responsive cards with camera/RAW badges and
-  skeleton/empty/error/image-unavailable states; frame detail with a 68/32
-  split, annotated/raw toggle, metadata, compact detections table, class-dot
-  and class-colored client-side normalized-box overlay with label+score chips,
-  and Previous/Next plus `[`/`]` navigation in the loaded result set; and a
+  newest/oldest sorting, honest filtered totals, cursor `next_cursor` Load more
+  pagination and Back to newest (filters/sort/cursor kept in the hash URL),
+  responsive cards with camera/RAW badges and skeleton/empty/error/
+  image-unavailable states; frame detail with a 68/32 split, annotated/raw
+  toggle, metadata, compact detections table, class-dot and class-colored
+  client-side normalized-box overlay with label+score chips, and
+  Previous/Next plus `[`/`]` navigation in the loaded result set with
+  deep-link result-set reconstruction via `/frames/{id}/neighbors`; and a
   latest saved-frame view explicitly labeled as the newest saved frame, not
   live video (off/2/5/10 s auto-refresh, manual refresh, hidden-tab pause, no
   overlapping requests, last-good-frame on transient errors). Latest polls
@@ -259,10 +270,11 @@ RTSP camera or video file
   (`default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'`),
   and `X-Content-Type-Options: nosniff`. There are no external CDN, fonts, or
   assets, no sidecar/arbitrary-file exposure, no live streaming/WebRTC, and no
-  TLS/auth; keep the loopback default or use a trusted authenticated proxy.
-  Native GStreamer WebRTC live viewing is a deferred future direction (roadmap
-  F6), preferred over external restreamers such as go2rtc. See
-  [ADR 0014](docs/adr/0014-web-ui.md).
+  built-in TLS/auth; keep the loopback default or use a trusted authenticated
+  proxy. Native GStreamer WebRTC live viewing is a deferred future direction
+  (roadmap F6), preferred over external restreamers such as go2rtc. See
+  [ADR 0014](docs/adr/0014-web-ui.md) and
+  [ADR 0015](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 
 ## Layout
 
@@ -351,6 +363,8 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0012: Read-Only HTTP Query API](docs/adr/0012-http-query-api.md)
 - [ADR 0013: API Image Serving, API Metrics, and Cursor Pagination](docs/adr/0013-api-images-metrics-cursors.md)
 - [ADR 0014: Embedded Read-Only Web UI](docs/adr/0014-web-ui.md)
+- [ADR 0015: API/UI Follow-ups, Range Responses, and the Reverse-Proxy Boundary](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md)
+- [Deployment Behind a Trusted Reverse Proxy](docs/deployment.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -426,16 +440,21 @@ Package names and versions are in the [setup guide](docs/setup.md).
   arbitrary files, or mutations, and does not backfill sidecars. Image serving
   validates camera IDs and managed filenames as single safe path components and
   canonicalizes files under `output.root` (rejecting traversal, symlinks,
-  sidecars, and non-regular files); pruned/stale rows return JSON 404s. The API
-  has no TLS, authentication, CORS, keep-alive, compression, range requests, or
+  sidecars, and non-regular files); pruned/stale rows return JSON 404s. Image/
+  raw routes support single byte-range requests (`206`/`416`/`400
+  invalid_range`) and send `Accept-Ranges` plus nosniff. The API has no
+  built-in TLS, authentication, CORS, keep-alive, compression, or generated
   thumbnails and binds loopback by default. `/frames` supports bounded offset
-  pages (`offset <= 1000000`) and opaque versioned cursor keyset pages
-  (`next_cursor`, filters must be reused), with no total count or sorting
-  selection. API metrics are in-memory fixed-label `pharus_api_*` series on
-  `/metrics` and reset on daemon restart. Each request opens a read-only SQLite
+  pages (`offset <= 1000000`), opaque versioned cursor keyset pages
+  (`next_cursor`, filters and sort must be reused), newest/oldest sorting, and
+  opt-in honest filtered totals (`include_total=true`); `/frames/{id}/neighbors`
+  reconstructs detail context. API metrics are in-memory fixed-label
+  `pharus_api_*` series on `/metrics` (including additive `206`/`416` status
+  labels) and reset on daemon restart. Each request opens a read-only SQLite
   connection in a bounded worker; `/health` counts rows with `COUNT(*)`. See
-  [ADR 0012](docs/adr/0012-http-query-api.md) and
-  [ADR 0013](docs/adr/0013-api-images-metrics-cursors.md).
+  [ADR 0012](docs/adr/0012-http-query-api.md),
+  [ADR 0013](docs/adr/0013-api-images-metrics-cursors.md), and
+  [ADR 0015](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 - The web UI is opt-in, read-only, and static: `api.serve_ui = true` (default
   false, requires `api.enabled = true` and the index) serves embedded assets
   only under `/ui` on the existing API listener; `/cameras` and `/labels` are
@@ -446,11 +465,12 @@ Package names and versions are in the [setup guide](docs/setup.md).
   explicit embedded allowlist with GET-only/no-query checks, same-origin CSP,
   and `X-Content-Type-Options: nosniff`, with no external CDN/fonts/assets and
   no sidecar or arbitrary-file exposure. There are no numbered total pages,
-  thumbnails, range requests, TLS/auth, streaming/WebRTC, server-side UI state,
-  or result-set reconstruction on direct detail deep links; the UI depends on
-  `web/dist` (committed, Node only needed to rebuild). Keep the loopback
-  default or a trusted authenticated proxy. See
-  [ADR 0014](docs/adr/0014-web-ui.md).
+  generated thumbnails, built-in TLS/auth, streaming/WebRTC, or server-side UI
+  state; direct detail deep links reconstruct filtered result-set context via
+  `/frames/{id}/neighbors` and the UI depends on `web/dist` (committed, Node
+  only needed to rebuild). Keep the loopback default or follow the trusted
+  authenticated reverse-proxy guide. See [ADR 0014](docs/adr/0014-web-ui.md)
+  and [ADR 0015](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -484,12 +504,14 @@ Without limits, watch the disk and delete old folders by hand.
    synthetic tensor test for it (roadmap C1/B1; metadata and label filters share
    the decoder).
 3. The SQLite index (E1), read-only HTTP query API (E3) with its opt-in image
-   serving, API Prometheus metrics, and cursor pagination follow-ups, and the
-   embedded read-only web UI (E4: `/ui`, `/cameras`, `/labels`) are implemented
-   without changing the media pipelines. Future application clients (E2 MQTT)
-   can consume the typed event stream and index API; remain mindful of the
-   loopback/no-TLS/no-auth boundary, revisit connection reuse,
-   thumbnails/range requests, or TLS/auth fronting if query volume or public
+   serving, API Prometheus metrics, cursor pagination, filtered totals,
+   sorting, and image range follow-ups, and the embedded read-only web UI
+   (E4: `/ui`, `/cameras`, `/labels`, deep-link result-set context) are
+   implemented without changing the media pipelines. Future application clients
+   (E2 MQTT) can consume the typed event stream and index API; remain mindful
+   of the loopback/no-built-in-TLS/no-auth boundary (use
+   [docs/deployment.md](docs/deployment.md) for a trusted proxy), revisit
+   connection reuse or generated thumbnails/caching if query volume or public
    deployment needs grow, and design any future native GStreamer WebRTC live
    view (roadmap F6) separately rather than adding an external restreamer.
 4. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`

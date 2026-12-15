@@ -1,12 +1,15 @@
 export const DEFAULT_LIMIT = 50;
 export const PAGE_SIZE_OPTIONS = [10, 20, 50, 100, 200];
 
+export type FrameSort = 'newest' | 'oldest';
+
 export interface FrameFilters {
   camera: string;
   label: string;
   fromUnixNs: string;
   toUnixNs: string;
   limit: number;
+  sort: FrameSort;
 }
 
 export const EMPTY_FILTERS: FrameFilters = {
@@ -15,6 +18,7 @@ export const EMPTY_FILTERS: FrameFilters = {
   fromUnixNs: '',
   toUnixNs: '',
   limit: DEFAULT_LIMIT,
+  sort: 'newest',
 };
 
 export interface FramesRouteState {
@@ -33,7 +37,7 @@ export interface LatestRouteState {
 
 export type Route =
   | { name: 'frames'; state: FramesRouteState }
-  | { name: 'frame-detail'; id: number }
+  | { name: 'frame-detail'; id: number; state: FramesRouteState }
   | { name: 'latest'; state: LatestRouteState }
   | { name: 'not-found'; path: string };
 
@@ -55,6 +59,10 @@ function parseLimit(value: string | null): number {
   return limit;
 }
 
+function parseSort(value: string | null): FrameSort {
+  return value === 'oldest' ? 'oldest' : 'newest';
+}
+
 export function parseFramesParams(params: URLSearchParams): FramesRouteState {
   return {
     filters: {
@@ -63,6 +71,7 @@ export function parseFramesParams(params: URLSearchParams): FramesRouteState {
       fromUnixNs: normalizeNsParam(params.get('from_unix_ns')),
       toUnixNs: normalizeNsParam(params.get('to_unix_ns')),
       limit: parseLimit(params.get('limit')),
+      sort: parseSort(params.get('sort')),
     },
     cursor: params.get('cursor') || null,
   };
@@ -97,21 +106,26 @@ export function parseHash(hash: string): Route {
   if (detail) {
     const id = Number(detail[1]);
     if (Number.isSafeInteger(id) && id > 0) {
-      return { name: 'frame-detail', id };
+      return { name: 'frame-detail', id, state: parseFramesParams(params) };
     }
   }
   return { name: 'not-found', path };
 }
 
-export function buildFramesHash(state: FramesRouteState): string {
-  const params = new URLSearchParams();
+function appendFramesParams(params: URLSearchParams, state: FramesRouteState): void {
   const { filters, cursor } = state;
   if (filters.camera) params.set('camera', filters.camera);
   if (filters.label) params.set('label', filters.label);
   if (filters.fromUnixNs) params.set('from_unix_ns', filters.fromUnixNs);
   if (filters.toUnixNs) params.set('to_unix_ns', filters.toUnixNs);
   if (filters.limit !== DEFAULT_LIMIT) params.set('limit', String(filters.limit));
+  if (filters.sort !== 'newest') params.set('sort', filters.sort);
   if (cursor) params.set('cursor', cursor);
+}
+
+export function buildFramesHash(state: FramesRouteState): string {
+  const params = new URLSearchParams();
+  appendFramesParams(params, state);
   const query = params.toString();
   return query ? `#/frames?${query}` : '#/frames';
 }
@@ -124,8 +138,14 @@ export function buildLatestHash(filters: LatestFilters): string {
   return query ? `#/latest?${query}` : '#/latest';
 }
 
-export function buildFrameDetailHash(id: number): string {
-  return `#/frames/${id}`;
+export function buildFrameDetailHash(id: number, state?: FramesRouteState): string {
+  if (!state) {
+    return `#/frames/${id}`;
+  }
+  const params = new URLSearchParams();
+  appendFramesParams(params, state);
+  const query = params.toString();
+  return query ? `#/frames/${id}?${query}` : `#/frames/${id}`;
 }
 
 export function replaceHash(hash: string): void {

@@ -61,6 +61,16 @@ export interface FrameList {
   count: number;
   has_more: boolean;
   next_cursor: string | null;
+  total?: number | null;
+}
+
+export interface FrameNeighbors {
+  id: number;
+  in_result: boolean;
+  position: number | null;
+  total: number;
+  previous: FrameSummary | null;
+  next: FrameSummary | null;
 }
 
 export interface FrameDetail {

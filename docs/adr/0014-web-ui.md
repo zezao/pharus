@@ -99,10 +99,11 @@ Rules:
   server-side route rewriting is needed. Images and raw siblings remain behind
   `api.serve_images = true` and the existing path-safe image routes.
 
-The API remains loopback-default and has no TLS, authentication,
-authorization, CORS, keep-alive, compression, range requests, or sidecar
-serving. Enabling the UI does not add any of those. Keep the listener on
-loopback or front it with a trusted authenticated proxy; filesystem
+The API remains loopback-default and has no built-in TLS, authentication,
+authorization, CORS, keep-alive, compression, or sidecar serving. Enabling the
+UI does not add any of those; single byte-range responses are added separately
+in [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md). Keep the listener
+on loopback or front it with a trusted authenticated proxy; filesystem
 permissions and `output.root` remain part of the image-serving boundary.
 
 ### Minimal helper endpoints
@@ -200,12 +201,17 @@ Negative:
   changes.
 - The UI is not live video, has no WebRTC/streaming, and latest refresh is
   polling of saved index frames (not sensor time or real-time video).
-- Images are full JPEGs with no thumbnails, range requests, or CDN/cache
-  layer; there is still no auth/TLS, keep-alive, or compression. Large result
-  sets rely on cursor paging, and there is no total count or configurable sort.
+- Images are full JPEGs with no generated thumbnails or CDN/cache layer; the
+  image/raw routes gain single byte-range support in
+  [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md), and there is still
+  no built-in auth/TLS, keep-alive, or compression. The frames browser adds
+  `newest`/`oldest` sorting and honest filtered totals via the additive API
+  options.
 - Recent loaded results for Previous/Next detail navigation live in browser
-  memory; a direct deep link to `/ui/#/frames/{id}` shows the frame but cannot
-  reconstruct a result set.
+  memory; a direct deep link to `/ui/#/frames/{id}` reconstructs filtered
+  position and adjacent frames through the additive
+  `/frames/{id}/neighbors` endpoint and context query parameters in
+  [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md).
 - Helper and UI requests are aggregated under the existing `unknown` API route
   metric label to keep the existing fixed metric series unchanged; per-route
   UI/helper metrics can be added separately if needed.
@@ -269,8 +275,11 @@ on `/frames`. There are no mutation endpoints.
   unavailable states; and an end-to-end CPU daemon test serving `/ui`,
   assets, helper endpoints, latest `/frames?limit=1`, images/raw, and clean
   SIGINT shutdown.
-- Remaining limitations: no live video/WebRTC/streaming, no thumbnails or range
-  requests, no TLS/auth or CORS, no keep-alive/compression, no numbered pages
-  or total count, no server-side persistence, and direct detail deep links do
-  not carry a result set. A future live view and reverse-proxy/TLS deployment
-  need separate designs.
+- [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md) adds newest/oldest
+  sorting, honest filtered totals, detail deep-link result-set reconstruction,
+  and single byte-range image/raw responses.
+- Remaining limitations: no live video/WebRTC/streaming, no generated
+  thumbnails/cache, no built-in TLS/auth or CORS, no keep-alive/compression, no
+  numbered pages, and no server-side persistence. A future live view and
+  reverse-proxy/TLS deployment remain separate designs; deployment guidance is
+  in [`docs/deployment.md`](../deployment.md).

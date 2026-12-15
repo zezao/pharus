@@ -481,9 +481,12 @@ curl http://127.0.0.1:8080/health
 curl 'http://127.0.0.1:8080/frames?limit=10'
 curl 'http://127.0.0.1:8080/frames?camera=demo&label=person&limit=20&offset=0'
 curl 'http://127.0.0.1:8080/frames?camera=demo&limit=10&cursor=v1.<opaque-token>'
+curl 'http://127.0.0.1:8080/frames?sort=oldest&include_total=true&limit=20'
 curl 'http://127.0.0.1:8080/frames?from_unix_ns=1700000000000000000&to_unix_ns=1700000001000000000'
 curl http://127.0.0.1:8080/frames/1
+curl 'http://127.0.0.1:8080/frames/1/neighbors?camera=demo&sort=newest'
 curl -o frame.jpg http://127.0.0.1:8080/frames/1/image   # requires serve_images = true
+curl -H 'Range: bytes=0-1023' -o frame.part.jpg http://127.0.0.1:8080/frames/1/image
 curl -o frame_raw.jpg http://127.0.0.1:8080/frames/1/raw # requires serve_images = true
 curl http://127.0.0.1:8080/cameras                       # UI filter helper
 curl http://127.0.0.1:8080/labels                        # UI filter helper
@@ -495,21 +498,32 @@ Endpoints and behavior:
   `{"status":"ok","version":"...","frames":N,"detections":M}` using read-only
   index counts.
 - `GET /frames` returns frame summaries ordered newest first
-  (`timestamp_unix_ns DESC, camera_id ASC, filename ASC`) with fields `id`,
-  `camera_id`, `filename`, `raw_filename`, `timestamp`,
+  (`timestamp_unix_ns DESC, camera_id ASC, filename ASC`) by default with
+  fields `id`, `camera_id`, `filename`, `raw_filename`, `timestamp`,
   `timestamp_unix_ns`, `width`, `height`, and `detection_count`, plus `limit`,
   `offset`, `count`, `has_more`, and nullable `next_cursor` (a string when
   `has_more` is true, otherwise `null`). Optional parameters are `camera`
   (exact), `label` (frames with at least one detection with that exact label),
-  inclusive `from_unix_ns`/`to_unix_ns`, `limit` (`1..=max_limit`), and either
+  inclusive `from_unix_ns`/`to_unix_ns`, `limit` (`1..=max_limit`), either
   `offset` (`0..=1000000`) or an opaque `cursor` (mutually exclusive with
-  `offset`). Cursors are versioned base64url strings (`v1....`) encoding only
-  the keyset position for the fixed ordering; malformed/oversized cursors and
-  supplying both cursor and offset return `400`. Cursor pages tolerate ties and
-  a pruned cursor row; reuse the same filters on every page. Unknown,
-  duplicate, empty, or malformed parameters return `400`.
+  `offset`), `sort=newest|oldest` (default `newest`; `oldest` uses
+  `timestamp_unix_ns ASC, camera_id ASC, filename ASC`), and
+  `include_total=true|false` (default `false`; when true the response adds a
+  `total` filtered count independent of paging). Cursors are versioned base64url
+  strings: `v1....` for the default newest ordering and `v2....` for oldest;
+  malformed/oversized/mismatched-sort cursors and supplying both cursor and
+  offset return `400`. Cursor pages tolerate ties and a pruned cursor row; reuse
+  the same filters and sort on every page. Unknown, duplicate, empty, or
+  malformed parameters return `400`.
 - `GET /frames/{id}` returns one frame with its `detections` array (label,
   class_id, score, `box`, `normalized_box`), or `404` if missing.
+- `GET /frames/{id}/neighbors` reconstructs detail context using optional
+  `camera`, `label`, `from_unix_ns`, `to_unix_ns`, and `sort` parameters and
+  returns `{id, in_result, position, total, previous, next}` where
+  `previous`/`next` are adjacent frame summaries in the filtered ordering and
+  `position` is one-based (or `null` when the frame is excluded by filters).
+  Paging parameters and unknown query values return `400`; missing ids return
+  `404`.
 - `GET /cameras` returns `{"cameras":[{camera_id, frame_count,
   latest_timestamp, latest_timestamp_unix_ns}, ...]}` ordered by camera ID;
   `GET /labels` returns distinct indexed `{"labels":[...]}` ordered
@@ -523,15 +537,21 @@ Endpoints and behavior:
   SQLite row and validated as safe single path components matching managed
   frame/raw names, then canonicalized under `output.root` with symlink,
   traversal, sidecar, arbitrary-file, and non-regular-file rejection. Success
-  uses `Content-Type: image/jpeg`, `Content-Length`, and `Connection: close`,
-  streaming in bounded 64 KiB chunks with request-timeout and shutdown checks.
-  Missing, pruned, stale, or unsafe rows/files return clear JSON `404` errors.
-  An unusable `output.root` fails startup when image serving is enabled.
+  uses `Content-Type: image/jpeg`, `Content-Length`, `Accept-Ranges: bytes`,
+  `X-Content-Type-Options: nosniff`, and `Connection: close`, streaming in
+  bounded 64 KiB chunks with request-timeout and shutdown checks. A single
+  `Range: bytes=...` header returns `206 Partial Content` with `Content-Range`;
+  unsatisfiable ranges return `416` with `Content-Range: bytes */total` and
+  `range_not_satisfiable`, while malformed/duplicate/multi-range headers return
+  `400 invalid_range`. Missing, pruned, stale, or unsafe rows/files return
+  clear JSON `404` errors. An unusable `output.root` fails startup when image
+  serving is enabled.
 - All JSON responses use `Content-Type: application/json; charset=utf-8`.
   Errors use `{"error":{"code":"...","message":"..."}}`: `400` for malformed
-  requests, invalid queries, or invalid ids; `404` for unknown routes/frames;
-  `405` with `Allow: GET` for non-GET methods; `408` for request timeouts;
-  `431` for oversized headers; and `500` for internal query failures.
+  requests, invalid queries/ids, or invalid ranges; `404` for unknown
+  routes/frames; `405` with `Allow: GET` for non-GET methods; `408` for request
+  timeouts; `416` for unsatisfiable image ranges; `431` for oversized headers;
+  and `500` for internal query failures.
 - API workers open separate read-only SQLite connections with a five-second
   busy timeout and `PRAGMA query_only = ON`, so queries work concurrently with
   the E1 WAL writer and cannot modify the index. Queries are parameterized and
@@ -545,16 +565,18 @@ Endpoints and behavior:
 
 The API is read-only: there are no mutation endpoints and no sidecar parsing or
 backfill. Image serving is opt-in and exposes only indexed managed JPEGs on
-disk. It has no TLS, authentication, authorization, CORS, keep-alive,
-compression, range requests, or thumbnails; the default bind is loopback, so
-keep it local or place it behind a trusted authenticated proxy before exposing
-it, and remember that filesystem permissions plus `output.root` are part of the
-security boundary. API counters are in-memory and reset on daemon restart. The
-existing fixed-label `pharus_api_*` series are unchanged; helper/UI requests use
-the existing `unknown` route label. See
-[ADR 0012](adr/0012-http-query-api.md) and
-[ADR 0013](adr/0013-api-images-metrics-cursors.md) for the schemas, security
-limits, and tradeoffs.
+disk. It has no built-in TLS, authentication, authorization, CORS, keep-alive,
+compression, or generated thumbnails; the default bind is loopback, so keep it
+local or place it behind a trusted authenticated TLS reverse proxy as
+documented in [`docs/deployment.md`](deployment.md), and remember that
+filesystem permissions plus `output.root` are part of the security boundary.
+API counters are in-memory and reset on daemon restart. Existing fixed-label
+`pharus_api_*` series remain; additive `206`/`416` status labels cover ranges,
+and helper/UI requests use the existing `unknown` route label. See
+[ADR 0012](adr/0012-http-query-api.md),
+[ADR 0013](adr/0013-api-images-metrics-cursors.md), and
+[ADR 0015](adr/0015-api-ui-follow-ups-and-proxy-boundary.md) for the schemas,
+security limits, and tradeoffs.
 
 ### Optional embedded web UI
 
@@ -589,18 +611,21 @@ The UI is a Preact + TypeScript + Vite static bundle committed under
   `/health` status badge/version and frame/detection totals, and persisted
   light/dark themes via CSS custom properties and system fonts;
 - a frames browser filtering by camera, label, segmented UTC presets or custom
-  from/to UTC inputs (`YYYY-MM-DD HH:MM:SS UTC` or `YYYY-MM-DDTHH:MM:SS`), and
-  page size; responsive newest-first cards with annotated images when
-  available, camera and RAW badges, UTC timestamp, filename, and detection
-  count; cursor `next_cursor` Load more pagination with Back to newest (no
-  numbered total pages); filters and cursor state preserved in the hash URL;
-  loading skeleton, empty, error/retry, and image-unavailable states;
+  from/to UTC inputs (`YYYY-MM-DD HH:MM:SS UTC` or `YYYY-MM-DDTHH:MM:SS`),
+  newest/oldest sorting, and page size, with honest filtered totals; responsive
+  cards with annotated images when available, camera and RAW badges, UTC
+  timestamp, filename, and detection count; cursor `next_cursor` Load more
+  pagination with Back to newest (no numbered total pages); filters, sort, and
+  cursor state preserved in the hash URL; loading skeleton, empty, error/retry,
+  and image-unavailable states;
 - frame detail with a 68/32 split, annotated/raw toggle (Raw disabled with a
   note when no raw sibling exists), metadata, compact detections table (label
   with class dot/class ID, score, pixel box, normalized box), client-side SVG
   box overlay using `normalized_box` with class colors and label+score chips,
-  and Previous/Next plus `[`/`]` keyboard navigation within the loaded result
-  set;
+  and Previous/Next plus `[`/`]` keyboard navigation. Detail hashes carry the
+  filter/sort context, and direct `#/frames/{id}` deep links reconstruct
+  position and adjacent frames through `/frames/{id}/neighbors` (showing an
+  explicit not-in-result state when filters exclude the frame);
 - a latest saved-frame view explicitly labeled as the newest saved detection
   frame, **not live video**, with segmented off/2/5/10 second auto-refresh
   polling `/frames?limit=1` (optional camera/label filters), manual refresh,
@@ -625,14 +650,17 @@ serving show an explicit placeholder, and sidecars/arbitrary files are never
 served.
 
 Limits: the UI has no live video, WebRTC, HLS, or streaming endpoints; latest
-refresh polls saved index frames. It has no TLS or authentication, no CORS,
-no keep-alive/compression, no thumbnails/range requests, no numbered total
-pages, no server-side persisted UI state, and direct detail deep links do not
-reconstruct the previous result set. Keep the loopback default or place it
-behind a trusted authenticated proxy. Native GStreamer WebRTC live viewing is
-a deferred roadmap F6 direction (preferred over external restreamers such as
-go2rtc), not part of E4. Rebuild the committed bundle with `npm --prefix web ci && npm --prefix web run build` after changing `web/`. See
-[ADR 0014](adr/0014-web-ui.md).
+refresh polls saved index frames. It has no built-in TLS or authentication, no
+CORS, no keep-alive/compression, no generated thumbnails, no numbered total
+pages, and no server-side persisted UI state. Image/raw routes support single
+byte-range requests, and detail deep links reconstruct filtered result-set
+context. Keep the loopback default or place it behind a trusted authenticated
+TLS reverse proxy as documented in [`docs/deployment.md`](deployment.md).
+Native GStreamer WebRTC live viewing is a deferred roadmap F6 direction
+(preferred over external restreamers such as go2rtc), not part of E4. Rebuild
+the committed bundle with `npm --prefix web ci && npm --prefix web run build`
+after changing `web/`. See [ADR 0014](adr/0014-web-ui.md) and
+[ADR 0015](adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 
 ## 8. Verification
 
@@ -743,16 +771,21 @@ Coral tests stay disabled in CI.
   plus offset together or malformed/oversized cursors return `invalid_query`.
   Image routes return `404` unless `api.serve_images = true`; when enabled,
   missing/pruned/unsafe/symlinked/sidecar paths return JSON `404`, and a
-  missing/non-directory `output.root` fails startup. There is no TLS/auth and
-  no mutation endpoint; keep it on loopback or behind a trusted proxy. See
-  [ADR 0012](adr/0012-http-query-api.md) and
-  [ADR 0013](adr/0013-api-images-metrics-cursors.md).
+  missing/non-directory `output.root` fails startup. Image ranges return
+  `206`/`416`, and sorted/total queries use `sort`/`include_total`. There is no
+  built-in TLS/auth and no mutation endpoint; keep it on loopback or behind a
+  trusted TLS/auth proxy ([`docs/deployment.md`](deployment.md)). See
+  [ADR 0012](adr/0012-http-query-api.md),
+  [ADR 0013](adr/0013-api-images-metrics-cursors.md), and
+  [ADR 0015](adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 - **The web UI at `/ui` returns 404 or shows unavailable images.** The UI is
   off unless `api.serve_ui = true` and requires `api.enabled = true` with
   `index.enabled = true`. Images and the annotated/raw toggle require
   `api.serve_images = true`; stale/pruned files or missing raw siblings show
   the image-unavailable placeholder. There is no live video, WebRTC, HLS, or
-  streaming, no external CDN/fonts/assets, and no TLS/auth; keep loopback or a
-  trusted authenticated proxy. If `web/` source changed, rebuild the committed
-  `web/dist` with `npm --prefix web ci && npm --prefix web run build`. See
-  [ADR 0014](adr/0014-web-ui.md).
+  streaming, no external CDN/fonts/assets, and no built-in TLS/auth; keep
+  loopback or a trusted authenticated TLS proxy
+  ([`docs/deployment.md`](deployment.md)). If `web/` source changed, rebuild
+  the committed `web/dist` with `npm --prefix web ci && npm --prefix web run
+  build`. See [ADR 0014](adr/0014-web-ui.md) and
+  [ADR 0015](adr/0015-api-ui-follow-ups-and-proxy-boundary.md).

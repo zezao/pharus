@@ -17,6 +17,7 @@ import {
   PAGE_SIZE_OPTIONS,
   replaceHash,
   type FrameFilters,
+  type FrameSort,
   type FramesRouteState,
 } from './url';
 
@@ -27,7 +28,6 @@ interface FramesBrowserProps {
   optionsError: string | null;
   onNavigate: (hash: string) => void;
   onResultFrames: (frames: FrameSummary[]) => void;
-  onHashPersisted: (hash: string) => void;
 }
 
 type TimePresetSelection = TimePreset | 'custom';
@@ -39,6 +39,7 @@ interface FilterDraft {
   fromInput: string;
   toInput: string;
   limit: number;
+  sort: FrameSort;
 }
 
 const TIME_PRESETS: { value: TimePreset; label: string }[] = [
@@ -58,6 +59,7 @@ function draftFromFilters(filters: FrameFilters): FilterDraft {
     fromInput: nsToUtcInput(filters.fromUnixNs),
     toInput: nsToUtcInput(filters.toUnixNs),
     limit: filters.limit,
+    sort: filters.sort,
   };
 }
 
@@ -111,9 +113,11 @@ function EmptyIcon() {
 
 function FrameCard({
   frame,
+  detailHash,
   onImageError,
 }: {
   frame: FrameSummary;
+  detailHash: string;
   onImageError: (id: number) => void;
 }) {
   const detLabel = `${frame.detection_count} ${
@@ -122,7 +126,7 @@ function FrameCard({
   return (
     <a
       className="frame-card"
-      href={buildFrameDetailHash(frame.id)}
+      href={detailHash}
       aria-label={`Open frame ${frame.id} from ${frame.camera_id}`}
     >
       <div className="frame-thumb">
@@ -180,7 +184,6 @@ export function FramesBrowser({
   optionsError,
   onNavigate,
   onResultFrames,
-  onHashPersisted,
 }: FramesBrowserProps) {
   const { filters, cursor } = state;
   const [draft, setDraft] = useState<FilterDraft>(() => draftFromFilters(filters));
@@ -188,6 +191,7 @@ export function FramesBrowser({
   const [frames, setFrames] = useState<FrameSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
   const [loadedCursor, setLoadedCursor] = useState<string | null>(cursor);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -206,6 +210,7 @@ export function FramesBrowser({
     filters.fromUnixNs,
     filters.toUnixNs,
     filters.limit,
+    filters.sort,
   ]);
 
   useEffect(() => {
@@ -220,6 +225,7 @@ export function FramesBrowser({
     setFailedImages(new Set());
     setHasMore(false);
     setNextCursor(null);
+    setTotal(null);
     setLoadedCursor(cursor);
     onResultFrames([]);
     fetchFrames(
@@ -229,6 +235,7 @@ export function FramesBrowser({
         fromUnixNs: filters.fromUnixNs,
         toUnixNs: filters.toUnixNs,
         limit: filters.limit,
+        sort: filters.sort,
       },
       cursor,
       controller.signal,
@@ -240,6 +247,7 @@ export function FramesBrowser({
         setFrames(page.frames);
         setHasMore(page.has_more);
         setNextCursor(page.next_cursor);
+        setTotal(typeof page.total === 'number' ? page.total : null);
         setLoading(false);
         onResultFrames(page.frames);
       })
@@ -262,6 +270,7 @@ export function FramesBrowser({
     filters.fromUnixNs,
     filters.toUnixNs,
     filters.limit,
+    filters.sort,
     cursor,
     retryNonce,
     onResultFrames,
@@ -318,6 +327,7 @@ export function FramesBrowser({
       fromUnixNs,
       toUnixNs,
       limit: draft.limit,
+      sort: draft.sort,
     };
     const hash = buildFramesHash({ filters: nextFilters, cursor: null });
     onResultFrames([]);
@@ -364,10 +374,12 @@ export function FramesBrowser({
       onResultFrames(merged);
       setHasMore(page.has_more);
       setNextCursor(page.next_cursor);
+      if (typeof page.total === 'number') {
+        setTotal(page.total);
+      }
       setLoadedCursor(cursorToUse);
       const hash = buildFramesHash({ filters: filtersToUse, cursor: cursorToUse });
       replaceHash(hash);
-      onHashPersisted(hash);
     } catch (requestError: unknown) {
       if (controller.signal.aborted || requestId !== requestRef.current) {
         return;
@@ -384,9 +396,11 @@ export function FramesBrowser({
   }
 
   const hasLoadedCursor = Boolean(loadedCursor);
-  const loadedSummary = `Showing ${frames.length} loaded ${
-    frames.length === 1 ? 'frame' : 'frames'
-  }`;
+  const loadedSummary =
+    total !== null
+      ? `Showing ${frames.length} of ${total} matching ${total === 1 ? 'frame' : 'frames'}`
+      : `Showing ${frames.length} loaded ${frames.length === 1 ? 'frame' : 'frames'}`;
+  const detailState: FramesRouteState = { filters, cursor: loadedCursor };
 
   return (
     <>
@@ -394,7 +408,10 @@ export function FramesBrowser({
         <div className="container title-strip-inner">
           <div className="title-group">
             <h1>Frames</h1>
-            <p>Saved detection frames from the SQLite index, newest first.</p>
+            <p>
+              Saved detection frames from the SQLite index,{' '}
+              {filters.sort === 'oldest' ? 'oldest first' : 'newest first'}.
+            </p>
           </div>
         </div>
       </div>
@@ -446,6 +463,25 @@ export function FramesBrowser({
                     {label}
                   </option>
                 ))}
+              </select>
+            </div>
+            <div className="field-group">
+              <label htmlFor="filter-sort" className="field-label">
+                Sort
+              </label>
+              <select
+                id="filter-sort"
+                className="field-select"
+                value={draft.sort}
+                onChange={(event) =>
+                  setDraft((current) => ({
+                    ...current,
+                    sort: (event.currentTarget as HTMLSelectElement).value as FrameSort,
+                  }))
+                }
+              >
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
               </select>
             </div>
             <div className="seg-group" role="group" aria-label="UTC time presets">
@@ -596,7 +632,12 @@ export function FramesBrowser({
             ) : null}
             <section className="frames-grid" aria-label="Saved detection frames">
               {frames.map((frame) => (
-                <FrameCard key={frame.id} frame={frame} onImageError={markImageFailed} />
+                <FrameCard
+                  key={frame.id}
+                  frame={frame}
+                  detailHash={buildFrameDetailHash(frame.id, detailState)}
+                  onImageError={markImageFailed}
+                />
               ))}
             </section>
             <footer className="pagination-footer">

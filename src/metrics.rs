@@ -19,7 +19,7 @@ const WORKER_IO_TIMEOUT: Duration = Duration::from_millis(100);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const API_ROUTE_COUNT: usize = 6;
-const API_STATUS_COUNT: usize = 7;
+const API_STATUS_COUNT: usize = 9;
 const API_METRIC_SLOTS: usize = API_ROUTE_COUNT * API_STATUS_COUNT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +68,12 @@ impl ApiRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiStatus {
     Ok,
+    PartialContent,
     BadRequest,
     NotFound,
     MethodNotAllowed,
     RequestTimeout,
+    RangeNotSatisfiable,
     RequestTooLarge,
     InternalError,
 }
@@ -79,10 +81,12 @@ pub enum ApiStatus {
 impl ApiStatus {
     pub const ALL: [ApiStatus; API_STATUS_COUNT] = [
         ApiStatus::Ok,
+        ApiStatus::PartialContent,
         ApiStatus::BadRequest,
         ApiStatus::NotFound,
         ApiStatus::MethodNotAllowed,
         ApiStatus::RequestTimeout,
+        ApiStatus::RangeNotSatisfiable,
         ApiStatus::RequestTooLarge,
         ApiStatus::InternalError,
     ];
@@ -90,10 +94,12 @@ impl ApiStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             ApiStatus::Ok => "200",
+            ApiStatus::PartialContent => "206",
             ApiStatus::BadRequest => "400",
             ApiStatus::NotFound => "404",
             ApiStatus::MethodNotAllowed => "405",
             ApiStatus::RequestTimeout => "408",
+            ApiStatus::RangeNotSatisfiable => "416",
             ApiStatus::RequestTooLarge => "431",
             ApiStatus::InternalError => "500",
         }
@@ -102,10 +108,12 @@ impl ApiStatus {
     pub fn from_http_status(status: &str) -> Self {
         match status.split_whitespace().next() {
             Some("200") => ApiStatus::Ok,
+            Some("206") => ApiStatus::PartialContent,
             Some("400") => ApiStatus::BadRequest,
             Some("404") => ApiStatus::NotFound,
             Some("405") => ApiStatus::MethodNotAllowed,
             Some("408") => ApiStatus::RequestTimeout,
+            Some("416") => ApiStatus::RangeNotSatisfiable,
             Some("431") => ApiStatus::RequestTooLarge,
             _ => ApiStatus::InternalError,
         }
@@ -114,12 +122,14 @@ impl ApiStatus {
     fn index(self) -> usize {
         match self {
             ApiStatus::Ok => 0,
-            ApiStatus::BadRequest => 1,
-            ApiStatus::NotFound => 2,
-            ApiStatus::MethodNotAllowed => 3,
-            ApiStatus::RequestTimeout => 4,
-            ApiStatus::RequestTooLarge => 5,
-            ApiStatus::InternalError => 6,
+            ApiStatus::PartialContent => 1,
+            ApiStatus::BadRequest => 2,
+            ApiStatus::NotFound => 3,
+            ApiStatus::MethodNotAllowed => 4,
+            ApiStatus::RequestTimeout => 5,
+            ApiStatus::RangeNotSatisfiable => 6,
+            ApiStatus::RequestTooLarge => 7,
+            ApiStatus::InternalError => 8,
         }
     }
 }
@@ -185,7 +195,7 @@ impl ApiMetrics {
         let slot = route.index() * API_STATUS_COUNT + status.index();
         self.inner.requests[slot].fetch_add(1, Ordering::Relaxed);
         match error_code {
-            Some("invalid_query" | "invalid_id") => {
+            Some("invalid_query" | "invalid_id" | "invalid_range") => {
                 self.inner.query_errors.fetch_add(1, Ordering::Relaxed);
             }
             Some("internal_error") => {

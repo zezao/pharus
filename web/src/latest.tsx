@@ -7,6 +7,7 @@ import type { CameraSummary, FrameDetail, FrameSummary } from './types';
 import {
   buildFrameDetailHash,
   buildLatestHash,
+  EMPTY_FILTERS,
   type LatestRouteState,
 } from './url';
 
@@ -567,7 +568,17 @@ export function LatestView({
             </div>
 
             <div className="inspector-footer">
-              <a href={buildFrameDetailHash(frame.id)} className="btn btn-secondary btn-block">
+              <a
+                href={buildFrameDetailHash(frame.id, {
+                  filters: {
+                    ...EMPTY_FILTERS,
+                    camera: filters.camera,
+                    label: filters.label,
+                  },
+                  cursor: null,
+                })}
+                className="btn btn-secondary btn-block"
+              >
                 <span>Open in Frame Detail</span>
                 <ArrowRightIcon />
               </a>

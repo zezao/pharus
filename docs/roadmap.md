@@ -15,8 +15,9 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 3. Observability: structured metadata (B1), Rust detection decoding (C1),
    label filters (A4), raw frames (A6), per-camera statistics (B2), typed
    events (B3), the Prometheus metrics endpoint (B4), the SQLite index (E1),
-   the read-only HTTP query API (E3) with image serving, API metrics, and
-   cursor pagination, and the embedded read-only web UI (E4) are done.
+   the read-only HTTP query API (E3) with image serving, API metrics, cursor
+   pagination, filtered totals, sorting, and image range requests, and the
+   embedded read-only web UI (E4) with deep-link result-set context are done.
 4. Recording (D1) and the remaining detection/application features (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -67,8 +68,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 |---|---|---|---|
 | E1 | SQLite index of detections and files | **Done, optional:** `[index] enabled = false` by default, `path = "pharus-index.sqlite3"` | `src/index.rs` consumes `FrameSaved`/`FramePruned` events from the typed stream through a second bounded non-blocking queue into a dedicated `rusqlite` writer thread. Stores frames (camera, filename, optional raw sibling, UTC time, dimensions) and per-detection label/class/score/boxes; idempotent duplicates, persists across restarts, prunes rows with caps/retention, and works without metadata sidecars. Requires a supported Rust decoder mode and fails startup clearly on path/schema errors. See [ADR 0011](adr/0011-sqlite-index.md) |
 | E2 | MQTT | Needs B3 | A consumer of the event stream |
-| E3 | HTTP API | **Done, optional:** `[api] enabled = false` by default, requires `index.enabled = true`, loopback `bind = "127.0.0.1:8080"`, bounded `max_connections = 16`, `request_timeout_ms = 2000`, `default_limit = 50`, `max_limit = 200`, `serve_images = false` | Dependency-free `std::net` JSON server in `src/api.rs`: `GET /health`, `GET /frames` with camera/label/time-range filters and bounded limit/offset or opaque keyset cursor pagination (`next_cursor`), `GET /frames/{id}` with detections, and opt-in path-safe `GET /frames/{id}/image` and `/raw` JPEG streaming validated/canonicalized under `output.root`. Read-only SQLite connections with busy timeout and WAL readers, parameterized queries, deterministic newest-first ordering, bounded workers/timeouts, strict method/route/query handling, JSON errors, and additive `pharus_api_*` Prometheus metrics; no mutation endpoints, TLS, or auth. See [ADR 0012](adr/0012-http-query-api.md) and [ADR 0013](adr/0013-api-images-metrics-cursors.md) |
-| E4 | Web UI | **Done, optional:** `[api] serve_ui = false` by default, requires `api.enabled = true` (and the index), uses the existing API listener under `/ui` | Embedded Preact + TypeScript + Vite read-only app (`web/`, committed fixed-name `web/dist` embedded via `include_bytes!` in `src/ui.rs`): app shell/health/theme, frames browser with camera/label/UTC time presets+custom filters, cursor pagination (`next_cursor` Load more, URL state), frame detail with annotated/raw toggle when enabled, detections table, client-side normalized-box SVG overlay and result-set Previous/Next, latest saved-frame view (not live video) with off/2/5/10s polling, hidden pause, no overlap, and last-good-frame error handling; additive `GET /cameras` and `GET /labels` helpers; same-origin CSP/nosniff, explicit asset allowlist, no filesystem reads or external assets. See [ADR 0014](adr/0014-web-ui.md) |
+| E3 | HTTP API | **Done, optional:** `[api] enabled = false` by default, requires `index.enabled = true`, loopback `bind = "127.0.0.1:8080"`, bounded `max_connections = 16`, `request_timeout_ms = 2000`, `default_limit = 50`, `max_limit = 200`, `serve_images = false` | Dependency-free `std::net` JSON server in `src/api.rs`: `GET /health`, `GET /frames` with camera/label/time-range filters, newest/oldest sorting, opt-in honest filtered totals (`include_total=true`), and bounded limit/offset or opaque keyset cursor pagination (`next_cursor`), `GET /frames/{id}` with detections, `GET /frames/{id}/neighbors` context reconstruction, and opt-in path-safe `GET /frames/{id}/image` and `/raw` JPEG streaming with single byte-range support validated/canonicalized under `output.root`. Read-only SQLite connections with busy timeout and WAL readers, parameterized queries, deterministic ordering, bounded workers/timeouts, strict method/route/query handling, JSON errors, and additive `pharus_api_*` Prometheus metrics; no mutation endpoints, built-in TLS, or auth. See [ADR 0012](adr/0012-http-query-api.md), [ADR 0013](adr/0013-api-images-metrics-cursors.md), and [ADR 0015](adr/0015-api-ui-follow-ups-and-proxy-boundary.md) |
+| E4 | Web UI | **Done, optional:** `[api] serve_ui = false` by default, requires `api.enabled = true` (and the index), uses the existing API listener under `/ui` | Embedded Preact + TypeScript + Vite read-only app (`web/`, committed fixed-name `web/dist` embedded via `include_bytes!` in `src/ui.rs`): app shell/health/theme, frames browser with camera/label/UTC time presets+custom filters, newest/oldest sort, honest filtered totals, cursor pagination (`next_cursor` Load more, URL state), frame detail with annotated/raw toggle when enabled, detections table, client-side normalized-box SVG overlay and result-set Previous/Next with deep-link context reconstruction, latest saved-frame view (not live video) with off/2/5/10s polling, hidden pause, no overlap, and last-good-frame error handling; additive `GET /cameras` and `GET /labels` helpers; same-origin CSP/nosniff, explicit asset allowlist, no filesystem reads or external assets. See [ADR 0014](adr/0014-web-ui.md) and [ADR 0015](adr/0015-api-ui-follow-ups-and-proxy-boundary.md) |
 | E5 | Home Assistant integration | Needs E2 | MQTT discovery |
 
 E3 follow-ups completed in [ADR 0013](adr/0013-api-images-metrics-cursors.md):
@@ -81,14 +82,18 @@ under `/ui` (`api.serve_ui = false` by default, requires the API and index),
 `/cameras` and `/labels` read-only helper endpoints, hash deep links, filters
 and cursor state in the URL, frame detail with raw toggle and client-side
 box overlay, and latest saved-frame polling explicitly labeled as not live
-video. The API and UI remain read-only, loopback-default, and require the E1
-index (no sidecar backfill). Remaining work for E4/public deployment:
-thumbnail or range-request serving if needed, TLS/auth or a documented trusted
-reverse-proxy boundary, connection reuse/pooling for higher query volume,
-and configurable sorting or total-count queries if a UI requires them; there
-are no numbered pages, no server-side persisted UI state, and direct detail
-deep links do not reconstruct a result set. Mutation endpoints and streaming
-media remain out of scope. Future live viewing is F6: prefer native GStreamer
+video. The UI/API follow-ups in
+[ADR 0015](adr/0015-api-ui-follow-ups-and-proxy-boundary.md) add opt-in honest
+filtered totals (`include_total=true`), newest/oldest sorting with a versioned
+cursor, single byte-range responses for image/raw, `/frames/{id}/neighbors` for
+frame-detail deep-link result-set reconstruction, and the trusted reverse-proxy
+TLS/auth boundary documented in
+[`docs/deployment.md`](deployment.md). The API and UI remain read-only,
+loopback-default, and require the E1 index (no sidecar backfill). Remaining
+limits: generated thumbnails/cache, connection reuse/pooling for higher query
+volume, built-in TLS/auth (use the documented proxy boundary), numbered pages,
+and server-side persisted UI state. Mutation endpoints and streaming media
+remain out of scope. Future live viewing is F6: prefer native GStreamer
 WebRTC components over external restreamers such as go2rtc or MediaMTX, and
 design signalling/auth/TLS separately; E4 implements no live video, WebRTC,
 HLS, or streaming endpoints.

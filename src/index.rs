@@ -70,11 +70,19 @@ pub struct IndexedFrame {
     pub detections: Vec<Detection>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameSort {
+    #[default]
+    Newest,
+    Oldest,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameCursor {
     pub timestamp_unix_ns: u64,
     pub camera_id: String,
     pub filename: String,
+    pub sort: FrameSort,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +94,27 @@ pub struct FrameQuery {
     pub limit: usize,
     pub offset: u64,
     pub cursor: Option<FrameCursor>,
+    pub sort: FrameSort,
+    pub include_total: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameContextQuery {
+    pub camera_id: Option<String>,
+    pub label: Option<String>,
+    pub from_unix_ns: Option<u64>,
+    pub to_unix_ns: Option<u64>,
+    pub sort: FrameSort,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FrameContext {
+    pub id: i64,
+    pub in_result: bool,
+    pub position: Option<u64>,
+    pub total: u64,
+    pub previous: Option<FrameSummary>,
+    pub next: Option<FrameSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +141,7 @@ pub struct FrameSummary {
 pub struct FramePage {
     pub frames: Vec<FrameSummary>,
     pub has_more: bool,
+    pub total: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -133,6 +163,154 @@ pub struct FrameDetail {
     pub width: u32,
     pub height: u32,
     pub detections: Vec<Detection>,
+}
+
+const FRAME_SUMMARY_SELECT: &str =
+    "SELECT f.id, f.camera_id, f.filename, f.raw_filename, f.timestamp, \
+     f.timestamp_unix_ns, f.width, f.height, \
+     (SELECT COUNT(*) FROM detections d WHERE d.frame_id = f.id) AS detection_count \
+     FROM frames f";
+
+type SummaryParts = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+);
+
+fn summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SummaryParts> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn frame_summary_from_parts(parts: SummaryParts) -> Result<FrameSummary> {
+    let (
+        id,
+        camera_id,
+        filename,
+        raw_filename,
+        timestamp,
+        timestamp_unix_ns,
+        width,
+        height,
+        detection_count,
+    ) = parts;
+    Ok(FrameSummary {
+        id,
+        camera_id,
+        filename,
+        raw_filename,
+        timestamp,
+        timestamp_unix_ns: u64::try_from(timestamp_unix_ns)
+            .context("stored frame timestamp is negative")?,
+        width: u32::try_from(width).context("stored frame width is out of range")?,
+        height: u32::try_from(height).context("stored frame height is out of range")?,
+        detection_count: u64::try_from(detection_count)
+            .context("stored detection count is negative")?,
+    })
+}
+
+fn push_frame_filters(
+    clauses: &mut Vec<&'static str>,
+    values: &mut Vec<Value>,
+    camera_id: Option<&str>,
+    label: Option<&str>,
+    from_unix_ns: Option<u64>,
+    to_unix_ns: Option<u64>,
+) -> Result<()> {
+    if let Some(camera_id) = camera_id {
+        clauses.push("f.camera_id = ?");
+        values.push(Value::Text(camera_id.to_string()));
+    }
+    if let Some(label) = label {
+        clauses.push("EXISTS (SELECT 1 FROM detections d WHERE d.frame_id = f.id AND d.label = ?)");
+        values.push(Value::Text(label.to_string()));
+    }
+    if let Some(from_unix_ns) = from_unix_ns {
+        let from = i64::try_from(from_unix_ns).context("frame query start time is too large")?;
+        clauses.push("f.timestamp_unix_ns >= ?");
+        values.push(Value::Integer(from));
+    }
+    if let Some(to_unix_ns) = to_unix_ns {
+        let to = i64::try_from(to_unix_ns).context("frame query end time is too large")?;
+        clauses.push("f.timestamp_unix_ns <= ?");
+        values.push(Value::Integer(to));
+    }
+    Ok(())
+}
+
+fn where_clause(clauses: &[&'static str]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    }
+}
+
+fn order_by_columns(sort: FrameSort, reverse: bool) -> &'static str {
+    match (sort, reverse) {
+        (FrameSort::Newest, false) => "f.timestamp_unix_ns DESC, f.camera_id ASC, f.filename ASC",
+        (FrameSort::Newest, true) => "f.timestamp_unix_ns ASC, f.camera_id DESC, f.filename DESC",
+        (FrameSort::Oldest, false) => "f.timestamp_unix_ns ASC, f.camera_id ASC, f.filename ASC",
+        (FrameSort::Oldest, true) => "f.timestamp_unix_ns DESC, f.camera_id DESC, f.filename DESC",
+    }
+}
+
+fn order_by_clause(sort: FrameSort, reverse: bool) -> String {
+    format!(" ORDER BY {}", order_by_columns(sort, reverse))
+}
+
+fn cursor_predicate(sort: FrameSort) -> &'static str {
+    match sort {
+        FrameSort::Newest => {
+            "(f.timestamp_unix_ns < ? OR (f.timestamp_unix_ns = ? AND \
+              (f.camera_id > ? OR (f.camera_id = ? AND f.filename > ?))))"
+        }
+        FrameSort::Oldest => {
+            "(f.timestamp_unix_ns > ? OR (f.timestamp_unix_ns = ? AND \
+              (f.camera_id > ? OR (f.camera_id = ? AND f.filename > ?))))"
+        }
+    }
+}
+
+fn context_before_predicate(sort: FrameSort) -> &'static str {
+    match sort {
+        FrameSort::Newest => {
+            "(f.timestamp_unix_ns > ? OR (f.timestamp_unix_ns = ? AND \
+              (f.camera_id < ? OR (f.camera_id = ? AND f.filename < ?))))"
+        }
+        FrameSort::Oldest => {
+            "(f.timestamp_unix_ns < ? OR (f.timestamp_unix_ns = ? AND \
+              (f.camera_id < ? OR (f.camera_id = ? AND f.filename < ?))))"
+        }
+    }
+}
+
+fn context_after_predicate(sort: FrameSort) -> &'static str {
+    match sort {
+        FrameSort::Newest => {
+            "(f.timestamp_unix_ns < ? OR (f.timestamp_unix_ns = ? AND \
+              (f.camera_id > ? OR (f.camera_id = ? AND f.filename > ?))))"
+        }
+        FrameSort::Oldest => {
+            "(f.timestamp_unix_ns > ? OR (f.timestamp_unix_ns = ? AND \
+              (f.camera_id > ? OR (f.camera_id = ? AND f.filename > ?))))"
+        }
+    }
 }
 
 pub struct SqliteIndex {
@@ -385,112 +563,211 @@ impl SqliteIndex {
         if query.cursor.is_some() && query.offset != 0 {
             bail!("frame query cursor and offset are mutually exclusive");
         }
+        if let Some(cursor) = &query.cursor {
+            if cursor.sort != query.sort {
+                bail!("frame query cursor sort does not match the requested sort");
+            }
+        }
         let fetch_limit = query
             .limit
             .checked_add(1)
             .context("frame query limit is too large")?;
         let limit = i64::try_from(fetch_limit).context("frame query limit is too large")?;
-        let mut sql = String::from(
-            "SELECT f.id, f.camera_id, f.filename, f.raw_filename, f.timestamp, \
-             f.timestamp_unix_ns, f.width, f.height, \
-             (SELECT COUNT(*) FROM detections d WHERE d.frame_id = f.id) AS detection_count \
-             FROM frames f",
-        );
-        let mut clauses = Vec::new();
-        let mut values: Vec<Value> = Vec::new();
-        if let Some(camera_id) = &query.camera_id {
-            clauses.push("f.camera_id = ?");
-            values.push(Value::Text(camera_id.clone()));
-        }
-        if let Some(label) = &query.label {
-            clauses.push(
-                "EXISTS (SELECT 1 FROM detections d WHERE d.frame_id = f.id AND d.label = ?)",
-            );
-            values.push(Value::Text(label.clone()));
-        }
-        if let Some(from_unix_ns) = query.from_unix_ns {
-            let from =
-                i64::try_from(from_unix_ns).context("frame query start time is too large")?;
-            clauses.push("f.timestamp_unix_ns >= ?");
-            values.push(Value::Integer(from));
-        }
-        if let Some(to_unix_ns) = query.to_unix_ns {
-            let to = i64::try_from(to_unix_ns).context("frame query end time is too large")?;
-            clauses.push("f.timestamp_unix_ns <= ?");
-            values.push(Value::Integer(to));
-        }
+        let mut filter_clauses: Vec<&'static str> = Vec::new();
+        let mut filter_values: Vec<Value> = Vec::new();
+        push_frame_filters(
+            &mut filter_clauses,
+            &mut filter_values,
+            query.camera_id.as_deref(),
+            query.label.as_deref(),
+            query.from_unix_ns,
+            query.to_unix_ns,
+        )?;
+
+        let total = if query.include_total {
+            Some(self.count_filtered_frames(&filter_clauses, &filter_values)?)
+        } else {
+            None
+        };
+
+        let mut clauses = filter_clauses.clone();
+        let mut values = filter_values.clone();
         if let Some(cursor) = &query.cursor {
             let timestamp = i64::try_from(cursor.timestamp_unix_ns)
                 .context("frame cursor timestamp is too large")?;
-            clauses.push(
-                "(f.timestamp_unix_ns < ? OR \
-                  (f.timestamp_unix_ns = ? AND \
-                   (f.camera_id > ? OR (f.camera_id = ? AND f.filename > ?))))",
-            );
+            clauses.push(cursor_predicate(query.sort));
             values.push(Value::Integer(timestamp));
             values.push(Value::Integer(timestamp));
             values.push(Value::Text(cursor.camera_id.clone()));
             values.push(Value::Text(cursor.camera_id.clone()));
             values.push(Value::Text(cursor.filename.clone()));
         }
-        if !clauses.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&clauses.join(" AND "));
-        }
-        sql.push_str(" ORDER BY f.timestamp_unix_ns DESC, f.camera_id ASC, f.filename ASC LIMIT ?");
+        let mut statement = self.connection.prepare(&format!(
+            "{FRAME_SUMMARY_SELECT}{}{} LIMIT ?{}",
+            where_clause(&clauses),
+            order_by_clause(query.sort, false),
+            if query.cursor.is_none() {
+                " OFFSET ?"
+            } else {
+                ""
+            }
+        ))?;
         values.push(Value::Integer(limit));
         if query.cursor.is_none() {
             let offset = i64::try_from(query.offset).context("frame query offset is too large")?;
-            sql.push_str(" OFFSET ?");
             values.push(Value::Integer(offset));
         }
-
-        let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(values.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
-            ))
-        })?;
+        let rows = statement.query_map(params_from_iter(values.iter()), summary_row)?;
         let mut frames = Vec::new();
         for row in rows {
-            let (
-                id,
-                camera_id,
-                filename,
-                raw_filename,
-                timestamp,
-                timestamp_unix_ns,
-                width,
-                height,
-                detection_count,
-            ) = row?;
-            frames.push(FrameSummary {
-                id,
-                camera_id,
-                filename,
-                raw_filename,
-                timestamp,
-                timestamp_unix_ns: u64::try_from(timestamp_unix_ns)
-                    .context("stored frame timestamp is negative")?,
-                width: u32::try_from(width).context("stored frame width is out of range")?,
-                height: u32::try_from(height).context("stored frame height is out of range")?,
-                detection_count: u64::try_from(detection_count)
-                    .context("stored detection count is negative")?,
-            });
+            let parts = row?;
+            frames.push(frame_summary_from_parts(parts)?);
         }
         let has_more = frames.len() > query.limit;
         if has_more {
             frames.truncate(query.limit);
         }
-        Ok(FramePage { frames, has_more })
+        Ok(FramePage {
+            frames,
+            has_more,
+            total,
+        })
+    }
+
+    pub fn frame_context(
+        &self,
+        id: i64,
+        query: &FrameContextQuery,
+    ) -> Result<Option<FrameContext>> {
+        if let (Some(from), Some(to)) = (query.from_unix_ns, query.to_unix_ns) {
+            if from > to {
+                bail!("frame context start time must not exceed end time");
+            }
+        }
+        let target = self.connection.query_row(
+            "SELECT camera_id, filename, timestamp_unix_ns FROM frames WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        );
+        let (camera_id, filename, timestamp) = match target {
+            Ok(target) => target,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let timestamp_unix_ns =
+            u64::try_from(timestamp).context("stored frame timestamp is negative")?;
+        let mut filter_clauses: Vec<&'static str> = Vec::new();
+        let mut filter_values: Vec<Value> = Vec::new();
+        push_frame_filters(
+            &mut filter_clauses,
+            &mut filter_values,
+            query.camera_id.as_deref(),
+            query.label.as_deref(),
+            query.from_unix_ns,
+            query.to_unix_ns,
+        )?;
+        let total = self.count_filtered_frames(&filter_clauses, &filter_values)?;
+
+        let mut membership_clauses = filter_clauses.clone();
+        let mut membership_values = filter_values.clone();
+        membership_clauses.push("f.id = ?");
+        membership_values.push(Value::Integer(id));
+        let in_result = self.count_filtered_frames(&membership_clauses, &membership_values)? == 1;
+        if !in_result {
+            return Ok(Some(FrameContext {
+                id,
+                in_result: false,
+                position: None,
+                total,
+                previous: None,
+                next: None,
+            }));
+        }
+
+        let timestamp_i64 =
+            i64::try_from(timestamp_unix_ns).context("frame context timestamp is too large")?;
+        let before_values = || {
+            vec![
+                Value::Integer(timestamp_i64),
+                Value::Integer(timestamp_i64),
+                Value::Text(camera_id.clone()),
+                Value::Text(camera_id.clone()),
+                Value::Text(filename.clone()),
+            ]
+        };
+        let mut before_clauses = filter_clauses.clone();
+        before_clauses.push(context_before_predicate(query.sort));
+        let mut before_params = filter_values.clone();
+        before_params.extend(before_values());
+        let before = self.count_filtered_frames(&before_clauses, &before_params)?;
+
+        let previous = self.query_context_neighbor(
+            &filter_clauses,
+            &filter_values,
+            context_before_predicate(query.sort),
+            before_values(),
+            query.sort,
+            true,
+        )?;
+        let next = self.query_context_neighbor(
+            &filter_clauses,
+            &filter_values,
+            context_after_predicate(query.sort),
+            before_values(),
+            query.sort,
+            false,
+        )?;
+        Ok(Some(FrameContext {
+            id,
+            in_result: true,
+            position: Some(before.saturating_add(1)),
+            total,
+            previous,
+            next,
+        }))
+    }
+
+    fn count_filtered_frames(&self, clauses: &[&'static str], values: &[Value]) -> Result<u64> {
+        let sql = format!("SELECT COUNT(*) FROM frames f{}", where_clause(clauses));
+        let count: i64 =
+            self.connection
+                .query_row(&sql, params_from_iter(values.iter()), |row| row.get(0))?;
+        u64::try_from(count).context("stored frame count is negative")
+    }
+
+    fn query_context_neighbor(
+        &self,
+        filter_clauses: &[&'static str],
+        filter_values: &[Value],
+        neighbor_predicate: &'static str,
+        neighbor_values: Vec<Value>,
+        sort: FrameSort,
+        reverse: bool,
+    ) -> Result<Option<FrameSummary>> {
+        let mut clauses = filter_clauses.to_vec();
+        clauses.push(neighbor_predicate);
+        let mut values = filter_values.to_vec();
+        values.extend(neighbor_values);
+        let sql = format!(
+            "{FRAME_SUMMARY_SELECT}{} ORDER BY {} LIMIT 1",
+            where_clause(&clauses),
+            order_by_columns(sort, reverse)
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let mut rows = statement.query_map(params_from_iter(values.iter()), summary_row)?;
+        match rows.next() {
+            Some(row) => {
+                let parts = row?;
+                Ok(Some(frame_summary_from_parts(parts)?))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn frame_detail(&self, id: i64) -> Result<Option<FrameDetail>> {
@@ -1181,6 +1458,9 @@ mod tests {
                 limit: 2,
                 offset: 0,
                 cursor: None,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap();
         assert_eq!(page.frames.len(), 2);
@@ -1199,6 +1479,9 @@ mod tests {
                 limit: 2,
                 offset: 2,
                 cursor: None,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap();
         assert_eq!(second.frames.len(), 2);
@@ -1218,6 +1501,9 @@ mod tests {
                 limit: 10,
                 offset: 0,
                 cursor: None,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap();
         assert_eq!(persons.frames.len(), 1);
@@ -1232,6 +1518,9 @@ mod tests {
                 limit: 10,
                 offset: 0,
                 cursor: None,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap();
         assert_eq!(window.frames.len(), 1);
@@ -1246,6 +1535,9 @@ mod tests {
                 limit: 10,
                 offset: 0,
                 cursor: None,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap();
         assert!(empty.frames.is_empty());
@@ -1407,6 +1699,7 @@ mod tests {
             timestamp_unix_ns: frame.timestamp_unix_ns,
             camera_id: frame.camera_id.clone(),
             filename: frame.filename.clone(),
+            sort: FrameSort::Newest,
         }
     }
 
@@ -1428,6 +1721,9 @@ mod tests {
                 limit,
                 offset: 0,
                 cursor,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap()
     }
@@ -1619,7 +1915,246 @@ mod tests {
             limit: 2,
             offset: 1,
             cursor: Some(cursor_for(&all.frames[0])),
+
+            sort: FrameSort::Newest,
+            include_total: false,
         });
         assert!(conflict.is_err());
+    }
+    #[test]
+    fn frame_queries_support_sorting_totals_and_filtered_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("context.sqlite3");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        let frames = [
+            query_frame(
+                "cam0",
+                "frame00000001.jpg",
+                1_000,
+                vec![detection("person", 0, 0.9)],
+            ),
+            query_frame(
+                "cam0",
+                "frame00000002.jpg",
+                1_000,
+                vec![detection("car", 2, 0.8)],
+            ),
+            query_frame(
+                "cam1",
+                "frame00000001.jpg",
+                2_000,
+                vec![detection("person", 0, 0.7)],
+            ),
+            query_frame("cam2", "frame00000001.jpg", 3_000, vec![]),
+        ];
+        for frame in &frames {
+            index.record_frame(frame).unwrap();
+        }
+        drop(index);
+        let reader = SqliteIndex::open_read_only(&path).unwrap();
+
+        let default_newest = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: None,
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 10,
+                offset: 0,
+                cursor: None,
+                sort: FrameSort::Newest,
+                include_total: true,
+            })
+            .unwrap();
+        assert_eq!(default_newest.total, Some(4));
+        let newest_names: Vec<_> = default_newest
+            .frames
+            .iter()
+            .map(|frame| (frame.camera_id.as_str(), frame.filename.as_str()))
+            .collect();
+        assert_eq!(
+            newest_names,
+            vec![
+                ("cam2", "frame00000001.jpg"),
+                ("cam1", "frame00000001.jpg"),
+                ("cam0", "frame00000001.jpg"),
+                ("cam0", "frame00000002.jpg"),
+            ]
+        );
+
+        let filtered = reader
+            .query_frames(&FrameQuery {
+                camera_id: Some("cam0".to_string()),
+                label: None,
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 1,
+                offset: 0,
+                cursor: None,
+                sort: FrameSort::Oldest,
+                include_total: true,
+            })
+            .unwrap();
+        assert_eq!(filtered.total, Some(2));
+        assert!(filtered.has_more);
+        assert_eq!(filtered.frames[0].filename, "frame00000001.jpg");
+
+        let no_total = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: Some("missing".to_string()),
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 10,
+                offset: 0,
+                cursor: None,
+                sort: FrameSort::Newest,
+                include_total: false,
+            })
+            .unwrap();
+        assert_eq!(no_total.total, None);
+        assert!(no_total.frames.is_empty());
+
+        let all_oldest = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: None,
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 10,
+                offset: 0,
+                cursor: None,
+                sort: FrameSort::Oldest,
+                include_total: false,
+            })
+            .unwrap();
+        let asc_names: Vec<_> = all_oldest
+            .frames
+            .iter()
+            .map(|frame| (frame.camera_id.as_str(), frame.filename.as_str()))
+            .collect();
+        assert_eq!(
+            asc_names,
+            vec![
+                ("cam0", "frame00000001.jpg"),
+                ("cam0", "frame00000002.jpg"),
+                ("cam1", "frame00000001.jpg"),
+                ("cam2", "frame00000001.jpg"),
+            ]
+        );
+
+        let next_page = reader
+            .query_frames(&FrameQuery {
+                camera_id: None,
+                label: None,
+                from_unix_ns: None,
+                to_unix_ns: None,
+                limit: 2,
+                offset: 0,
+                cursor: Some(FrameCursor {
+                    timestamp_unix_ns: all_oldest.frames[0].timestamp_unix_ns,
+                    camera_id: all_oldest.frames[0].camera_id.clone(),
+                    filename: all_oldest.frames[0].filename.clone(),
+                    sort: FrameSort::Oldest,
+                }),
+                sort: FrameSort::Oldest,
+                include_total: false,
+            })
+            .unwrap();
+        assert_eq!(next_page.frames.len(), 2);
+        assert_eq!(next_page.frames[0].camera_id, "cam0");
+        assert_eq!(next_page.frames[0].filename, "frame00000002.jpg");
+        assert_eq!(next_page.frames[1].camera_id, "cam1");
+
+        let mismatch = reader.query_frames(&FrameQuery {
+            camera_id: None,
+            label: None,
+            from_unix_ns: None,
+            to_unix_ns: None,
+            limit: 2,
+            offset: 0,
+            cursor: Some(FrameCursor {
+                timestamp_unix_ns: all_oldest.frames[0].timestamp_unix_ns,
+                camera_id: all_oldest.frames[0].camera_id.clone(),
+                filename: all_oldest.frames[0].filename.clone(),
+                sort: FrameSort::Oldest,
+            }),
+            sort: FrameSort::Newest,
+            include_total: false,
+        });
+        assert!(mismatch.is_err());
+
+        let target_id = default_newest.frames[2].id;
+        let context = reader
+            .frame_context(
+                target_id,
+                &FrameContextQuery {
+                    camera_id: None,
+                    label: None,
+                    from_unix_ns: None,
+                    to_unix_ns: None,
+                    sort: FrameSort::Newest,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(context.in_result);
+        assert_eq!(context.position, Some(3));
+        assert_eq!(context.total, 4);
+        assert_eq!(context.previous.as_ref().unwrap().camera_id, "cam1");
+        assert_eq!(context.next.as_ref().unwrap().filename, "frame00000002.jpg");
+
+        let camera_context = reader
+            .frame_context(
+                target_id,
+                &FrameContextQuery {
+                    camera_id: Some("cam0".to_string()),
+                    label: None,
+                    from_unix_ns: None,
+                    to_unix_ns: None,
+                    sort: FrameSort::Oldest,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(camera_context.position, Some(1));
+        assert_eq!(camera_context.total, 2);
+        assert!(camera_context.previous.is_none());
+        assert_eq!(
+            camera_context.next.as_ref().unwrap().filename,
+            "frame00000002.jpg"
+        );
+
+        let excluded = reader
+            .frame_context(
+                target_id,
+                &FrameContextQuery {
+                    camera_id: None,
+                    label: Some("car".to_string()),
+                    from_unix_ns: None,
+                    to_unix_ns: None,
+                    sort: FrameSort::Newest,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!excluded.in_result);
+        assert_eq!(excluded.position, None);
+        assert_eq!(excluded.total, 1);
+        assert!(excluded.previous.is_none());
+        assert!(excluded.next.is_none());
+        assert!(reader
+            .frame_context(
+                999_999,
+                &FrameContextQuery {
+                    camera_id: None,
+                    label: None,
+                    from_unix_ns: None,
+                    to_unix_ns: None,
+                    sort: FrameSort::Newest,
+                },
+            )
+            .unwrap()
+            .is_none());
     }
 }

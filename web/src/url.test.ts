@@ -18,7 +18,14 @@ describe('hash routing and URL filter state', () => {
     expect(parseHash('')).toEqual({
       name: 'frames',
       state: {
-        filters: { camera: '', label: '', fromUnixNs: '', toUnixNs: '', limit: 50 },
+        filters: {
+          camera: '',
+          label: '',
+          fromUnixNs: '',
+          toUnixNs: '',
+          limit: 50,
+          sort: 'newest',
+        },
         cursor: null,
       },
     });
@@ -35,11 +42,41 @@ describe('hash routing and URL filter state', () => {
           fromUnixNs: '100',
           toUnixNs: '200',
           limit: 10,
+          sort: 'newest',
         },
         cursor: 'v1.abc',
       },
     });
-    expect(parseHash('#/frames/42')).toEqual({ name: 'frame-detail', id: 42 });
+    expect(parseHash('#/frames/42')).toEqual({
+      name: 'frame-detail',
+      id: 42,
+      state: {
+        filters: {
+          camera: '',
+          label: '',
+          fromUnixNs: '',
+          toUnixNs: '',
+          limit: 50,
+          sort: 'newest',
+        },
+        cursor: null,
+      },
+    });
+    expect(parseHash('#/frames/42?camera=cam0&sort=oldest&limit=10&cursor=v1.abc')).toEqual({
+      name: 'frame-detail',
+      id: 42,
+      state: {
+        filters: {
+          camera: 'cam0',
+          label: '',
+          fromUnixNs: '',
+          toUnixNs: '',
+          limit: 10,
+          sort: 'oldest',
+        },
+        cursor: 'v1.abc',
+      },
+    });
     expect(parseHash('#/frames/0')).toMatchObject({ name: 'not-found' });
     expect(parseHash('#/frames/abc')).toMatchObject({ name: 'not-found' });
     expect(parseHash('#/latest?camera=cam0&label=car')).toEqual({
@@ -57,6 +94,7 @@ describe('hash routing and URL filter state', () => {
         fromUnixNs: '1700000000000000000',
         toUnixNs: '1700000001000000000',
         limit: 25,
+        sort: 'newest',
       },
       cursor: 'v1.next',
     });
@@ -72,19 +110,53 @@ describe('hash routing and URL filter state', () => {
           fromUnixNs: '1700000000000000000',
           toUnixNs: '1700000001000000000',
           limit: 25,
+          sort: 'newest',
         },
         cursor: 'v1.next',
       },
     });
     expect(
       buildFramesHash({
-        filters: { camera: '', label: '', fromUnixNs: '', toUnixNs: '', limit: 50 },
+        filters: {
+          camera: '',
+          label: '',
+          fromUnixNs: '',
+          toUnixNs: '',
+          limit: 50,
+          sort: 'newest',
+        },
         cursor: null,
       }),
     ).toBe('#/frames');
+    expect(
+      buildFramesHash({
+        filters: {
+          camera: 'cam0',
+          label: '',
+          fromUnixNs: '',
+          toUnixNs: '',
+          limit: 50,
+          sort: 'oldest',
+        },
+        cursor: null,
+      }),
+    ).toBe('#/frames?camera=cam0&sort=oldest');
     expect(buildLatestHash({ camera: 'cam1', label: '' })).toBe('#/latest?camera=cam1');
     expect(buildLatestHash({ camera: '', label: 'car' })).toBe('#/latest?label=car');
     expect(buildFrameDetailHash(7)).toBe('#/frames/7');
+    expect(
+      buildFrameDetailHash(7, {
+        filters: {
+          camera: 'cam0',
+          label: 'person',
+          fromUnixNs: '',
+          toUnixNs: '',
+          limit: 10,
+          sort: 'oldest',
+        },
+        cursor: 'v1.next',
+      }),
+    ).toBe('#/frames/7?camera=cam0&label=person&limit=10&sort=oldest&cursor=v1.next');
   });
 
   it('converts UTC inputs and presets using nanosecond strings', () => {

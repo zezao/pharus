@@ -2,6 +2,7 @@ import type {
   CamerasResponse,
   FrameDetail,
   FrameList,
+  FrameNeighbors,
   Health,
   LabelsResponse,
 } from './types';
@@ -65,8 +66,21 @@ export function framesPath(filters: Filters, cursor?: string | null): string {
   if (filters.fromUnixNs) params.set('from_unix_ns', filters.fromUnixNs);
   if (filters.toUnixNs) params.set('to_unix_ns', filters.toUnixNs);
   params.set('limit', String(filters.limit));
+  if (filters.sort !== 'newest') params.set('sort', filters.sort);
+  params.set('include_total', 'true');
   if (cursor) params.set('cursor', cursor);
   return `/frames?${params.toString()}`;
+}
+
+export function frameNeighborsPath(id: number, filters: Filters): string {
+  const params = new URLSearchParams();
+  if (filters.camera) params.set('camera', filters.camera);
+  if (filters.label) params.set('label', filters.label);
+  if (filters.fromUnixNs) params.set('from_unix_ns', filters.fromUnixNs);
+  if (filters.toUnixNs) params.set('to_unix_ns', filters.toUnixNs);
+  if (filters.sort !== 'newest') params.set('sort', filters.sort);
+  const query = params.toString();
+  return query ? `/frames/${id}/neighbors?${query}` : `/frames/${id}/neighbors`;
 }
 
 export function latestFramesPath(filters: LatestFilters): string {
@@ -106,6 +120,14 @@ export function fetchLatestFrame(
 
 export function fetchFrameDetail(id: number, signal?: AbortSignal): Promise<FrameDetail> {
   return fetchJson<FrameDetail>(`/frames/${id}`, signal);
+}
+
+export function fetchFrameNeighbors(
+  id: number,
+  filters: Filters,
+  signal?: AbortSignal,
+): Promise<FrameNeighbors> {
+  return fetchJson<FrameNeighbors>(frameNeighborsPath(id, filters), signal);
 }
 
 export function errorMessage(error: unknown): string {

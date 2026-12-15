@@ -175,13 +175,16 @@ Negative:
   trusted authenticated proxy. Filesystem permissions and the output root are
   part of the security boundary.
 - Image serving reads only files still present on disk, so rows whose files were
-  pruned or removed return `404`; there are no thumbnails, range requests, or
-  cache headers.
-- Cursor semantics depend on the fixed ordering and reused filters. There is no
-  configurable sorting or cursor for `/frames/{id}`, and cursor mode does not
-  report a total count.
-- API metrics are in-memory and reset on daemon restart; all 42 request
-  route/status combinations are emitted even when zero.
+  pruned or removed return `404`; [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md)
+  adds single byte-range responses (`206`/`416`/`400 invalid_range`), while
+  generated thumbnails and cache headers remain deferred.
+- Cursor semantics depend on the reused filters and ordering. [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md)
+  adds configurable `newest`/`oldest` sorting with a `v2.` cursor for oldest
+  and opt-in filtered totals (`include_total=true`); there is still no cursor
+  for `/frames/{id}`.
+- API metrics are in-memory and reset on daemon restart; all fixed request
+  route/status combinations are emitted even when zero (54 after
+  [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md) adds `206`/`416`).
 - Each request still opens a fresh read-only SQLite connection; no HTTP
   connection reuse or pooling is added.
 
@@ -239,8 +242,12 @@ remain valid after the cursor row is pruned.
   cursors, bounds and offset compatibility; and an end-to-end CPU daemon test
   indexing raw frames, serving images, paginating cursors, and exposing API
   counters through `/metrics`.
-- Remaining limitations: no TLS/auth, keep-alive, CORS, compression, range
-  requests, thumbnails, connection pooling, configurable sorting, or total
-  count; API metrics and counters reset on process restart.
-- If deployment moves beyond localhost or a trusted proxy, add TLS/auth and
-  rate limiting as a deliberate follow-up rather than widening this API.
+- [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md) adds single byte
+  range support, `sort=newest|oldest`, opt-in `include_total=true` filtered
+  totals, and additive `206`/`416` API metric status labels; see also the
+  deployment guide for the trusted TLS/auth reverse-proxy boundary.
+- Remaining limitations: no built-in TLS/auth, keep-alive, CORS, compression,
+  generated thumbnails, or connection pooling; API metrics and counters reset
+  on process restart.
+- Built-in TLS/auth and rate limiting remain deliberate operator/proxy work
+  ([`docs/deployment.md`](../deployment.md)) rather than widening this API.

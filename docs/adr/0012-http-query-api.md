@@ -252,9 +252,11 @@ Negative:
 
 - The API requires `index.enabled = true`; it does not backfill old frames and
   cannot query indexes with other schema versions.
-- Offset pages are capped at `offset <= 1_000_000`; there is no total count,
-  sorting selection, or full-text search. [ADR 0013](0013-api-images-metrics-cursors.md)
-  adds opaque cursor pagination while preserving bounded offset paging.
+- Offset pages are capped at `offset <= 1_000_000`; the original E3 API had no
+  total count, sorting selection, or full-text search. [ADR 0013](0013-api-images-metrics-cursors.md)
+  adds opaque cursor pagination while preserving bounded offset paging, and
+  [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md) adds opt-in filtered
+  totals (`include_total=true`) and newest/oldest sorting (`sort=...`).
 - Each request opens a fresh read-only SQLite connection and decodes its JSON
   in a worker thread; this is simple and isolated but slightly more expensive
   than a connection pool.
@@ -305,11 +307,18 @@ future endpoint can add richer filters deliberately.
 - Done in [ADR 0014](0014-web-ui.md): an embedded read-only web UI under
   `/ui` (`api.serve_ui`, default false) consuming `/health`, `/cameras`,
   `/labels`, `/frames`, `/frames/{id}`, and, when enabled, `/frames/{id}/image`
-  and `/frames/{id}/raw`; thumbnails/range requests still need their own design.
+  and `/frames/{id}/raw`.
+- Done in [ADR 0015](0015-api-ui-follow-ups-and-proxy-boundary.md): opt-in
+  filtered totals, newest/oldest sorting with versioned cursors, single byte
+  range responses for image/raw routes, `/frames/{id}/neighbors` detail
+  context reconstruction, and trusted reverse-proxy/TLS/auth deployment
+  documentation ([`docs/deployment.md`](../deployment.md)). Generated
+  thumbnails remain deferred.
 - Consider connection reuse/pooling if request volume grows; keep result and
   worker bounds.
-- If public deployment is needed, add TLS/auth or document a reverse-proxy
-  setup with rate limiting.
+- If public deployment is needed, use the documented trusted reverse-proxy
+  boundary with TLS, authentication, and rate limiting; built-in TLS/auth is
+  still not part of the daemon.
 - Covered by tests: config defaults/validation, read-only query filtering,
   ordering, pagination and JSON schema, HTTP method/route/query/malformed/
   oversized/limit handling, slow-client isolation, connection limit, busy

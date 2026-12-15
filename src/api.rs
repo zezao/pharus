@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,9 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::config::{is_safe_camera_id, ApiConfig};
-use crate::index::{CameraSummary, FrameCursor, FrameQuery, FrameSummary, SqliteIndex};
+use crate::index::{
+    CameraSummary, FrameContextQuery, FrameCursor, FrameQuery, FrameSort, FrameSummary, SqliteIndex,
+};
 use crate::metrics::{ApiMetrics, ApiRoute, ApiStatus};
 use crate::pipeline::{parse_frame_name, parse_raw_frame_name};
 use crate::ui::{find_embedded_asset, is_ui_path, EmbeddedAsset, UI_CSP};
@@ -27,6 +29,8 @@ pub const MAX_API_OFFSET: u64 = 1_000_000;
 pub const MAX_API_CURSOR_BYTES: usize = 1024;
 const CURSOR_VERSION: u8 = 1;
 const CURSOR_PREFIX: &str = "v1.";
+const SORTED_CURSOR_VERSION: u8 = 2;
+const SORTED_CURSOR_PREFIX: &str = "v2.";
 
 struct ApiState {
     database_path: PathBuf,
@@ -451,7 +455,32 @@ fn handle_connection(mut stream: TcpStream, state: &ApiState, shutdown: &AtomicB
         }
     };
     accounting.set_route(classify_route(path));
-    let _ = handle_get(&mut stream, state, shutdown, path, query, &mut accounting);
+    let range_header = parse_range_header(request);
+    let _ = handle_get(
+        &mut stream,
+        state,
+        shutdown,
+        path,
+        query,
+        range_header,
+        &mut accounting,
+    );
+}
+
+fn parse_range_header(request: &str) -> std::result::Result<Option<&str>, &'static str> {
+    let mut range = None;
+    for line in request.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("range") {
+            if range.is_some() {
+                return Err("duplicate Range header");
+            }
+            range = Some(value.trim());
+        }
+    }
+    Ok(range)
 }
 
 fn split_target(target: &str) -> std::result::Result<(&str, &str), &'static str> {
@@ -483,6 +512,8 @@ struct FrameListResponse<'a> {
     count: usize,
     has_more: bool,
     next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -512,6 +543,7 @@ fn handle_get(
     shutdown: &AtomicBool,
     path: &str,
     query: &str,
+    range_header: std::result::Result<Option<&str>, &'static str>,
     accounting: &mut RequestAccounting<'_>,
 ) -> io::Result<()> {
     if path == "/health" {
@@ -730,7 +762,77 @@ fn handle_get(
                         accounting,
                     );
                 }
-                return respond_frame_image(stream, state, shutdown, accounting, id, raw);
+                let range = match range_header {
+                    Ok(value) => value,
+                    Err(message) => {
+                        return send_error(
+                            stream,
+                            "400 Bad Request",
+                            "X-Content-Type-Options: nosniff\r\n",
+                            "invalid_range",
+                            message,
+                            shutdown,
+                            state.request_timeout,
+                            accounting,
+                        );
+                    }
+                };
+                return respond_frame_image(stream, state, shutdown, accounting, id, raw, range);
+            }
+            [id_value, action] if !id_value.is_empty() && *action == "neighbors" => {
+                let id = match parse_frame_id(id_value) {
+                    Ok(id) => id,
+                    Err(message) => {
+                        return send_error(
+                            stream,
+                            "400 Bad Request",
+                            "",
+                            "invalid_id",
+                            &message,
+                            shutdown,
+                            state.request_timeout,
+                            accounting,
+                        );
+                    }
+                };
+                let pairs = match parse_query(query) {
+                    Ok(pairs) => pairs,
+                    Err(message) => {
+                        return send_error(
+                            stream,
+                            "400 Bad Request",
+                            "",
+                            "invalid_query",
+                            &message,
+                            shutdown,
+                            state.request_timeout,
+                            accounting,
+                        );
+                    }
+                };
+                let context_query = match parse_frame_context_query(&pairs) {
+                    Ok(context_query) => context_query,
+                    Err(message) => {
+                        return send_error(
+                            stream,
+                            "400 Bad Request",
+                            "",
+                            "invalid_query",
+                            &message,
+                            shutdown,
+                            state.request_timeout,
+                            accounting,
+                        );
+                    }
+                };
+                return respond_frame_context(
+                    stream,
+                    state,
+                    shutdown,
+                    accounting,
+                    id,
+                    &context_query,
+                );
             }
             [id_value] if !id_value.is_empty() => {
                 let id = match parse_frame_id(id_value) {
@@ -964,7 +1066,9 @@ fn respond_frames(
         }
     };
     let next_cursor = if page.has_more {
-        page.frames.last().and_then(encode_cursor)
+        page.frames
+            .last()
+            .and_then(|frame| encode_cursor(frame, filter.sort))
     } else {
         None
     };
@@ -975,6 +1079,7 @@ fn respond_frames(
         count: page.frames.len(),
         has_more: page.has_more,
         next_cursor,
+        total: page.total,
     };
     send_json(
         stream,
@@ -1025,6 +1130,51 @@ fn respond_frame_detail(
         "200 OK",
         "",
         &detail,
+        shutdown,
+        state.request_timeout,
+        accounting,
+    )
+}
+
+fn respond_frame_context(
+    stream: &mut TcpStream,
+    state: &ApiState,
+    shutdown: &AtomicBool,
+    accounting: &mut RequestAccounting<'_>,
+    id: i64,
+    query: &FrameContextQuery,
+) -> io::Result<()> {
+    let Some(index) = open_reader(state) else {
+        return send_internal_error(stream, shutdown, state.request_timeout, accounting);
+    };
+    let context = match index.frame_context(id, query) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!(
+                "pharus: api: frame context query failed for {}: {error:#}",
+                state.database_path.display()
+            );
+            return send_internal_error(stream, shutdown, state.request_timeout, accounting);
+        }
+    };
+    let Some(context) = context else {
+        let message = format!("frame {id} not found");
+        return send_error(
+            stream,
+            "404 Not Found",
+            "",
+            "not_found",
+            &message,
+            shutdown,
+            state.request_timeout,
+            accounting,
+        );
+    };
+    send_json(
+        stream,
+        "200 OK",
+        "",
+        &context,
         shutdown,
         state.request_timeout,
         accounting,
@@ -1087,6 +1237,68 @@ fn resolve_safe_image_file(
     Ok((file, metadata.len()))
 }
 
+enum RangeHeaderError {
+    Malformed(&'static str),
+    Unsatisfiable,
+}
+
+fn parse_byte_range(
+    value: &str,
+    length: u64,
+) -> std::result::Result<Option<(u64, u64)>, RangeHeaderError> {
+    let Some(spec) = value.strip_prefix("bytes=") else {
+        return Err(RangeHeaderError::Malformed(
+            "only bytes Range requests are supported",
+        ));
+    };
+    if spec.contains(',') {
+        return Err(RangeHeaderError::Malformed(
+            "multiple byte ranges are not supported",
+        ));
+    }
+    let Some((start_text, end_text)) = spec.split_once('-') else {
+        return Err(RangeHeaderError::Malformed("Range header is malformed"));
+    };
+    if start_text.is_empty() && end_text.is_empty() {
+        return Err(RangeHeaderError::Malformed("Range header is malformed"));
+    }
+    if !start_text.bytes().all(|byte| byte.is_ascii_digit())
+        || !end_text.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(RangeHeaderError::Malformed("Range header is malformed"));
+    }
+    let parse = |text: &str| {
+        text.parse::<u64>()
+            .map_err(|_| RangeHeaderError::Malformed("Range header is out of range"))
+    };
+    if length == 0 {
+        return Err(RangeHeaderError::Unsatisfiable);
+    }
+    let (start, end) = if start_text.is_empty() {
+        let suffix = parse(end_text)?;
+        if suffix == 0 {
+            return Err(RangeHeaderError::Unsatisfiable);
+        }
+        (length.saturating_sub(suffix), length - 1)
+    } else {
+        let start = parse(start_text)?;
+        if start >= length {
+            return Err(RangeHeaderError::Unsatisfiable);
+        }
+        let end = if end_text.is_empty() {
+            length - 1
+        } else {
+            let end = parse(end_text)?;
+            if end < start {
+                return Err(RangeHeaderError::Unsatisfiable);
+            }
+            end.min(length - 1)
+        };
+        (start, end)
+    };
+    Ok(Some((start, end)))
+}
+
 fn respond_frame_image(
     stream: &mut TcpStream,
     state: &ApiState,
@@ -1094,6 +1306,7 @@ fn respond_frame_image(
     accounting: &mut RequestAccounting<'_>,
     id: i64,
     raw: bool,
+    range_header: Option<&str>,
 ) -> io::Result<()> {
     let Some(index) = open_reader(state) else {
         return send_internal_error(stream, shutdown, state.request_timeout, accounting);
@@ -1191,14 +1404,52 @@ fn respond_frame_image(
         );
     };
     match resolve_safe_image_file(output_root, &frame.camera_id, &filename) {
-        Ok((file, length)) => send_image_response(
-            stream,
-            file,
-            length,
-            shutdown,
-            state.request_timeout,
-            accounting,
-        ),
+        Ok((file, length)) => {
+            let range = match range_header {
+                Some(value) => match parse_byte_range(value, length) {
+                    Ok(range) => range,
+                    Err(RangeHeaderError::Malformed(message)) => {
+                        return send_error(
+                            stream,
+                            "400 Bad Request",
+                            "X-Content-Type-Options: nosniff\r\n",
+                            "invalid_range",
+                            message,
+                            shutdown,
+                            state.request_timeout,
+                            accounting,
+                        );
+                    }
+                    Err(RangeHeaderError::Unsatisfiable) => {
+                        let headers = format!(
+                            "Accept-Ranges: bytes\r\n\
+                             Content-Range: bytes */{length}\r\n\
+                             X-Content-Type-Options: nosniff\r\n"
+                        );
+                        return send_error(
+                            stream,
+                            "416 Range Not Satisfiable",
+                            &headers,
+                            "range_not_satisfiable",
+                            "requested range is not satisfiable",
+                            shutdown,
+                            state.request_timeout,
+                            accounting,
+                        );
+                    }
+                },
+                None => None,
+            };
+            send_image_response(
+                stream,
+                file,
+                length,
+                range,
+                shutdown,
+                state.request_timeout,
+                accounting,
+            )
+        }
         Err(message) => send_error(
             stream,
             "404 Not Found",
@@ -1216,22 +1467,41 @@ fn send_image_response(
     stream: &mut TcpStream,
     mut file: File,
     length: u64,
+    range: Option<(u64, u64)>,
     shutdown: &AtomicBool,
     timeout: Duration,
     accounting: &mut RequestAccounting<'_>,
 ) -> io::Result<()> {
-    accounting.record(ApiStatus::Ok, None);
+    let (status, content_length, range_headers, remaining) = match range {
+        Some((start, end)) => {
+            accounting.record(ApiStatus::PartialContent, None);
+            file.seek(SeekFrom::Start(start))?;
+            (
+                "206 Partial Content",
+                end - start + 1,
+                format!("Content-Range: bytes {start}-{end}/{length}\r\n"),
+                end - start + 1,
+            )
+        }
+        None => {
+            accounting.record(ApiStatus::Ok, None);
+            ("200 OK", length, String::new(), length)
+        }
+    };
     let headers = format!(
-        "HTTP/1.1 200 OK\r\n\
+        "HTTP/1.1 {status}\r\n\
          Content-Type: {JPEG_CONTENT_TYPE}\r\n\
-         Content-Length: {length}\r\n\
+         Content-Length: {content_length}\r\n\
+         Accept-Ranges: bytes\r\n\
+         {range_headers}\
+         X-Content-Type-Options: nosniff\r\n\
          Connection: close\r\n\
          \r\n"
     );
     let deadline = Instant::now() + timeout;
     write_all_with_deadline(stream, headers.as_bytes(), shutdown, deadline)?;
     let mut buffer = vec![0u8; IMAGE_CHUNK_BYTES];
-    let mut remaining = length;
+    let mut remaining = remaining;
     while remaining > 0 {
         if shutdown.load(Ordering::Relaxed) || Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -1354,6 +1624,22 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+fn parse_frame_sort(value: &str) -> std::result::Result<FrameSort, String> {
+    match value {
+        "newest" => Ok(FrameSort::Newest),
+        "oldest" => Ok(FrameSort::Oldest),
+        _ => Err("sort must be newest or oldest".to_string()),
+    }
+}
+
+fn parse_bool_param(name: &str, value: &str) -> std::result::Result<bool, String> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("{name} must be true or false")),
+    }
+}
+
 fn parse_frames_query(
     pairs: &[(String, String)],
     state: &ApiState,
@@ -1365,6 +1651,8 @@ fn parse_frames_query(
     let mut limit = state.default_limit;
     let mut offset = None;
     let mut cursor_value = None;
+    let mut sort = FrameSort::Newest;
+    let mut include_total = false;
     for (key, value) in pairs {
         match key.as_str() {
             "camera" => {
@@ -1412,6 +1700,12 @@ fn parse_frames_query(
                 }
                 cursor_value = Some(value.clone());
             }
+            "sort" => {
+                sort = parse_frame_sort(value)?;
+            }
+            "include_total" => {
+                include_total = parse_bool_param("include_total", value)?;
+            }
             other => return Err(format!("unknown query parameter {other:?}")),
         }
     }
@@ -1425,7 +1719,11 @@ fn parse_frames_query(
             if offset.is_some() {
                 return Err("cursor and offset are mutually exclusive".to_string());
             }
-            Some(decode_cursor(&value)?)
+            let cursor = decode_cursor(&value)?;
+            if cursor.sort != sort {
+                return Err("cursor does not match sort".to_string());
+            }
+            Some(cursor)
         }
         None => None,
     };
@@ -1442,22 +1740,76 @@ fn parse_frames_query(
         limit,
         offset,
         cursor,
+        sort,
+        include_total,
     })
 }
 
-fn encode_cursor(frame: &FrameSummary) -> Option<String> {
+fn parse_frame_context_query(
+    pairs: &[(String, String)],
+) -> std::result::Result<FrameContextQuery, String> {
+    let mut camera_id = None;
+    let mut label = None;
+    let mut from_unix_ns = None;
+    let mut to_unix_ns = None;
+    let mut sort = FrameSort::Newest;
+    for (key, value) in pairs {
+        match key.as_str() {
+            "camera" => {
+                if value.is_empty() {
+                    return Err("camera must not be empty".to_string());
+                }
+                camera_id = Some(value.clone());
+            }
+            "label" => {
+                if value.is_empty() {
+                    return Err("label must not be empty".to_string());
+                }
+                label = Some(value.clone());
+            }
+            "from_unix_ns" => {
+                from_unix_ns = Some(parse_timestamp_param("from_unix_ns", value)?);
+            }
+            "to_unix_ns" => {
+                to_unix_ns = Some(parse_timestamp_param("to_unix_ns", value)?);
+            }
+            "sort" => {
+                sort = parse_frame_sort(value)?;
+            }
+            other => return Err(format!("unknown query parameter {other:?}")),
+        }
+    }
+    if let (Some(from), Some(to)) = (from_unix_ns, to_unix_ns) {
+        if from > to {
+            return Err("from_unix_ns must not exceed to_unix_ns".to_string());
+        }
+    }
+    Ok(FrameContextQuery {
+        camera_id,
+        label,
+        from_unix_ns,
+        to_unix_ns,
+        sort,
+    })
+}
+
+fn encode_cursor(frame: &FrameSummary, sort: FrameSort) -> Option<String> {
     let camera = frame.camera_id.as_bytes();
     let filename = frame.filename.as_bytes();
     let camera_len = u32::try_from(camera.len()).ok()?;
     let filename_len = u32::try_from(filename.len()).ok()?;
+    let (version, prefix) = match sort {
+        FrameSort::Newest => (CURSOR_VERSION, CURSOR_PREFIX),
+        FrameSort::Oldest => (SORTED_CURSOR_VERSION, SORTED_CURSOR_PREFIX),
+    };
     let mut payload = Vec::with_capacity(1 + 8 + 4 + camera.len() + 4 + filename.len());
-    payload.push(CURSOR_VERSION);
+    payload.push(version);
     payload.extend_from_slice(&frame.timestamp_unix_ns.to_be_bytes());
     payload.extend_from_slice(&camera_len.to_be_bytes());
     payload.extend_from_slice(camera);
     payload.extend_from_slice(&filename_len.to_be_bytes());
     payload.extend_from_slice(filename);
-    let encoded = format!("{CURSOR_PREFIX}{}", base64_url_encode(&payload));
+    let encoded = format!("{prefix}{}", base64_url_encode(&payload));
     (encoded.len() <= MAX_API_CURSOR_BYTES).then_some(encoded)
 }
 
@@ -1470,7 +1822,12 @@ fn decode_cursor(value: &str) -> std::result::Result<FrameCursor, String> {
             "cursor must be at most {MAX_API_CURSOR_BYTES} bytes"
         ));
     }
-    let Some(encoded) = value.strip_prefix(CURSOR_PREFIX) else {
+    let (encoded, expected_version, sort) = if let Some(encoded) = value.strip_prefix(CURSOR_PREFIX)
+    {
+        (encoded, CURSOR_VERSION, FrameSort::Newest)
+    } else if let Some(encoded) = value.strip_prefix(SORTED_CURSOR_PREFIX) {
+        (encoded, SORTED_CURSOR_VERSION, FrameSort::Oldest)
+    } else {
         return Err("cursor is not a supported version".to_string());
     };
     let bytes = base64_url_decode(encoded).ok_or_else(|| "cursor is malformed".to_string())?;
@@ -1479,7 +1836,7 @@ fn decode_cursor(value: &str) -> std::result::Result<FrameCursor, String> {
         return Err("cursor is malformed".to_string());
     };
     rest = remaining;
-    if version != CURSOR_VERSION {
+    if version != expected_version {
         return Err("cursor is not a supported version".to_string());
     }
     let timestamp_bytes = take_cursor_bytes(&mut rest, 8)?;
@@ -1523,6 +1880,7 @@ fn decode_cursor(value: &str) -> std::result::Result<FrameCursor, String> {
         timestamp_unix_ns,
         camera_id,
         filename,
+        sort,
     })
 }
 
@@ -2571,6 +2929,9 @@ mod tests {
                 limit: 50,
                 offset: 0,
                 cursor: None,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap();
         let mut ids = std::collections::HashMap::new();
@@ -3000,7 +3361,7 @@ mod tests {
             height: 360,
             detection_count: 0,
         };
-        let cursor = encode_cursor(&summary).unwrap();
+        let cursor = encode_cursor(&summary, FrameSort::Newest).unwrap();
         assert!(cursor.starts_with("v1."));
         assert!(cursor.len() <= MAX_API_CURSOR_BYTES);
         assert!(cursor[3..]
@@ -3014,6 +3375,7 @@ mod tests {
                 timestamp_unix_ns: summary.timestamp_unix_ns,
                 camera_id: summary.camera_id,
                 filename: summary.filename,
+                sort: FrameSort::Newest,
             }
         );
 
@@ -3131,6 +3493,9 @@ mod tests {
                 limit: 100,
                 offset: 0,
                 cursor: None,
+
+                sort: FrameSort::Newest,
+                include_total: false,
             })
             .unwrap();
         page.frames
@@ -3156,6 +3521,9 @@ mod tests {
                         limit: 100,
                         offset: 0,
                         cursor: None,
+
+                        sort: FrameSort::Newest,
+                        include_total: false,
                     })
                     .unwrap()
                     .frames
@@ -3174,6 +3542,9 @@ mod tests {
                         limit: 100,
                         offset: 0,
                         cursor: None,
+
+                        sort: FrameSort::Newest,
+                        include_total: false,
                     })
                     .unwrap()
                     .frames
@@ -3580,5 +3951,317 @@ mod tests {
         );
         drop(slow);
         drop(slow_shutdown);
+    }
+    #[test]
+    fn frames_totals_sorting_and_sorted_cursors_are_additive_and_strict() {
+        let (directory, path) = fixture();
+        let server = ApiServer::start(&path, directory.path(), &config()).unwrap();
+        let address = server.local_addr();
+
+        let (_, default_body) = get_json(address, "/frames?camera=cam0&limit=1");
+        assert!(default_body.get("total").is_none(), "{default_body}");
+        assert_eq!(default_body["has_more"], true);
+        assert!(default_body["next_cursor"]
+            .as_str()
+            .unwrap()
+            .starts_with("v1."));
+
+        let (_, total_body) = get_json(address, "/frames?camera=cam0&limit=1&include_total=true");
+        assert_eq!(total_body["total"], 2);
+        assert_eq!(total_body["count"], 1);
+        assert_eq!(total_body["frames"][0]["filename"], "frame00000002.jpg");
+
+        let (_, offset_total) = get_json(
+            address,
+            "/frames?label=person&limit=1&offset=1&include_total=true",
+        );
+        assert_eq!(offset_total["total"], 2);
+        assert_eq!(offset_total["count"], 1);
+        assert_eq!(offset_total["frames"][0]["camera_id"], "cam1");
+
+        let (_, oldest) = get_json(address, "/frames?sort=oldest&limit=5&include_total=true");
+        assert_eq!(oldest["total"], 4);
+        let oldest_ids: Vec<i64> = oldest["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(oldest_ids, vec![1, 2, 3, 4]);
+        assert_eq!(oldest["frames"][0]["filename"], "frame00000001.jpg");
+        assert_eq!(oldest["frames"][0]["camera_id"], "cam0");
+
+        let (_, first_oldest_page) = get_json(address, "/frames?sort=oldest&limit=2");
+        assert_eq!(first_oldest_page["count"], 2);
+        assert_eq!(first_oldest_page["has_more"], true);
+        let oldest_cursor = first_oldest_page["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(oldest_cursor.starts_with("v2."), "{oldest_cursor}");
+        let (_, second_oldest_page) = get_json(
+            address,
+            &format!("/frames?sort=oldest&limit=2&cursor={oldest_cursor}"),
+        );
+        let second_ids: Vec<i64> = second_oldest_page["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(second_ids, vec![3, 4]);
+        assert_eq!(second_oldest_page["has_more"], false);
+        assert_eq!(second_oldest_page["next_cursor"], serde_json::Value::Null);
+
+        let newest_cursor = default_body["next_cursor"].as_str().unwrap();
+        for route in [
+            format!("/frames?cursor={newest_cursor}&sort=oldest"),
+            format!("/frames?cursor={oldest_cursor}"),
+            "/frames?sort=sideways".to_string(),
+            "/frames?sort=".to_string(),
+            "/frames?include_total=yes".to_string(),
+            "/frames?include_total=".to_string(),
+        ] {
+            let (headers, body) = get_json(address, &route);
+            assert!(
+                headers.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{route}: {headers}"
+            );
+            assert_eq!(body["error"]["code"], "invalid_query", "{route}: {body}");
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn frame_context_endpoint_reconstructs_filtered_neighbors_and_is_strict() {
+        let (directory, path) = fixture();
+        let server = ApiServer::start(&path, directory.path(), &config()).unwrap();
+        let address = server.local_addr();
+
+        let (headers, context) = get_json(address, "/frames/3/neighbors");
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(headers.contains("Content-Type: application/json; charset=utf-8"));
+        assert_eq!(context["id"], 3);
+        assert_eq!(context["in_result"], true);
+        assert_eq!(context["position"], 2);
+        assert_eq!(context["total"], 4);
+        assert_eq!(context["previous"]["id"], 4);
+        assert_eq!(context["previous"]["camera_id"], "cam2");
+        assert_eq!(context["next"]["id"], 1);
+        assert_eq!(context["next"]["filename"], "frame00000001.jpg");
+
+        let (_, oldest) = get_json(
+            address,
+            "/frames/1/neighbors?camera=cam0&sort=oldest&from_unix_ns=1700000000000000000",
+        );
+        assert_eq!(oldest["in_result"], true);
+        assert_eq!(oldest["position"], 1);
+        assert_eq!(oldest["total"], 2);
+        assert_eq!(oldest["previous"], serde_json::Value::Null);
+        assert_eq!(oldest["next"]["id"], 3);
+
+        let (_, laste) = get_json(address, "/frames/3/neighbors?camera=cam0&sort=oldest");
+        assert_eq!(laste["position"], 2);
+        assert_eq!(laste["next"], serde_json::Value::Null);
+        assert_eq!(laste["previous"]["id"], 1);
+
+        let (_, excluded) = get_json(address, "/frames/1/neighbors?label=dog");
+        assert_eq!(excluded["in_result"], false);
+        assert_eq!(excluded["position"], serde_json::Value::Null);
+        assert_eq!(excluded["total"], 1);
+        assert_eq!(excluded["previous"], serde_json::Value::Null);
+        assert_eq!(excluded["next"], serde_json::Value::Null);
+
+        let response = send_request(
+            address,
+            b"GET /frames/999/neighbors HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_error(&response, "404 Not Found", "not_found");
+        let response = send_request(
+            address,
+            b"GET /frames/abc/neighbors HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_error(&response, "400 Bad Request", "invalid_id");
+        let response = send_request(
+            address,
+            b"POST /frames/1/neighbors HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_error(&response, "405 Method Not Allowed", "method_not_allowed");
+        for route in [
+            "/frames/1/neighbors?limit=1",
+            "/frames/1/neighbors?offset=0",
+            "/frames/1/neighbors?cursor=v1.abc",
+            "/frames/1/neighbors?include_total=true",
+            "/frames/1/neighbors?sort=sideways",
+            "/frames/1/neighbors?from_unix_ns=2&to_unix_ns=1",
+            "/frames/1/neighbors?camera=",
+        ] {
+            let (headers, body) = get_json(address, route);
+            assert!(
+                headers.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{route}: {headers}"
+            );
+            assert_eq!(body["error"]["code"], "invalid_query", "{route}: {body}");
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn image_routes_support_single_byte_ranges_and_strict_range_validation() {
+        let (_directory, path, output_root, first_id, second_id) = create_image_fixture();
+        let server =
+            ApiServer::start(&path, &output_root, &config_with_serve_images(true)).unwrap();
+        let address = server.local_addr();
+        let metrics = server.metrics();
+        let annotated = fs::read(output_root.join("cam0/frame00000001.jpg")).unwrap();
+        let raw = fs::read(output_root.join("cam0/frame00000001_raw.jpg")).unwrap();
+
+        let response = send_request_bytes(
+            address,
+            format!("GET /frames/{first_id}/image HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+        );
+        let (headers, body) = split_binary_response(&response);
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(headers.contains("Accept-Ranges: bytes\r\n"), "{headers}");
+        assert!(
+            headers.contains("X-Content-Type-Options: nosniff\r\n"),
+            "{headers}"
+        );
+        assert_eq!(body, annotated);
+
+        let range_cases: [(&str, usize, usize, &str); 4] = [
+            ("bytes=0-9", 0, 10, "bytes 0-9/200000"),
+            ("bytes=10-13", 10, 14, "bytes 10-13/200000"),
+            (
+                "bytes=199990-",
+                199_990,
+                200_000,
+                "bytes 199990-199999/200000",
+            ),
+            ("bytes=-5", 199_995, 200_000, "bytes 199995-199999/200000"),
+        ];
+        for (range, start, end, content_range) in range_cases {
+            let request = format!(
+                "GET /frames/{first_id}/image HTTP/1.1\r\nHost: localhost\r\nRange: {range}\r\n\r\n"
+            );
+            let response = send_request_bytes(address, request.as_bytes());
+            let (headers, body) = split_binary_response(&response);
+            assert!(
+                headers.starts_with("HTTP/1.1 206 Partial Content\r\n"),
+                "{range}: {headers}"
+            );
+            assert!(
+                headers.contains(&format!("Content-Range: {content_range}\r\n")),
+                "{range}: {headers}"
+            );
+            assert!(
+                headers.contains(&format!("Content-Length: {}\r\n", end - start)),
+                "{range}: {headers}"
+            );
+            assert!(headers.contains("Accept-Ranges: bytes\r\n"), "{headers}");
+            assert!(
+                headers.contains("X-Content-Type-Options: nosniff\r\n"),
+                "{headers}"
+            );
+            assert_eq!(body, annotated[start..end], "{range}");
+        }
+
+        let response = send_request_bytes(
+            address,
+            format!(
+                "GET /frames/{first_id}/raw HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-6\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let (headers, body) = split_binary_response(&response);
+        assert!(
+            headers.starts_with("HTTP/1.1 206 Partial Content\r\n"),
+            "{headers}"
+        );
+        assert_eq!(body, raw[2..7]);
+
+        for range in [
+            "bytes=200000-",
+            "bytes=5-4",
+            "bytes=-0",
+            "bytes=200000-200001",
+        ] {
+            let request = format!(
+                "GET /frames/{first_id}/image HTTP/1.1\r\nHost: localhost\r\nRange: {range}\r\n\r\n"
+            );
+            let response = send_request_bytes(address, request.as_bytes());
+            let (headers, body) = split_binary_response(&response);
+            assert!(
+                headers.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"),
+                "{range}: {headers}"
+            );
+            assert!(
+                headers.contains("Content-Range: bytes */200000\r\n"),
+                "{range}: {headers}"
+            );
+            assert!(headers.contains("Content-Type: application/json; charset=utf-8\r\n"));
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "range_not_satisfiable", "{body}");
+        }
+        for range in [
+            "items=0-1",
+            "bytes=abc",
+            "bytes=1-2,3-4",
+            "bytes=1",
+            "bytes=",
+            "",
+        ] {
+            let request = format!(
+                "GET /frames/{first_id}/image HTTP/1.1\r\nHost: localhost\r\nRange: {range}\r\n\r\n"
+            );
+            let response = send_request_bytes(address, request.as_bytes());
+            assert_binary_error(&response, "400 Bad Request", "invalid_range");
+        }
+        let duplicate = format!(
+            "GET /frames/{first_id}/image HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\nRange: bytes=2-3\r\n\r\n"
+        );
+        let response = send_request_bytes(address, duplicate.as_bytes());
+        assert_binary_error(&response, "400 Bad Request", "invalid_range");
+
+        let response = send_request_bytes(
+            address,
+            format!(
+                "GET /frames/{second_id}/image?x=1 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_binary_error(&response, "400 Bad Request", "invalid_query");
+        let response = send_request_bytes(
+            address,
+            format!(
+                "POST /frames/{first_id}/image HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_binary_error(&response, "405 Method Not Allowed", "method_not_allowed");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && metrics.snapshot().active_connections != 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snapshot = metrics.snapshot();
+        assert!(api_request_count(&snapshot, "frame_image", "206") >= 4);
+        assert_eq!(api_request_count(&snapshot, "frame_image", "416"), 4);
+        assert_eq!(api_request_count(&snapshot, "frame_image", "400"), 8);
+        assert!(api_request_count(&snapshot, "frame_raw", "206") >= 1);
+        assert!(snapshot.query_errors_total >= 8);
+
+        let disabled_server =
+            ApiServer::start(&path, &output_root, &config_with_serve_images(false)).unwrap();
+        let response = send_request_bytes(
+            disabled_server.local_addr(),
+            format!(
+                "GET /frames/{first_id}/image HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_binary_error(&response, "404 Not Found", "not_found");
+        disabled_server.stop();
+        server.stop();
     }
 }

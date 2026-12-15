@@ -1,15 +1,16 @@
 import { useEffect, useState } from 'preact/hooks';
-import { ApiError, errorMessage, fetchFrameDetail } from './api';
+import { ApiError, errorMessage, fetchFrameDetail, fetchFrameNeighbors } from './api';
 import { FrameImage } from './frame-image';
 import { formatUtcTimestampFull } from './time';
-import type { Detection, FrameDetail, FrameSummary } from './types';
-import { buildFrameDetailHash } from './url';
+import type { Detection, FrameDetail, FrameNeighbors, FrameSummary } from './types';
+import { buildFrameDetailHash, EMPTY_FILTERS, type FramesRouteState } from './url';
 
 interface FrameDetailProps {
   id: number;
   resultFrames: FrameSummary[];
   backHash: string;
   onNavigate: (hash: string) => void;
+  context?: FramesRouteState;
 }
 
 type DetectionTone = 'person' | 'car' | 'dog' | 'other';
@@ -137,7 +138,13 @@ export function DetectionOverlay({
   );
 }
 
-export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: FrameDetailProps) {
+export function FrameDetailView({
+  id,
+  resultFrames,
+  backHash,
+  onNavigate,
+  context,
+}: FrameDetailProps) {
   const [detail, setDetail] = useState<FrameDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -145,6 +152,10 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
   const [view, setView] = useState<'annotated' | 'raw'>('annotated');
   const [showOverlay, setShowOverlay] = useState(false);
   const [currentImageLoaded, setCurrentImageLoaded] = useState(false);
+  const [neighbors, setNeighbors] = useState<FrameNeighbors | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [contextRetryNonce, setContextRetryNonce] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -176,13 +187,75 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
   }, [id, retryNonce]);
 
   const currentIndex = resultFrames.findIndex((frame) => frame.id === id);
-  const previousFrame = currentIndex > 0 ? resultFrames[currentIndex - 1] : null;
-  const nextFrame =
-    currentIndex >= 0 && currentIndex < resultFrames.length - 1
-      ? resultFrames[currentIndex + 1]
-      : null;
+  const inMemory = currentIndex >= 0;
+  const contextFilters = context?.filters ?? EMPTY_FILTERS;
+
+  useEffect(() => {
+    if (inMemory) {
+      setNeighbors(null);
+      setContextLoading(false);
+      setContextError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setNeighbors(null);
+    setContextLoading(true);
+    setContextError(null);
+    fetchFrameNeighbors(id, contextFilters, controller.signal)
+      .then((response) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        setNeighbors(response);
+        setContextLoading(false);
+      })
+      .catch((requestError: unknown) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        setContextError(errorMessage(requestError));
+        setContextLoading(false);
+      });
+    return () => controller.abort();
+  }, [
+    id,
+    inMemory,
+    contextFilters.camera,
+    contextFilters.label,
+    contextFilters.fromUnixNs,
+    contextFilters.toUnixNs,
+    contextFilters.sort,
+    contextRetryNonce,
+  ]);
+
+  let previousFrame: FrameSummary | null = null;
+  let nextFrame: FrameSummary | null = null;
+  let positionLabel = 'Not in the loaded result set';
+  if (inMemory) {
+    previousFrame = currentIndex > 0 ? resultFrames[currentIndex - 1] : null;
+    nextFrame =
+      currentIndex < resultFrames.length - 1 ? resultFrames[currentIndex + 1] : null;
+    positionLabel = `${currentIndex + 1} of ${resultFrames.length}`;
+  } else if (neighbors) {
+    if (neighbors.in_result) {
+      previousFrame = neighbors.previous;
+      nextFrame = neighbors.next;
+      positionLabel =
+        neighbors.position !== null
+          ? `${neighbors.position} of ${neighbors.total}`
+          : `${neighbors.total} matching frames`;
+    } else {
+      positionLabel = `Not in the filtered result set (${neighbors.total} matching)`;
+    }
+  } else if (contextLoading) {
+    positionLabel = 'Loading result-set context…';
+  } else if (contextError) {
+    positionLabel = 'Result-set context unavailable';
+  }
   const previousId = previousFrame?.id;
   const nextId = nextFrame?.id;
+  const previousHash = previousId !== undefined ? buildFrameDetailHash(previousId, context) : null;
+  const nextHash = nextId !== undefined ? buildFrameDetailHash(nextId, context) : null;
 
   useEffect(() => {
     if (!detail) {
@@ -209,17 +282,17 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
           return;
         }
       }
-      if (event.key === '[' && previousId !== undefined) {
+      if (event.key === '[' && previousHash) {
         event.preventDefault();
-        onNavigate(buildFrameDetailHash(previousId));
-      } else if (event.key === ']' && nextId !== undefined) {
+        onNavigate(previousHash);
+      } else if (event.key === ']' && nextHash) {
         event.preventDefault();
-        onNavigate(buildFrameDetailHash(nextId));
+        onNavigate(nextHash);
       }
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [detail, previousId, nextId, onNavigate]);
+  }, [detail, previousHash, nextHash, onNavigate]);
 
   if (loading) {
     return (
@@ -327,6 +400,19 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
           </div>
         </div>
 
+        {!inMemory && contextError ? (
+          <div className="error-banner" role="alert">
+            <p>Result-set context unavailable: {contextError}</p>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setContextRetryNonce((value) => value + 1)}
+            >
+              Retry context
+            </button>
+          </div>
+        ) : null}
+
         <div className="viewport-stage">
           <div className="image-frame">
             <FrameImage
@@ -357,24 +443,20 @@ export function FrameDetailView({ id, resultFrames, backHash, onNavigate }: Fram
             type="button"
             className="btn"
             disabled={!previousFrame}
-            title="Previous (newer) frame in the current result set"
-            onClick={() => previousFrame && onNavigate(buildFrameDetailHash(previousFrame.id))}
+            title="Previous frame in the current result set"
+            onClick={() => previousHash && onNavigate(previousHash)}
           >
             <ChevronLeft />
             <span>Previous frame</span>
             <kbd>[</kbd>
           </button>
-          <span className="pos-indicator">
-            {currentIndex >= 0
-              ? `${currentIndex + 1} of ${resultFrames.length}`
-              : 'Not in the loaded result set'}
-          </span>
+          <span className="pos-indicator">{positionLabel}</span>
           <button
             type="button"
             className="btn"
             disabled={!nextFrame}
-            title="Next (older) frame in the current result set"
-            onClick={() => nextFrame && onNavigate(buildFrameDetailHash(nextFrame.id))}
+            title="Next frame in the current result set"
+            onClick={() => nextHash && onNavigate(nextHash)}
           >
             <kbd>]</kbd>
             <span>Next frame</span>

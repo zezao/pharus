@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useState } from 'preact/hooks';
 import { errorMessage, fetchCameras, fetchHealth, fetchLabels } from './api';
 import { FramesBrowser } from './frames';
 import { FrameDetailView } from './frame-detail';
 import { LatestView } from './latest';
 import type { CameraSummary, FrameSummary, Health } from './types';
-import { parseHash, type Route } from './url';
+import { buildFramesHash, parseHash, type Route } from './url';
 
 type Theme = 'light' | 'dark';
 
@@ -134,7 +134,6 @@ export function App() {
   const [labels, setLabels] = useState<string[]>([]);
   const [optionsError, setOptionsError] = useState<string | null>(null);
   const [resultFrames, setResultFrames] = useState<FrameSummary[]>([]);
-  const lastFramesHashRef = useRef('#/frames');
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -202,12 +201,6 @@ export function App() {
     return () => controller.abort();
   }, []);
 
-  useEffect(() => {
-    if (route.name === 'frames') {
-      lastFramesHashRef.current = window.location.hash || '#/frames';
-    }
-  }, [route]);
-
   const navigate = useCallback((hash: string) => {
     const normalized = hash.startsWith('#') ? hash : `#${hash}`;
     if (window.location.hash === normalized) {
@@ -215,10 +208,6 @@ export function App() {
       return;
     }
     window.location.hash = normalized;
-  }, []);
-
-  const persistFramesHash = useCallback((hash: string) => {
-    lastFramesHashRef.current = hash;
   }, []);
 
   const toggleTheme = () => {
@@ -313,13 +302,13 @@ export function App() {
           optionsError={optionsError}
           onNavigate={navigate}
           onResultFrames={setResultFrames}
-          onHashPersisted={persistFramesHash}
         />
       ) : route.name === 'frame-detail' ? (
         <FrameDetailView
           id={route.id}
           resultFrames={resultFrames}
-          backHash={lastFramesHashRef.current}
+          backHash={buildFramesHash(route.state)}
+          context={route.state}
           onNavigate={navigate}
         />
       ) : route.name === 'latest' ? (
