@@ -70,6 +70,13 @@ pub struct IndexedFrame {
     pub detections: Vec<Detection>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameCursor {
+    pub timestamp_unix_ns: u64,
+    pub camera_id: String,
+    pub filename: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameQuery {
     pub camera_id: Option<String>,
@@ -78,6 +85,14 @@ pub struct FrameQuery {
     pub to_unix_ns: Option<u64>,
     pub limit: usize,
     pub offset: u64,
+    pub cursor: Option<FrameCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameFile {
+    pub camera_id: String,
+    pub filename: String,
+    pub raw_filename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -359,12 +374,14 @@ impl SqliteIndex {
                 bail!("frame query start time must not exceed end time");
             }
         }
+        if query.cursor.is_some() && query.offset != 0 {
+            bail!("frame query cursor and offset are mutually exclusive");
+        }
         let fetch_limit = query
             .limit
             .checked_add(1)
             .context("frame query limit is too large")?;
         let limit = i64::try_from(fetch_limit).context("frame query limit is too large")?;
-        let offset = i64::try_from(query.offset).context("frame query offset is too large")?;
         let mut sql = String::from(
             "SELECT f.id, f.camera_id, f.filename, f.raw_filename, f.timestamp, \
              f.timestamp_unix_ns, f.width, f.height, \
@@ -394,16 +411,31 @@ impl SqliteIndex {
             clauses.push("f.timestamp_unix_ns <= ?");
             values.push(Value::Integer(to));
         }
+        if let Some(cursor) = &query.cursor {
+            let timestamp = i64::try_from(cursor.timestamp_unix_ns)
+                .context("frame cursor timestamp is too large")?;
+            clauses.push(
+                "(f.timestamp_unix_ns < ? OR \
+                  (f.timestamp_unix_ns = ? AND \
+                   (f.camera_id > ? OR (f.camera_id = ? AND f.filename > ?))))",
+            );
+            values.push(Value::Integer(timestamp));
+            values.push(Value::Integer(timestamp));
+            values.push(Value::Text(cursor.camera_id.clone()));
+            values.push(Value::Text(cursor.camera_id.clone()));
+            values.push(Value::Text(cursor.filename.clone()));
+        }
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&clauses.join(" AND "));
         }
-        sql.push_str(
-            " ORDER BY f.timestamp_unix_ns DESC, f.camera_id ASC, f.filename ASC \
-             LIMIT ? OFFSET ?",
-        );
+        sql.push_str(" ORDER BY f.timestamp_unix_ns DESC, f.camera_id ASC, f.filename ASC LIMIT ?");
         values.push(Value::Integer(limit));
-        values.push(Value::Integer(offset));
+        if query.cursor.is_none() {
+            let offset = i64::try_from(query.offset).context("frame query offset is too large")?;
+            sql.push_str(" OFFSET ?");
+            values.push(Value::Integer(offset));
+        }
 
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(values.iter()), |row| {
@@ -522,6 +554,21 @@ impl SqliteIndex {
             }
         }
         Ok(detail)
+    }
+
+    pub fn frame_file(&self, id: i64) -> Result<Option<FrameFile>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT camera_id, filename, raw_filename FROM frames WHERE id = ?1")?;
+        let mut rows = statement.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(FrameFile {
+            camera_id: row.get(0)?,
+            filename: row.get(1)?,
+            raw_filename: row.get(2)?,
+        }))
     }
 
     pub fn frame_count(&self) -> Result<u64> {
@@ -1081,6 +1128,7 @@ mod tests {
                 to_unix_ns: None,
                 limit: 2,
                 offset: 0,
+                cursor: None,
             })
             .unwrap();
         assert_eq!(page.frames.len(), 2);
@@ -1098,6 +1146,7 @@ mod tests {
                 to_unix_ns: None,
                 limit: 2,
                 offset: 2,
+                cursor: None,
             })
             .unwrap();
         assert_eq!(second.frames.len(), 2);
@@ -1116,6 +1165,7 @@ mod tests {
                 to_unix_ns: None,
                 limit: 10,
                 offset: 0,
+                cursor: None,
             })
             .unwrap();
         assert_eq!(persons.frames.len(), 1);
@@ -1129,6 +1179,7 @@ mod tests {
                 to_unix_ns: Some(1_700_000_001_000_000_000),
                 limit: 10,
                 offset: 0,
+                cursor: None,
             })
             .unwrap();
         assert_eq!(window.frames.len(), 1);
@@ -1142,6 +1193,7 @@ mod tests {
                 to_unix_ns: None,
                 limit: 10,
                 offset: 0,
+                cursor: None,
             })
             .unwrap();
         assert!(empty.frames.is_empty());
@@ -1244,5 +1296,226 @@ mod tests {
         );
         assert_eq!(handle.counters().dropped_disconnected, 1);
         let _ = path;
+    }
+
+    fn cursor_for(frame: &FrameSummary) -> FrameCursor {
+        FrameCursor {
+            timestamp_unix_ns: frame.timestamp_unix_ns,
+            camera_id: frame.camera_id.clone(),
+            filename: frame.filename.clone(),
+        }
+    }
+
+    fn query_with_cursor(
+        reader: &SqliteIndex,
+        camera_id: Option<&str>,
+        label: Option<&str>,
+        from_unix_ns: Option<u64>,
+        to_unix_ns: Option<u64>,
+        limit: usize,
+        cursor: Option<FrameCursor>,
+    ) -> FramePage {
+        reader
+            .query_frames(&FrameQuery {
+                camera_id: camera_id.map(str::to_string),
+                label: label.map(str::to_string),
+                from_unix_ns,
+                to_unix_ns,
+                limit,
+                offset: 0,
+                cursor,
+            })
+            .unwrap()
+    }
+
+    fn traverse_cursor_pages(
+        reader: &SqliteIndex,
+        camera_id: Option<&str>,
+        label: Option<&str>,
+        from_unix_ns: Option<u64>,
+        to_unix_ns: Option<u64>,
+        limit: usize,
+    ) -> Vec<FrameSummary> {
+        let mut frames = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = query_with_cursor(
+                reader,
+                camera_id,
+                label,
+                from_unix_ns,
+                to_unix_ns,
+                limit,
+                cursor.clone(),
+            );
+            assert!(page.frames.len() <= limit);
+            frames.extend(page.frames.iter().cloned());
+            if !page.has_more {
+                break;
+            }
+            cursor = page.frames.last().map(cursor_for);
+            assert!(cursor.is_some());
+        }
+        frames
+    }
+
+    #[test]
+    fn frame_file_returns_only_path_fields_and_missing_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("files.sqlite3");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        let mut frame = query_frame(
+            "cam0",
+            "frame00000001.jpg",
+            1_700_000_000_000_000_000,
+            vec![],
+        );
+        frame.raw_filename = Some("frame00000001_raw.jpg".to_string());
+        index.record_frame(&frame).unwrap();
+        drop(index);
+
+        let reader = SqliteIndex::open_read_only(&path).unwrap();
+        let file = reader.frame_file(1).unwrap().unwrap();
+        assert_eq!(file.camera_id, "cam0");
+        assert_eq!(file.filename, "frame00000001.jpg");
+        assert_eq!(file.raw_filename.as_deref(), Some("frame00000001_raw.jpg"));
+        assert!(reader.frame_file(999).unwrap().is_none());
+    }
+
+    #[test]
+    fn cursor_queries_traverse_ties_filters_and_pruned_positions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cursor.sqlite3");
+        let mut index = SqliteIndex::open(&path).unwrap();
+        let frames = [
+            query_frame(
+                "cam0",
+                "frame00000001.jpg",
+                1_000,
+                vec![detection("person", 0, 0.9)],
+            ),
+            query_frame(
+                "cam0",
+                "frame00000002.jpg",
+                1_000,
+                vec![detection("person", 0, 0.8), detection("car", 2, 0.7)],
+            ),
+            query_frame(
+                "cam1",
+                "frame00000001.jpg",
+                1_000,
+                vec![detection("dog", 16, 0.6)],
+            ),
+            query_frame(
+                "cam0",
+                "frame00000003.jpg",
+                2_000,
+                vec![detection("person", 0, 0.95)],
+            ),
+            query_frame(
+                "cam1",
+                "frame00000002.jpg",
+                2_000,
+                vec![detection("car", 2, 0.75)],
+            ),
+            query_frame("cam2", "frame00000001.jpg", 3_000, vec![]),
+        ];
+        for frame in &frames {
+            index.record_frame(frame).unwrap();
+        }
+        drop(index);
+
+        let reader = SqliteIndex::open_read_only(&path).unwrap();
+        let all = query_with_cursor(&reader, None, None, None, None, 10, None);
+        assert_eq!(all.frames.len(), 6);
+        assert!(!all.has_more);
+        assert_eq!(all.frames[0].camera_id, "cam2");
+        assert_eq!(all.frames[1].camera_id, "cam0");
+        assert_eq!(all.frames[1].filename, "frame00000003.jpg");
+        assert_eq!(all.frames[2].camera_id, "cam1");
+        assert_eq!(all.frames[3].camera_id, "cam0");
+        assert_eq!(all.frames[3].filename, "frame00000001.jpg");
+        assert_eq!(all.frames[4].camera_id, "cam0");
+        assert_eq!(all.frames[4].filename, "frame00000002.jpg");
+        assert_eq!(all.frames[5].camera_id, "cam1");
+
+        let paged = traverse_cursor_pages(&reader, None, None, None, None, 2);
+        assert_eq!(
+            paged.iter().map(|frame| frame.id).collect::<Vec<_>>(),
+            all.frames.iter().map(|frame| frame.id).collect::<Vec<_>>()
+        );
+
+        let cam0 = traverse_cursor_pages(&reader, Some("cam0"), None, None, None, 1);
+        assert_eq!(cam0.len(), 3);
+        assert!(cam0.iter().all(|frame| frame.camera_id == "cam0"));
+        assert_eq!(cam0[0].filename, "frame00000003.jpg");
+        assert_eq!(cam0[1].filename, "frame00000001.jpg");
+        assert_eq!(cam0[2].filename, "frame00000002.jpg");
+
+        let persons = traverse_cursor_pages(&reader, None, Some("person"), None, None, 1);
+        assert_eq!(persons.len(), 3);
+        assert!(persons
+            .iter()
+            .all(|frame| frame.filename != "frame00000002.jpg"
+                || frame.camera_id == "cam0"
+                || frame.camera_id == "cam1"));
+        assert_eq!(persons[0].filename, "frame00000003.jpg");
+        assert_eq!(persons[1].camera_id, "cam0");
+        assert_eq!(persons[1].filename, "frame00000001.jpg");
+        assert_eq!(persons[2].filename, "frame00000002.jpg");
+
+        let window = traverse_cursor_pages(&reader, None, None, Some(1_000), Some(2_000), 2);
+        assert_eq!(window.len(), 5);
+        assert_eq!(
+            window.iter().map(|frame| frame.id).collect::<Vec<_>>(),
+            all.frames[1..]
+                .iter()
+                .map(|frame| frame.id)
+                .collect::<Vec<_>>()
+        );
+
+        let first_cursor = cursor_for(&all.frames[0]);
+        let next = query_with_cursor(&reader, None, None, None, None, 2, Some(first_cursor));
+        assert_eq!(next.frames.len(), 2);
+        assert_eq!(next.frames[0].id, all.frames[1].id);
+        assert_eq!(next.frames[1].id, all.frames[2].id);
+
+        let mut writable = SqliteIndex::open(&path).unwrap();
+        assert!(writable.remove_frame("cam2", "frame00000001.jpg").unwrap());
+        assert!(writable.remove_frame("cam0", "frame00000003.jpg").unwrap());
+        drop(writable);
+        let after_prune = query_with_cursor(
+            &reader,
+            None,
+            None,
+            None,
+            None,
+            2,
+            Some(cursor_for(&all.frames[1])),
+        );
+        assert_eq!(after_prune.frames.len(), 2);
+        assert_eq!(after_prune.frames[0].id, all.frames[2].id);
+        assert_eq!(after_prune.frames[1].id, all.frames[3].id);
+        let pruned_first_cursor = query_with_cursor(
+            &reader,
+            None,
+            None,
+            None,
+            None,
+            2,
+            Some(cursor_for(&all.frames[0])),
+        );
+        assert_eq!(pruned_first_cursor.frames[0].id, all.frames[2].id);
+
+        let conflict = reader.query_frames(&FrameQuery {
+            camera_id: None,
+            label: None,
+            from_unix_ns: None,
+            to_unix_ns: None,
+            limit: 2,
+            offset: 1,
+            cursor: Some(cursor_for(&all.frames[0])),
+        });
+        assert!(conflict.is_err());
     }
 }

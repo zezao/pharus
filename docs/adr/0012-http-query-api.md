@@ -10,6 +10,7 @@
   - [ADR 0006](0006-structured-detection-metadata.md)
   - [ADR 0010](0010-events-and-metrics.md)
   - [ADR 0011](0011-sqlite-index.md)
+  - [ADR 0013](0013-api-images-metrics-cursors.md)
 
 ## Context
 
@@ -216,8 +217,11 @@ Non-numeric, zero, negative, or out-of-range ids return `400 invalid_id`.
 Missing frames return `404 not_found`. Query parameters on this endpoint are
 rejected with `400 invalid_query`.
 
-There are no mutation endpoints, no JPEG/file-serving endpoints, and no
-sidecar parsing in the API. Unknown routes return `404 not_found`.
+There are no mutation endpoints and no sidecar parsing in the API. The initial
+E3 API did not serve JPEG files; [ADR 0013](0013-api-images-metrics-cursors.md)
+adds opt-in, path-safe saved-image routes, API metrics, and cursor pagination
+without changing the read-only default or the existing JSON response fields.
+Unknown routes return `404 not_found`.
 
 ### Security and scope
 
@@ -247,8 +251,9 @@ Negative:
 
 - The API requires `index.enabled = true`; it does not backfill old frames and
   cannot query indexes with other schema versions.
-- Query pages are offset-based and capped at `offset <= 1_000_000`; there is
-  no total count, cursor pagination, sorting selection, or full-text search.
+- Offset pages are capped at `offset <= 1_000_000`; there is no total count,
+  sorting selection, or full-text search. [ADR 0013](0013-api-images-metrics-cursors.md)
+  adds opaque cursor pagination while preserving bounded offset paging.
 - Each request opens a fresh read-only SQLite connection and decodes its JSON
   in a worker thread; this is simple and isolated but slightly more expensive
   than a connection pool.
@@ -291,15 +296,18 @@ future endpoint can add richer filters deliberately.
 
 ## Follow-up
 
-- E4 web UI can consume `/health`, `/frames`, and `/frames/{id}`; any
-  thumbnail/file-serving route needs its own path-safety and authorization
-  design.
-- Consider connection reuse/pooling or cursor pagination if request volume
-  grows; keep result and worker bounds.
+- Done in [ADR 0013](0013-api-images-metrics-cursors.md): opt-in path-safe
+  saved-frame image/raw serving (`api.serve_images`, default false), API
+  request/lifecycle metrics in the existing Prometheus endpoint, and opaque
+  cursor pagination for `/frames` while keeping offset paging and existing
+  JSON response fields.
+- E4 web UI can consume `/health`, `/frames`, `/frames/{id}`, and, when enabled,
+  `/frames/{id}/image` and `/frames/{id}/raw`; thumbnails/range requests still
+  need their own design.
+- Consider connection reuse/pooling if request volume grows; keep result and
+  worker bounds.
 - If public deployment is needed, add TLS/auth or document a reverse-proxy
   setup with rate limiting.
-- Optional future work: expose API request counters in Prometheus, add
-  configurable sort/cursor parameters, or serve saved JPEGs explicitly.
 - Covered by tests: config defaults/validation, read-only query filtering,
   ordering, pagination and JSON schema, HTTP method/route/query/malformed/
   oversized/limit handling, slow-client isolation, connection limit, busy

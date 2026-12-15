@@ -15,7 +15,8 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 3. Observability: structured metadata (B1), Rust detection decoding (C1),
    label filters (A4), raw frames (A6), per-camera statistics (B2), typed
    events (B3), the Prometheus metrics endpoint (B4), the SQLite index (E1),
-   and the read-only HTTP query API (E3) are done.
+   and the read-only HTTP query API (E3) with image serving, API metrics, and
+   cursor pagination are done.
 4. Recording (D1) and the remaining detection/application features (C, E).
 5. Platform work (F) and the engineering experiments (G3, G4) as interest
    dictates.
@@ -38,7 +39,7 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 | B1 | Structured metadata (JSON next to each JPEG) with labels, scores, boxes, time | **Done, optional:** `output.metadata = true` (default `false`) | Adds an `appsink` branch on the detector output and decodes tensors in Rust (see C1). Writes `<jpeg-stem>.json` in both counter and timestamp modes with labels/classes, scores, boxes, and UTC time; collision-safe across restarts and mode changes, removed with pruned frames, and never overwrites unrelated files. See [ADR 0006](adr/0006-structured-detection-metadata.md) |
 | B2 | Statistics and counters per camera (frames in, dropped, detections, latency) | **Done:** periodic and on-stop stats logs; `supervision.stats_interval_seconds = 60` by default, 0 disables | Native `videorate` `in`/`out`/`drop`, `queue` current levels, `tensor_filter` `latency=1`, and `multifilesink` sink stats; the supervisor reuses the detection `appsink` decoder for detection counts and accumulates deltas across pipeline restarts. See [ADR 0009](adr/0009-camera-statistics.md) |
 | B3 | Typed event model with a bounded non-blocking channel to a consumer | **Done:** `DaemonEvent`, `EventPublisher`/`EventReceiver` on bounded `std::sync::mpsc::sync_channel`, non-blocking `try_send`, explicit drop counters, ordered `EventConsumer` and graceful drain | No async runtime; camera supervisors only `try_send` and never block on consumers. See [ADR 0010](adr/0010-events-and-metrics.md) |
-| B4 | Metrics endpoint (Prometheus style) | **Done, optional:** `metrics.enabled = false` by default, loopback `bind = "127.0.0.1:9100"`, bounded `event_queue_capacity = 256` | Dependency-free `std::net::TcpListener` serves `GET /metrics` in Prometheus text format from B2 `CameraStats` plus lifecycle/event/process health counters; slow/malformed clients are isolated and bind failures fail fast. See [ADR 0010](adr/0010-events-and-metrics.md) |
+| B4 | Metrics endpoint (Prometheus style) | **Done, optional:** `metrics.enabled = false` by default, loopback `bind = "127.0.0.1:9100"`, bounded `event_queue_capacity = 256` | Dependency-free `std::net::TcpListener` serves `GET /metrics` in Prometheus text format from B2 `CameraStats` plus lifecycle/event/process health counters and additive fixed-label API metrics (`pharus_api_*`); slow/malformed clients are isolated and bind failures fail fast. See [ADR 0010](adr/0010-events-and-metrics.md) and [ADR 0013](adr/0013-api-images-metrics-cursors.md) |
 | B5 | Benchmark table: CPU %, latency, and frame delivery for 1, 2, and 4 cameras on the Coral and on the CPU | **Done:** Spike 0001 has both full tables and the README has the summary | The `spikes/shared-detector` harness produced the 1 / 2 / 4 CPU runs; re-run it after upgrades |
 
 ## C. Detection features
@@ -66,16 +67,21 @@ GStreamer or NNStreamer components first, so the Rust code stays small. The
 |---|---|---|---|
 | E1 | SQLite index of detections and files | **Done, optional:** `[index] enabled = false` by default, `path = "pharus-index.sqlite3"` | `src/index.rs` consumes `FrameSaved`/`FramePruned` events from the typed stream through a second bounded non-blocking queue into a dedicated `rusqlite` writer thread. Stores frames (camera, filename, optional raw sibling, UTC time, dimensions) and per-detection label/class/score/boxes; idempotent duplicates, persists across restarts, prunes rows with caps/retention, and works without metadata sidecars. Requires a supported Rust decoder mode and fails startup clearly on path/schema errors. See [ADR 0011](adr/0011-sqlite-index.md) |
 | E2 | MQTT | Needs B3 | A consumer of the event stream |
-| E3 | HTTP API | **Done, optional:** `[api] enabled = false` by default, requires `index.enabled = true`, loopback `bind = "127.0.0.1:8080"`, bounded `max_connections = 16`, `request_timeout_ms = 2000`, `default_limit = 50`, `max_limit = 200` | Dependency-free `std::net` JSON server in `src/api.rs`: `GET /health`, `GET /frames` with camera/label/time-range filters and bounded limit/offset pagination, and `GET /frames/{id}` with detections. Read-only SQLite connections with busy timeout and WAL readers, parameterized queries, deterministic newest-first ordering, bounded workers/timeouts, strict method/route/query handling, and JSON errors; no mutation endpoints, TLS, or auth. See [ADR 0012](adr/0012-http-query-api.md) |
-| E4 | Web UI | Needs E3 | Separate front end; can consume `/health`, `/frames`, and `/frames/{id}` |
+| E3 | HTTP API | **Done, optional:** `[api] enabled = false` by default, requires `index.enabled = true`, loopback `bind = "127.0.0.1:8080"`, bounded `max_connections = 16`, `request_timeout_ms = 2000`, `default_limit = 50`, `max_limit = 200`, `serve_images = false` | Dependency-free `std::net` JSON server in `src/api.rs`: `GET /health`, `GET /frames` with camera/label/time-range filters and bounded limit/offset or opaque keyset cursor pagination (`next_cursor`), `GET /frames/{id}` with detections, and opt-in path-safe `GET /frames/{id}/image` and `/raw` JPEG streaming validated/canonicalized under `output.root`. Read-only SQLite connections with busy timeout and WAL readers, parameterized queries, deterministic newest-first ordering, bounded workers/timeouts, strict method/route/query handling, JSON errors, and additive `pharus_api_*` Prometheus metrics; no mutation endpoints, TLS, or auth. See [ADR 0012](adr/0012-http-query-api.md) and [ADR 0013](adr/0013-api-images-metrics-cursors.md) |
+| E4 | Web UI | Needs E3 | Separate front end; can consume `/health`, `/frames`, `/frames/{id}`, and (with `api.serve_images = true`) `/frames/{id}/image` and `/frames/{id}/raw` |
 | E5 | Home Assistant integration | Needs E2 | MQTT discovery |
 
-E3 follow-ups: keep the API read-only and loopback-default; if a web UI or
-public deployment is added, decide thumbnail/file serving and path safety
-separately, add TLS/auth or a documented reverse-proxy boundary, and consider
-cursor pagination or connection reuse if query volume grows. The E3 API
-requires the E1 index (no sidecar backfill) and does not expose mutation
-endpoints or streaming media.
+E3 follow-ups completed in [ADR 0013](adr/0013-api-images-metrics-cursors.md):
+opt-in safe saved-frame image/raw serving (`api.serve_images = false` by
+default), API request/lifecycle metrics exposed through the existing Prometheus
+endpoint, and opaque keyset cursor pagination for `GET /frames` while keeping
+bounded offset paging and existing JSON fields. The API remains read-only,
+loopback-default, and requires the E1 index (no sidecar backfill). Remaining
+work for E4/public deployment: thumbnail or range-request serving if needed,
+TLS/auth or a documented trusted reverse-proxy boundary, connection
+reuse/pooling for higher query volume, and configurable sorting or total-count
+queries if a UI requires them; mutation endpoints and streaming media remain
+out of scope.
 
 ## F. Platform
 

@@ -10,6 +10,7 @@
   - [ADR 0006](0006-structured-detection-metadata.md)
   - [ADR 0010](0010-events-and-metrics.md)
   - [ADR 0012](0012-http-query-api.md)
+  - [ADR 0013](0013-api-images-metrics-cursors.md)
 
 ## Context
 
@@ -223,6 +224,10 @@ SQLite is embedded, transactional, and sufficient for this workload.
 - Done: the E3 read-only HTTP query API uses separate read-only SQLite
   connections against this schema without changing camera pipelines or the
   index writer ([ADR 0012](0012-http-query-api.md)).
+- Done: [ADR 0013](0013-api-images-metrics-cursors.md) adds opt-in image/raw
+  serving resolved from indexed rows, opaque cursor keyset pagination over
+  this schema, and API metrics; E1 writer behavior and schema version remain
+  unchanged.
 - Future E4 UI can consume the E3 HTTP API; revisit sidecar backfill, index
   retention/compaction, and exposing index queue counters in Prometheus if
   long-running deployments need them.

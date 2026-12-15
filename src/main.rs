@@ -82,7 +82,13 @@ fn main() -> Result<()> {
     };
     let api_server = if config.api.enabled {
         Some(
-            ApiServer::start(&config.index.path, &config.api).with_context(|| {
+            ApiServer::start_with_metrics(
+                &config.index.path,
+                &config.output.root,
+                &config.api,
+                metrics_store.api_metrics(),
+            )
+            .with_context(|| {
                 format!(
                     "cannot start the API endpoint or the SQLite index at {}",
                     config.index.path.display()

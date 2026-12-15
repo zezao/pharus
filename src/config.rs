@@ -178,6 +178,8 @@ pub struct ApiConfig {
     pub default_limit: usize,
     #[serde(default = "default_api_max_limit")]
     pub max_limit: usize,
+    #[serde(default)]
+    pub serve_images: bool,
 }
 
 impl Default for ApiConfig {
@@ -189,6 +191,7 @@ impl Default for ApiConfig {
             request_timeout_ms: default_api_request_timeout_ms(),
             default_limit: default_api_default_limit(),
             max_limit: default_api_max_limit(),
+            serve_images: false,
         }
     }
 }
@@ -713,6 +716,7 @@ mod tests {
         assert_eq!(api.request_timeout_ms, 2000);
         assert_eq!(api.default_limit, 50);
         assert_eq!(api.max_limit, 200);
+        assert!(!api.serve_images);
         assert_eq!(api.bind_addr().unwrap().to_string(), "127.0.0.1:8080");
         let defaults = ApiConfig::default();
         assert!(!defaults.enabled);
@@ -721,7 +725,22 @@ mod tests {
         assert_eq!(defaults.request_timeout_ms, 2000);
         assert_eq!(defaults.default_limit, 50);
         assert_eq!(defaults.max_limit, 200);
+        assert!(!defaults.serve_images);
         defaults.validate().unwrap();
+    }
+
+    #[test]
+    fn api_serve_images_parses_and_defaults_to_off() {
+        let disabled: ApiConfig = toml::from_str("").unwrap();
+        assert!(!disabled.serve_images);
+        disabled.validate().unwrap();
+
+        let enabled: ApiConfig = toml::from_str("serve_images = true\n").unwrap();
+        assert!(enabled.serve_images);
+        enabled.validate().unwrap();
+
+        let bad_type: Result<ApiConfig, _> = toml::from_str("serve_images = \"yes\"\n");
+        assert!(bad_type.is_err());
     }
 
     #[test]
@@ -862,6 +881,7 @@ height = 240
         assert_eq!(config.api.request_timeout_ms, 2000);
         assert_eq!(config.api.default_limit, 50);
         assert_eq!(config.api.max_limit, 200);
+        assert!(!config.api.serve_images);
         config.validate().unwrap();
 
         let indexed: Config = toml::from_str(&base(
@@ -918,5 +938,49 @@ height = 240
         ))
         .unwrap();
         assert!(bad_api_limits.validate().is_err());
+
+        let api_with_images: Config = toml::from_str(&base(
+            "[index]\nenabled = true\npath = \"/tmp/pharus-test-index.sqlite3\"\n\
+             [api]\nenabled = true\nbind = \"127.0.0.1:0\"\nserve_images = true\n",
+        ))
+        .unwrap();
+        assert!(api_with_images.api.serve_images);
+        api_with_images.validate().unwrap();
+    }
+
+    #[test]
+    fn example_configs_parse_with_default_api_options() {
+        for name in [
+            "pharus.demo-cpu.example.toml",
+            "pharus.coral-usb.example.toml",
+            "pharus.coral-rtsp-demo.example.toml",
+            "pharus.rtsp-demo.example.toml",
+            "pharus.yolov5.example.toml",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("config")
+                .join(name);
+            let text = fs::read_to_string(&path).unwrap();
+            let config: Config = toml::from_str(&text)
+                .unwrap_or_else(|error| panic!("cannot parse {}: {error}", path.display()));
+            assert!(!config.api.enabled, "{name}");
+            assert_eq!(config.api.bind, DEFAULT_API_BIND, "{name}");
+            assert_eq!(
+                config.api.max_connections, DEFAULT_API_MAX_CONNECTIONS,
+                "{name}"
+            );
+            assert_eq!(
+                config.api.request_timeout_ms, DEFAULT_API_REQUEST_TIMEOUT_MS,
+                "{name}"
+            );
+            assert_eq!(
+                config.api.default_limit, DEFAULT_API_DEFAULT_LIMIT,
+                "{name}"
+            );
+            assert_eq!(config.api.max_limit, DEFAULT_API_MAX_LIMIT, "{name}");
+            assert!(!config.api.serve_images, "{name}");
+            assert!(!config.metrics.enabled, "{name}");
+            assert!(!config.index.enabled, "{name}");
+        }
     }
 }

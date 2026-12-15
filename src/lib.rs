@@ -10,7 +10,7 @@ pub mod model;
 pub mod pipeline;
 pub mod stats;
 
-pub use api::{ApiServer, MAX_API_OFFSET};
+pub use api::{ApiServer, MAX_API_CURSOR_BYTES, MAX_API_OFFSET};
 pub use camera::{
     spawn_camera, spawn_camera_with_options, spawn_camera_with_options_and_index,
     spawn_camera_with_stats, CameraRuntimeOptions, CameraTask, DEFAULT_STATS_INTERVAL,
@@ -30,15 +30,19 @@ pub use events::{
     EventCountersSnapshot, EventPublisher, EventReceiver, EventSendError, FrameRejectReason,
 };
 pub use index::{
-    FrameDetail, FramePage, FrameQuery, FrameSummary, IndexCountersSnapshot, IndexHandle,
-    IndexService, IndexedFrame, SqliteIndex, INDEX_QUEUE_CAPACITY,
+    FrameCursor, FrameDetail, FrameFile, FramePage, FrameQuery, FrameSummary,
+    IndexCountersSnapshot, IndexHandle, IndexService, IndexedFrame, SqliteIndex,
+    INDEX_QUEUE_CAPACITY,
 };
 pub use metadata::{
     supports_detection_decoder, validate_index_detector, validate_label_filter_detector,
     validate_metadata_detector, write_metadata_sidecar, BoxMetadata, Detection, DetectionQueue,
     FrameMetadata, LabelFilter, MetadataCollector, MetadataDecoder, NormalizedBox,
 };
-pub use metrics::{format_prometheus, CameraMetrics, MetricsServer, MetricsSnapshot, MetricsStore};
+pub use metrics::{
+    format_prometheus, ApiMetrics, ApiMetricsSnapshot, ApiRequestMetric, ApiRoute, ApiStatus,
+    CameraMetrics, MetricsServer, MetricsSnapshot, MetricsStore,
+};
 pub use model::{resolve_detector, Dequantization, ResolvedDetector, TensorType, TfLiteModelInfo};
 pub use pipeline::{
     format_utc_timestamp, metadata_sidecar_path, next_free_index, nnstreamer_available,

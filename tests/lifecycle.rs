@@ -2042,6 +2042,34 @@ fn api_response_json(response: &str) -> serde_json::Value {
         .unwrap_or_else(|error| panic!("API response is not JSON ({error}): {body}"))
 }
 
+fn api_http_get_bytes(address: SocketAddr, path: &str) -> std::io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    Ok(response)
+}
+
+fn split_api_binary_response(response: &[u8]) -> (String, Vec<u8>) {
+    let position = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("API binary response has no header terminator"));
+    let headers = String::from_utf8(response[..position].to_vec()).unwrap();
+    (headers, response[position + 4..].to_vec())
+}
+
+fn api_request_metric_value(body: &str, route: &str, status: &str) -> u64 {
+    let needle = format!("pharus_api_requests_total{{route=\"{route}\",status=\"{status}\"}} ");
+    body.lines()
+        .find_map(|line| line.strip_prefix(&needle))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| panic!("missing API metric series {route}/{status}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_metrics_lifecycle_config(
     path: &Path,
@@ -3263,4 +3291,270 @@ height = 240
         stderr.contains("api.enabled requires index.enabled"),
         "{stderr}"
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_api_media_lifecycle_config(
+    path: &Path,
+    model: &Path,
+    labels: &Path,
+    output_root: &Path,
+    video: &Path,
+    database: &Path,
+    api_bind: SocketAddr,
+    metrics_bind: SocketAddr,
+) {
+    fs::write(
+        path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-api-media-lifecycle"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+raw_frames = true
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 0
+
+[index]
+enabled = true
+path = "{}"
+
+[metrics]
+enabled = true
+bind = "{}"
+event_queue_capacity = 64
+
+[api]
+enabled = true
+bind = "{}"
+max_connections = 8
+request_timeout_ms = 2000
+default_limit = 5
+max_limit = 20
+serve_images = true
+
+[[cameras]]
+id = "api"
+uri = "file://{}"
+detect_fps = 2
+width = 320
+height = 240
+loop = true
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            database.display(),
+            metrics_bind,
+            api_bind,
+            video.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn api_serves_indexed_images_cursor_pages_and_metrics_with_the_daemon() {
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let video = directory.path().join("api-media.webm");
+    make_short_video(&video);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("api");
+    let database = directory.path().join("state/api-media.sqlite3");
+    let config = directory.path().join("api-media.toml");
+    let api_address = free_loopback_address();
+    let mut metrics_address = free_loopback_address();
+    while metrics_address == api_address {
+        metrics_address = free_loopback_address();
+    }
+    write_api_media_lifecycle_config(
+        &config,
+        &model,
+        &labels,
+        &output_root,
+        &video,
+        &database,
+        api_address,
+        metrics_address,
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut listed = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("pharus exited before serving API media: {status}\n{stderr}");
+        }
+        if let Ok(response) = api_http_get(api_address, "/frames?limit=20") {
+            if response.starts_with("HTTP/1.1 200 OK\r\n") {
+                let body = api_response_json(&response);
+                let frames = body["frames"].as_array().cloned().unwrap_or_default();
+                let with_raw: Vec<serde_json::Value> = frames
+                    .into_iter()
+                    .filter(|frame| frame["raw_filename"].is_string())
+                    .collect();
+                if with_raw.len() >= 3 {
+                    listed = Some(with_raw);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let frames = listed.expect("API did not list at least three indexed raw frames");
+    let selected = frames[0].clone();
+    let selected_id = selected["id"].as_i64().unwrap();
+    let selected_filename = selected["filename"].as_str().unwrap().to_string();
+    let selected_raw = selected["raw_filename"].as_str().unwrap().to_string();
+
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let mut cursor_pages = 0;
+    loop {
+        let path = match cursor.as_deref() {
+            Some(value) => format!("/frames?limit=2&cursor={value}"),
+            None => "/frames?limit=2".to_string(),
+        };
+        let response = api_http_get(api_address, &path).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        let body = api_response_json(&response);
+        let page_frames = body["frames"].as_array().unwrap();
+        assert!(!page_frames.is_empty(), "{body}");
+        for frame in page_frames {
+            let id = frame["id"].as_i64().unwrap();
+            assert!(seen.insert(id), "cursor pagination repeated frame id {id}");
+        }
+        if body["has_more"].as_bool().unwrap() {
+            let next = body["next_cursor"].as_str().unwrap();
+            assert!(next.starts_with("v1."), "{body}");
+            cursor = Some(next.to_string());
+            cursor_pages += 1;
+            assert!(cursor_pages < 100, "cursor pagination did not terminate");
+        } else {
+            assert_eq!(body["next_cursor"], serde_json::Value::Null);
+            break;
+        }
+    }
+    assert!(
+        cursor_pages >= 1,
+        "cursor pagination never returned a next cursor"
+    );
+    assert!(seen.len() >= 3, "cursor pagination returned too few frames");
+
+    let response = api_http_get(api_address, "/frames?cursor=bad").unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "{response}"
+    );
+
+    let image_response =
+        api_http_get_bytes(api_address, &format!("/frames/{selected_id}/image")).unwrap();
+    let (headers, image_body) = split_api_binary_response(&image_response);
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(
+        headers.contains("Content-Type: image/jpeg\r\n"),
+        "{headers}"
+    );
+    assert!(
+        headers.contains(&format!("Content-Length: {}\r\n", image_body.len())),
+        "{headers}"
+    );
+    assert!(headers.contains("Connection: close"), "{headers}");
+    let expected_image = fs::read(camera_directory.join(&selected_filename)).unwrap();
+    assert_eq!(image_body, expected_image);
+
+    let raw_response =
+        api_http_get_bytes(api_address, &format!("/frames/{selected_id}/raw")).unwrap();
+    let (headers, raw_body) = split_api_binary_response(&raw_response);
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(
+        headers.contains("Content-Type: image/jpeg\r\n"),
+        "{headers}"
+    );
+    let expected_raw = fs::read(camera_directory.join(&selected_raw)).unwrap();
+    assert_eq!(raw_body, expected_raw);
+
+    let detail_response = api_http_get(api_address, &format!("/frames/{selected_id}")).unwrap();
+    assert!(
+        detail_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{detail_response}"
+    );
+
+    let metrics_body = metrics_http_get(metrics_address).unwrap();
+    assert!(
+        metrics_body.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{metrics_body}"
+    );
+    assert!(metrics_body.contains("pharus_camera_up{camera=\"api\"}"));
+    assert!(metrics_body.contains("pharus_metrics_requests_total 1"));
+    assert!(api_request_metric_value(&metrics_body, "frames", "200") > 0);
+    assert!(api_request_metric_value(&metrics_body, "frame_image", "200") > 0);
+    assert!(api_request_metric_value(&metrics_body, "frame_raw", "200") > 0);
+    assert!(api_request_metric_value(&metrics_body, "frame_detail", "200") > 0);
+    assert!(metrics_body.contains("pharus_api_active_connections"));
+    assert!(metrics_body.contains("pharus_api_query_errors_total 1"));
+    assert!(metrics_body.contains("pharus_api_query_duration_seconds_count"));
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let status = wait_for_exit(&mut child, Duration::from_secs(20))
+        .expect("pharus did not stop after SIGINT");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        status.success(),
+        "pharus failed on SIGINT: {status}\n{stderr}"
+    );
+    assert!(
+        stats_lines(&stderr, "api").is_empty(),
+        "stats logs were written while stats_interval_seconds was 0: {stderr}"
+    );
+    assert!(
+        TcpStream::connect_timeout(&api_address, Duration::from_millis(200)).is_err(),
+        "the API listener was still running after shutdown"
+    );
+    assert!(
+        TcpStream::connect_timeout(&metrics_address, Duration::from_millis(200)).is_err(),
+        "the metrics listener was still running after shutdown"
+    );
+    assert!(has_jpeg(&camera_directory));
 }

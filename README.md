@@ -31,9 +31,13 @@ camera health and event-channel drop accounting; it is disabled by default. An
 optional `[index] enabled = true` SQLite index records saved frames, optional
 raw siblings, and decoded detections from the typed event stream, also disabled
 by default. An optional read-only HTTP query API (`[api] enabled = true`, which
-requires the index) serves health/status, filtered frame listings, and frame
-details with detections as JSON on loopback by default. The CPU backend and the
-single-pipeline fallback remain available.
+requires the index) serves health/status, filtered frame listings with bounded
+offset or opaque cursor paging, and frame details with detections as JSON on
+loopback by default. Optional `api.serve_images = true` adds path-safe
+`/frames/{id}/image` and `/frames/{id}/raw` JPEG serving, and API request/
+lifecycle metrics are exposed as additive `pharus_api_*` series on the
+existing Prometheus endpoint. The CPU backend and the single-pipeline fallback
+remain available.
 
 ![Pharus saving annotated detection frames](docs/demo.gif)
 
@@ -201,18 +205,30 @@ RTSP camera or video file
   (default `127.0.0.1:8080`, loopback only). `GET /health` returns index
   status/version and frame/detection counts; `GET /frames` lists frame
   summaries newest first with optional `camera`, `label`, `from_unix_ns`,
-  `to_unix_ns`, `limit`, and `offset` filters; `GET /frames/{id}` returns one
-  frame with its detections. API queries use separate read-only SQLite
-  connections with busy timeouts and concurrent WAL readers, parameterized
-  queries, deterministic ordering, bounded pages (`default_limit = 50`,
-  `max_limit = 200`), bounded concurrent connections (`max_connections = 16`),
-  request timeouts (`request_timeout_ms = 2000`), and JSON errors. Unknown
-  routes return 404, non-GET methods return 405, invalid queries return 400,
-  oversized headers return 431, and slow clients are isolated on their own
-  worker. There are no mutation endpoints, and the API has no TLS or auth; keep
-  the default loopback bind or front it with a trusted proxy. The API is off by
-  default and does not change media pipelines or camera supervision. See
-  [ADR 0012](docs/adr/0012-http-query-api.md).
+  `to_unix_ns`, `limit`, and bounded `offset` or opaque `cursor` paging
+  (mutually exclusive; `next_cursor` is nullable); `GET /frames/{id}` returns
+  one frame with its detections. Optional `api.serve_images = true` (default
+  `false`) adds `GET /frames/{id}/image` for the indexed annotated JPEG and
+  `GET /frames/{id}/raw` for its indexed raw sibling; paths come from the
+  SQLite row, filenames/camera IDs are validated, symlink escapes and sidecars
+  are rejected via canonicalization under `output.root`, and files stream in
+  bounded chunks with timeout/shutdown checks. API queries use separate
+  read-only SQLite connections with busy timeouts and concurrent WAL readers,
+  parameterized queries, deterministic ordering, bounded pages
+  (`default_limit = 50`, `max_limit = 200`), bounded concurrent connections
+  (`max_connections = 16`), request timeouts (`request_timeout_ms = 2000`),
+  and JSON errors. Unknown routes return 404, non-GET methods return 405,
+  invalid queries return 400, oversized headers return 431, slow clients are
+  isolated on their own worker, and an unusable output root fails startup when
+  image serving is enabled. API requests also feed additive fixed-label
+  `pharus_api_*` Prometheus series (request/route/status counters, active
+  connections, connection rejections, query/internal errors, and duration
+  summary) exposed only by the existing `/metrics` endpoint when enabled.
+  There are no mutation endpoints and no sidecar serving; the API has no TLS or
+  auth, so keep the default loopback bind or front it with a trusted proxy. The
+  API and image serving are off by default and do not change media pipelines
+  or camera supervision. See [ADR 0012](docs/adr/0012-http-query-api.md) and
+  [ADR 0013](docs/adr/0013-api-images-metrics-cursors.md).
 
 ## Layout
 
@@ -230,7 +246,7 @@ src/
   events.rs       # typed daemon events, bounded non-blocking channel, consumer
   metrics.rs      # Prometheus text formatting, metrics store, HTTP endpoint
   index.rs        # optional SQLite index, event forwarding, bounded writer, read-only queries
-  api.rs          # optional read-only JSON HTTP query API over the SQLite index
+  api.rs          # optional read-only JSON/image HTTP API over the SQLite index
   display.rs      # one tiled display pipeline over inter-video channels
   bin/
     pharus_rtsp_server.rs  # looping RTSP demo server for local videos
@@ -297,6 +313,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 - [ADR 0010: Structured Events and a Prometheus Metrics Endpoint](docs/adr/0010-events-and-metrics.md)
 - [ADR 0011: Optional SQLite Index](docs/adr/0011-sqlite-index.md)
 - [ADR 0012: Read-Only HTTP Query API](docs/adr/0012-http-query-api.md)
+- [ADR 0013: API Image Serving, API Metrics, and Cursor Pagination](docs/adr/0013-api-images-metrics-cursors.md)
 - [Spike 0001: Shared Inference on the USB Coral](docs/spikes/0001-shared-inference-on-usb-coral.md)
 - [Upstream Contribution: Shared EdgeTPU Models](docs/contributions/nnstreamer-shared-edgetpu.md)
 - [Demo assets and licenses](samples/README.md)
@@ -367,13 +384,21 @@ Package names and versions are in the [setup guide](docs/setup.md).
   supervisor scan instead of native `multifilesink max-files`. See
   [ADR 0011](docs/adr/0011-sqlite-index.md).
 - The HTTP query API is read-only, opt-in, and requires the SQLite index; it
-  serves only index rows (no JPEG/file serving, no sidecar parsing, no
-  mutation endpoints, and no sidecar backfill). It has no TLS, authentication,
-  keep-alive, or compression, binds loopback by default, and uses bounded
-  offset-based pages (`offset <= 1000000`) with no total count. Each request
-  opens a read-only SQLite connection in a bounded worker; `/health` counts
-  rows with `COUNT(*)`. See
-  [ADR 0012](docs/adr/0012-http-query-api.md).
+  serves index rows plus optional indexed annotated/raw JPEGs when
+  `api.serve_images = true` (default false). It never serves sidecars,
+  arbitrary files, or mutations, and does not backfill sidecars. Image serving
+  validates camera IDs and managed filenames as single safe path components and
+  canonicalizes files under `output.root` (rejecting traversal, symlinks,
+  sidecars, and non-regular files); pruned/stale rows return JSON 404s. The API
+  has no TLS, authentication, CORS, keep-alive, compression, range requests, or
+  thumbnails and binds loopback by default. `/frames` supports bounded offset
+  pages (`offset <= 1000000`) and opaque versioned cursor keyset pages
+  (`next_cursor`, filters must be reused), with no total count or sorting
+  selection. API metrics are in-memory fixed-label `pharus_api_*` series on
+  `/metrics` and reset on daemon restart. Each request opens a read-only SQLite
+  connection in a bounded worker; `/health` counts rows with `COUNT(*)`. See
+  [ADR 0012](docs/adr/0012-http-query-api.md) and
+  [ADR 0013](docs/adr/0013-api-images-metrics-cursors.md).
 - Each camera is decoded at its native frame rate even when detecting at 2 fps.
   Use the camera's sub-stream. Hardware decoding is on the roadmap.
 - The saved frame is stretched to the configured `width` and `height`. Set
@@ -406,10 +431,12 @@ Without limits, watch the disk and delete old folders by hand.
 2. Extend `src/metadata.rs` when adding a new detector decoder mode, and add a
    synthetic tensor test for it (roadmap C1/B1; metadata and label filters share
    the decoder).
-3. The SQLite index (E1) and read-only HTTP query API (E3) are implemented
-   without changing the media pipelines. Future application clients (E2 MQTT,
-   E4 web UI) can consume the typed event stream and index API; revisit cursor
-   pagination, connection reuse, or TLS/auth fronting if query volume or public
-   deployment needs grow.
+3. The SQLite index (E1) and read-only HTTP query API (E3) with its opt-in
+   image serving, API Prometheus metrics, and cursor pagination follow-ups are
+   implemented without changing the media pipelines. Future application clients
+   (E2 MQTT, E4 web UI) can consume the typed event stream and index API; remain
+   mindful of the loopback/no-TLS/no-auth boundary, and revisit connection
+   reuse, thumbnails/range requests, or TLS/auth fronting if query volume or
+   public deployment needs grow.
 4. Re-run the contention spike after GStreamer, NNStreamer, or `libedgetpu`
    upgrades, and retest the tiled display on WSLg.

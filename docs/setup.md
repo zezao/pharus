@@ -348,11 +348,17 @@ curl http://127.0.0.1:9100/metrics
 `pharus_camera_dropped_total`, detections when available, inference latency,
 queue peak, pruned frames, and so on), camera health (`pharus_camera_up`,
 `pharus_camera_restarts_total`, `pharus_camera_errors_total`), event queue
-published/dropped counters, and process uptime/RSS/build metrics. Unknown
-routes return 404, non-GET methods return 405, and malformed or slow clients
-are timed out per connection without touching camera pipelines. An invalid
-`bind` fails config validation; an enabled listener that cannot bind exits at
-startup with the address in the error.
+published/dropped counters, process uptime/RSS/build metrics, and additive
+fixed-label API metrics (`pharus_api_requests_total{route,status}`,
+`pharus_api_active_connections`, `pharus_api_connection_rejections_total`,
+`pharus_api_query_errors_total`, `pharus_api_internal_errors_total`, and
+`pharus_api_query_duration_seconds_sum`/`_count`). API counters are collected
+even when metrics are disabled internally, but only an enabled `/metrics`
+listener exposes them; existing metric names and semantics are unchanged.
+Unknown routes return 404, non-GET methods return 405, and malformed or slow
+clients are timed out per connection without touching camera pipelines. An
+invalid `bind` fails config validation; an enabled listener that cannot bind
+exits at startup with the address in the error.
 
 Metrics are cumulative since each camera supervisor started and survive
 pipeline restarts; a daemon restart resets them. Enabling metrics samples B2
@@ -450,6 +456,7 @@ max_connections = 16           # bounded concurrent workers (1..=256)
 request_timeout_ms = 2000      # request/response deadline (1..=60000 ms)
 default_limit = 50             # GET /frames default page size
 max_limit = 200                # GET /frames maximum page size (1..=1000)
+serve_images = false           # true serves indexed JPEGs at /frames/{id}/image and /raw
 ```
 
 Start Pharus with both enabled, then query from another terminal:
@@ -458,8 +465,11 @@ Start Pharus with both enabled, then query from another terminal:
 curl http://127.0.0.1:8080/health
 curl 'http://127.0.0.1:8080/frames?limit=10'
 curl 'http://127.0.0.1:8080/frames?camera=demo&label=person&limit=20&offset=0'
+curl 'http://127.0.0.1:8080/frames?camera=demo&limit=10&cursor=v1.<opaque-token>'
 curl 'http://127.0.0.1:8080/frames?from_unix_ns=1700000000000000000&to_unix_ns=1700000001000000000'
 curl http://127.0.0.1:8080/frames/1
+curl -o frame.jpg http://127.0.0.1:8080/frames/1/image   # requires serve_images = true
+curl -o frame_raw.jpg http://127.0.0.1:8080/frames/1/raw # requires serve_images = true
 ```
 
 Endpoints and behavior:
@@ -471,33 +481,56 @@ Endpoints and behavior:
   (`timestamp_unix_ns DESC, camera_id ASC, filename ASC`) with fields `id`,
   `camera_id`, `filename`, `raw_filename`, `timestamp`,
   `timestamp_unix_ns`, `width`, `height`, and `detection_count`, plus `limit`,
-  `offset`, `count`, and `has_more`. Optional parameters are `camera` (exact),
-  `label` (frames with at least one detection with that exact label), inclusive
-  `from_unix_ns`/`to_unix_ns`, `limit` (`1..=max_limit`), and `offset`
-  (`0..=1000000`). Unknown, duplicate, empty, or malformed parameters return
-  `400`.
+  `offset`, `count`, `has_more`, and nullable `next_cursor` (a string when
+  `has_more` is true, otherwise `null`). Optional parameters are `camera`
+  (exact), `label` (frames with at least one detection with that exact label),
+  inclusive `from_unix_ns`/`to_unix_ns`, `limit` (`1..=max_limit`), and either
+  `offset` (`0..=1000000`) or an opaque `cursor` (mutually exclusive with
+  `offset`). Cursors are versioned base64url strings (`v1....`) encoding only
+  the keyset position for the fixed ordering; malformed/oversized cursors and
+  supplying both cursor and offset return `400`. Cursor pages tolerate ties and
+  a pruned cursor row; reuse the same filters on every page. Unknown,
+  duplicate, empty, or malformed parameters return `400`.
 - `GET /frames/{id}` returns one frame with its `detections` array (label,
   class_id, score, `box`, `normalized_box`), or `404` if missing.
-- All responses use `Content-Type: application/json; charset=utf-8`. Errors use
-  `{"error":{"code":"...","message":"..."}}`: `400` for malformed requests,
-  invalid queries, or invalid ids; `404` for unknown routes/frames; `405` with
-  `Allow: GET` for non-GET methods; `408` for request timeouts; `431` for
-  oversized headers; and `500` for internal query failures.
+- With `api.serve_images = true`, `GET /frames/{id}/image` serves the indexed
+  annotated JPEG and `GET /frames/{id}/raw` serves its indexed raw sibling
+  (`404` when the row has no raw sibling). With the default `false`, both
+  routes return `404` without SQLite or filesystem access. Enabled image routes
+  accept only `GET` with no query parameters; paths are resolved from the
+  SQLite row and validated as safe single path components matching managed
+  frame/raw names, then canonicalized under `output.root` with symlink,
+  traversal, sidecar, arbitrary-file, and non-regular-file rejection. Success
+  uses `Content-Type: image/jpeg`, `Content-Length`, and `Connection: close`,
+  streaming in bounded 64 KiB chunks with request-timeout and shutdown checks.
+  Missing, pruned, stale, or unsafe rows/files return clear JSON `404` errors.
+  An unusable `output.root` fails startup when image serving is enabled.
+- All JSON responses use `Content-Type: application/json; charset=utf-8`.
+  Errors use `{"error":{"code":"...","message":"..."}}`: `400` for malformed
+  requests, invalid queries, or invalid ids; `404` for unknown routes/frames;
+  `405` with `Allow: GET` for non-GET methods; `408` for request timeouts;
+  `431` for oversized headers; and `500` for internal query failures.
 - API workers open separate read-only SQLite connections with a five-second
   busy timeout and `PRAGMA query_only = ON`, so queries work concurrently with
   the E1 WAL writer and cannot modify the index. Queries are parameterized and
   bounded by `limit`/`max_limit`, `max_connections`, and request timeouts; slow
   clients occupy only their own worker. The API starts after the index is
-  created and fails startup clearly on an unusable index or occupied bind
-  address. On SIGINT/SIGTERM the API listener is stopped before the index
-  writer is stopped.
+  created and fails startup clearly on an unusable index, an unusable image
+  output root when enabled, or an occupied bind address. On SIGINT/SIGTERM the
+  API listener is stopped before the index writer is stopped. API requests are
+  counted in fixed-label `pharus_api_*` Prometheus metrics exposed by the
+  separate metrics endpoint, whether or not `metrics.enabled` is true.
 
-The API is read-only: there are no mutation endpoints, no JPEG/file serving,
-and no sidecar backfill. It has no TLS, authentication, keep-alive, or
-compression; the default bind is loopback, so keep it local or place it behind
-a trusted authenticated proxy before exposing it. See
-[ADR 0012](adr/0012-http-query-api.md) for the schema, error model, and
-tradeoffs.
+The API is read-only: there are no mutation endpoints and no sidecar parsing or
+backfill. Image serving is opt-in and exposes only indexed managed JPEGs on
+disk. It has no TLS, authentication, authorization, CORS, keep-alive,
+compression, range requests, or thumbnails; the default bind is loopback, so
+keep it local or place it behind a trusted authenticated proxy before exposing
+it, and remember that filesystem permissions plus `output.root` are part of the
+security boundary. API counters are in-memory and reset on daemon restart. See
+[ADR 0012](adr/0012-http-query-api.md) and
+[ADR 0013](adr/0013-api-images-metrics-cursors.md) for the schemas, security
+limits, and tradeoffs.
 
 ## 8. Verification
 
@@ -598,6 +631,11 @@ Coral tests stay disabled in CI.
   Check `api.bind` is `IP:PORT` (IPv6 in brackets) and that limits/timeouts are
   in range. `400` responses include a JSON error code/message for malformed
   requests, unknown/duplicate query parameters, or invalid limit/offset/id;
-  `limit` above `api.max_limit` is rejected rather than clamped. There is no
-  TLS/auth, no mutation endpoint, and no file serving; keep it on loopback or
-  behind a trusted proxy. See [ADR 0012](adr/0012-http-query-api.md).
+  `limit` above `api.max_limit` is rejected rather than clamped, and cursor
+  plus offset together or malformed/oversized cursors return `invalid_query`.
+  Image routes return `404` unless `api.serve_images = true`; when enabled,
+  missing/pruned/unsafe/symlinked/sidecar paths return JSON `404`, and a
+  missing/non-directory `output.root` fails startup. There is no TLS/auth and
+  no mutation endpoint; keep it on loopback or behind a trusted proxy. See
+  [ADR 0012](adr/0012-http-query-api.md) and
+  [ADR 0013](adr/0013-api-images-metrics-cursors.md).

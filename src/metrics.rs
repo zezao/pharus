@@ -18,6 +18,266 @@ const MAX_CONNECTIONS: usize = 64;
 const WORKER_IO_TIMEOUT: Duration = Duration::from_millis(100);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const API_ROUTE_COUNT: usize = 6;
+const API_STATUS_COUNT: usize = 7;
+const API_METRIC_SLOTS: usize = API_ROUTE_COUNT * API_STATUS_COUNT;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiRoute {
+    Health,
+    Frames,
+    FrameDetail,
+    FrameImage,
+    FrameRaw,
+    Unknown,
+}
+
+impl ApiRoute {
+    pub const ALL: [ApiRoute; API_ROUTE_COUNT] = [
+        ApiRoute::Health,
+        ApiRoute::Frames,
+        ApiRoute::FrameDetail,
+        ApiRoute::FrameImage,
+        ApiRoute::FrameRaw,
+        ApiRoute::Unknown,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiRoute::Health => "health",
+            ApiRoute::Frames => "frames",
+            ApiRoute::FrameDetail => "frame_detail",
+            ApiRoute::FrameImage => "frame_image",
+            ApiRoute::FrameRaw => "frame_raw",
+            ApiRoute::Unknown => "unknown",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            ApiRoute::Health => 0,
+            ApiRoute::Frames => 1,
+            ApiRoute::FrameDetail => 2,
+            ApiRoute::FrameImage => 3,
+            ApiRoute::FrameRaw => 4,
+            ApiRoute::Unknown => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiStatus {
+    Ok,
+    BadRequest,
+    NotFound,
+    MethodNotAllowed,
+    RequestTimeout,
+    RequestTooLarge,
+    InternalError,
+}
+
+impl ApiStatus {
+    pub const ALL: [ApiStatus; API_STATUS_COUNT] = [
+        ApiStatus::Ok,
+        ApiStatus::BadRequest,
+        ApiStatus::NotFound,
+        ApiStatus::MethodNotAllowed,
+        ApiStatus::RequestTimeout,
+        ApiStatus::RequestTooLarge,
+        ApiStatus::InternalError,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiStatus::Ok => "200",
+            ApiStatus::BadRequest => "400",
+            ApiStatus::NotFound => "404",
+            ApiStatus::MethodNotAllowed => "405",
+            ApiStatus::RequestTimeout => "408",
+            ApiStatus::RequestTooLarge => "431",
+            ApiStatus::InternalError => "500",
+        }
+    }
+
+    pub fn from_http_status(status: &str) -> Self {
+        match status.split_whitespace().next() {
+            Some("200") => ApiStatus::Ok,
+            Some("400") => ApiStatus::BadRequest,
+            Some("404") => ApiStatus::NotFound,
+            Some("405") => ApiStatus::MethodNotAllowed,
+            Some("408") => ApiStatus::RequestTimeout,
+            Some("431") => ApiStatus::RequestTooLarge,
+            _ => ApiStatus::InternalError,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            ApiStatus::Ok => 0,
+            ApiStatus::BadRequest => 1,
+            ApiStatus::NotFound => 2,
+            ApiStatus::MethodNotAllowed => 3,
+            ApiStatus::RequestTimeout => 4,
+            ApiStatus::RequestTooLarge => 5,
+            ApiStatus::InternalError => 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiRequestMetric {
+    pub route: &'static str,
+    pub status: &'static str,
+    pub value: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ApiMetricsSnapshot {
+    pub requests: Vec<ApiRequestMetric>,
+    pub active_connections: u64,
+    pub connection_limit_rejections_total: u64,
+    pub connection_spawn_rejections_total: u64,
+    pub query_errors_total: u64,
+    pub internal_errors_total: u64,
+    pub query_duration_sum_nanos: u64,
+    pub query_duration_count: u64,
+}
+
+struct ApiMetricsInner {
+    requests: [AtomicU64; API_METRIC_SLOTS],
+    active_connections: AtomicUsize,
+    connection_limit_rejections: AtomicU64,
+    connection_spawn_rejections: AtomicU64,
+    query_errors: AtomicU64,
+    internal_errors: AtomicU64,
+    query_duration_sum_nanos: AtomicU64,
+    query_duration_count: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct ApiMetrics {
+    inner: Arc<ApiMetricsInner>,
+}
+
+impl ApiMetrics {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(ApiMetricsInner {
+                requests: std::array::from_fn(|_| AtomicU64::new(0)),
+                active_connections: AtomicUsize::new(0),
+                connection_limit_rejections: AtomicU64::new(0),
+                connection_spawn_rejections: AtomicU64::new(0),
+                query_errors: AtomicU64::new(0),
+                internal_errors: AtomicU64::new(0),
+                query_duration_sum_nanos: AtomicU64::new(0),
+                query_duration_count: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn record_request(
+        &self,
+        route: ApiRoute,
+        status: ApiStatus,
+        error_code: Option<&str>,
+        duration: Duration,
+    ) {
+        let slot = route.index() * API_STATUS_COUNT + status.index();
+        self.inner.requests[slot].fetch_add(1, Ordering::Relaxed);
+        match error_code {
+            Some("invalid_query" | "invalid_id") => {
+                self.inner.query_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Some("internal_error") => {
+                self.inner.internal_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self.inner.query_duration_sum_nanos.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_add(nanos)),
+        );
+        self.inner
+            .query_duration_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn try_begin_connection(&self, max_connections: usize) -> bool {
+        let mut current = self.inner.active_connections.load(Ordering::Relaxed);
+        loop {
+            if current >= max_connections {
+                return false;
+            }
+            match self.inner.active_connections.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn end_connection(&self) {
+        let _ = self.inner.active_connections.try_update(
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(1)),
+        );
+    }
+
+    pub fn record_connection_limit_rejection(&self) {
+        self.inner
+            .connection_limit_rejections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_connection_spawn_rejection(&self) {
+        self.inner
+            .connection_spawn_rejections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> ApiMetricsSnapshot {
+        let mut requests = Vec::with_capacity(API_METRIC_SLOTS);
+        for route in ApiRoute::ALL {
+            for status in ApiStatus::ALL {
+                let slot = route.index() * API_STATUS_COUNT + status.index();
+                requests.push(ApiRequestMetric {
+                    route: route.as_str(),
+                    status: status.as_str(),
+                    value: self.inner.requests[slot].load(Ordering::Relaxed),
+                });
+            }
+        }
+        ApiMetricsSnapshot {
+            requests,
+            active_connections: self.inner.active_connections.load(Ordering::Relaxed) as u64,
+            connection_limit_rejections_total: self
+                .inner
+                .connection_limit_rejections
+                .load(Ordering::Relaxed),
+            connection_spawn_rejections_total: self
+                .inner
+                .connection_spawn_rejections
+                .load(Ordering::Relaxed),
+            query_errors_total: self.inner.query_errors.load(Ordering::Relaxed),
+            internal_errors_total: self.inner.internal_errors.load(Ordering::Relaxed),
+            query_duration_sum_nanos: self.inner.query_duration_sum_nanos.load(Ordering::Relaxed),
+            query_duration_count: self.inner.query_duration_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for ApiMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraMetrics {
@@ -53,6 +313,7 @@ pub struct MetricsSnapshot {
     pub events_dropped_full_total: u64,
     pub events_dropped_disconnected_total: u64,
     pub metrics_requests_total: u64,
+    pub api: ApiMetricsSnapshot,
     pub cameras: BTreeMap<String, CameraMetrics>,
 }
 
@@ -68,6 +329,7 @@ struct StoreInner {
     counters: EventCounterHandle,
     capacity: usize,
     metrics_requests_total: AtomicU64,
+    api: ApiMetrics,
 }
 
 #[derive(Clone)]
@@ -105,8 +367,13 @@ impl MetricsStore {
                 counters,
                 capacity,
                 metrics_requests_total: AtomicU64::new(0),
+                api: ApiMetrics::new(),
             }),
         }
+    }
+
+    pub fn api_metrics(&self) -> ApiMetrics {
+        self.inner.api.clone()
     }
 
     pub fn from_publisher<I, S>(camera_ids: I, publisher: &EventPublisher) -> Self
@@ -207,6 +474,7 @@ impl MetricsStore {
             events_dropped_full_total: counters.dropped_full,
             events_dropped_disconnected_total: counters.dropped_disconnected,
             metrics_requests_total: self.inner.metrics_requests_total.load(Ordering::Relaxed),
+            api: self.inner.api.snapshot(),
             cameras: data.cameras.clone(),
         }
     }
@@ -496,6 +764,76 @@ pub fn format_prometheus(snapshot: &MetricsSnapshot) -> String {
         "counter",
         cameras,
         |camera| Some(camera.stats.pruned.to_string()),
+    );
+
+    let api = &snapshot.api;
+    write_metric_header(
+        &mut out,
+        "pharus_api_requests_total",
+        "Completed API HTTP requests by fixed route and status code.",
+        "counter",
+    );
+    for metric in &api.requests {
+        let _ = writeln!(
+            out,
+            "pharus_api_requests_total{{route=\"{}\",status=\"{}\"}} {}",
+            escape_label_value(metric.route),
+            escape_label_value(metric.status),
+            metric.value
+        );
+    }
+    write_process_metric(
+        &mut out,
+        "pharus_api_active_connections",
+        "API connections currently being handled by a worker.",
+        "gauge",
+        api.active_connections,
+    );
+    write_metric_header(
+        &mut out,
+        "pharus_api_connection_rejections_total",
+        "Accepted API connections rejected before request handling.",
+        "counter",
+    );
+    let _ = writeln!(
+        out,
+        "pharus_api_connection_rejections_total{{reason=\"connection_limit\"}} {}",
+        api.connection_limit_rejections_total
+    );
+    let _ = writeln!(
+        out,
+        "pharus_api_connection_rejections_total{{reason=\"spawn\"}} {}",
+        api.connection_spawn_rejections_total
+    );
+    write_process_metric(
+        &mut out,
+        "pharus_api_query_errors_total",
+        "API requests rejected with invalid query or id errors.",
+        "counter",
+        api.query_errors_total,
+    );
+    write_process_metric(
+        &mut out,
+        "pharus_api_internal_errors_total",
+        "API requests that failed with internal errors.",
+        "counter",
+        api.internal_errors_total,
+    );
+    write_metric_header(
+        &mut out,
+        "pharus_api_query_duration_seconds",
+        "Total and count of API request handling durations in seconds.",
+        "summary",
+    );
+    let duration_seconds = api.query_duration_sum_nanos as f64 / 1_000_000_000.0;
+    let _ = writeln!(
+        out,
+        "pharus_api_query_duration_seconds_sum {duration_seconds:.9}"
+    );
+    let _ = writeln!(
+        out,
+        "pharus_api_query_duration_seconds_count {}",
+        api.query_duration_count
     );
     out
 }
@@ -791,6 +1129,7 @@ mod tests {
             events_dropped_full_total: 0,
             events_dropped_disconnected_total: 0,
             metrics_requests_total: 0,
+            api: ApiMetricsSnapshot::default(),
             cameras: BTreeMap::new(),
         }
     }
@@ -1013,6 +1352,8 @@ mod tests {
         assert!(response.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
         assert!(response.contains("pharus_camera_up{camera=\"cam0\"} 0"));
         assert!(response.contains("pharus_metrics_requests_total 1"));
+        assert!(response.contains("pharus_api_requests_total{route=\"health\",status=\"200\"} 0"));
+        assert!(response.contains("pharus_api_active_connections 0"));
 
         let not_found = send_request(address, b"GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(
@@ -1081,5 +1422,127 @@ mod tests {
             "{message}"
         );
         assert!(message.contains(&address.to_string()), "{message}");
+    }
+
+    #[test]
+    fn api_metrics_render_fixed_labels_counters_summary_and_keep_b4_series() {
+        let mut baseline = empty_snapshot();
+        baseline.cameras.insert(
+            "cam0".to_string(),
+            camera_metrics(CameraStats::default(), CameraState::Streaming),
+        );
+        let baseline_text = format_prometheus(&baseline);
+        assert!(baseline_text.contains("pharus_camera_up{camera=\"cam0\"} 1"));
+        assert!(baseline_text.contains("pharus_metrics_requests_total 0"));
+
+        let api = ApiMetrics::new();
+        api.record_request(
+            ApiRoute::Health,
+            ApiStatus::Ok,
+            None,
+            Duration::from_millis(5),
+        );
+        api.record_request(
+            ApiRoute::Frames,
+            ApiStatus::BadRequest,
+            Some("invalid_query"),
+            Duration::from_millis(1),
+        );
+        api.record_request(
+            ApiRoute::FrameDetail,
+            ApiStatus::BadRequest,
+            Some("invalid_id"),
+            Duration::from_millis(1),
+        );
+        api.record_request(
+            ApiRoute::FrameImage,
+            ApiStatus::NotFound,
+            Some("not_found"),
+            Duration::from_millis(2),
+        );
+        api.record_request(
+            ApiRoute::Unknown,
+            ApiStatus::InternalError,
+            Some("internal_error"),
+            Duration::from_millis(3),
+        );
+        assert!(api.try_begin_connection(1));
+        assert!(!api.try_begin_connection(1));
+        api.record_connection_limit_rejection();
+        api.end_connection();
+        api.record_connection_spawn_rejection();
+
+        let list = api.snapshot();
+        assert_eq!(list.active_connections, 0);
+        assert_eq!(list.connection_limit_rejections_total, 1);
+        assert_eq!(list.connection_spawn_rejections_total, 1);
+        assert_eq!(list.query_errors_total, 2);
+        assert_eq!(list.internal_errors_total, 1);
+        assert_eq!(list.query_duration_count, 5);
+        assert_eq!(list.query_duration_sum_nanos, 12_000_000);
+        assert_eq!(list.requests.len(), API_ROUTE_COUNT * API_STATUS_COUNT);
+
+        let mut snapshot = baseline;
+        snapshot.api = list;
+        let text = format_prometheus(&snapshot);
+        for line in baseline_text.lines() {
+            if !line.starts_with("pharus_api_") {
+                assert!(
+                    text.lines().any(|candidate| candidate == line),
+                    "existing B4 line disappeared: {line}"
+                );
+            }
+        }
+        assert!(text.contains("# TYPE pharus_api_requests_total counter"));
+        assert!(text.contains("pharus_api_requests_total{route=\"health\",status=\"200\"} 1"));
+        assert!(text.contains("pharus_api_requests_total{route=\"frames\",status=\"400\"} 1"));
+        assert!(text.contains("pharus_api_requests_total{route=\"frame_detail\",status=\"400\"} 1"));
+        assert!(text.contains("pharus_api_requests_total{route=\"frame_image\",status=\"404\"} 1"));
+        assert!(text.contains("pharus_api_requests_total{route=\"unknown\",status=\"500\"} 1"));
+        assert!(text.contains("pharus_api_requests_total{route=\"health\",status=\"500\"} 0"));
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("pharus_api_requests_total{"))
+                .count(),
+            API_ROUTE_COUNT * API_STATUS_COUNT
+        );
+        assert!(text.contains("# TYPE pharus_api_active_connections gauge"));
+        assert!(text.contains("pharus_api_active_connections 0"));
+        assert!(
+            text.contains("pharus_api_connection_rejections_total{reason=\"connection_limit\"} 1")
+        );
+        assert!(text.contains("pharus_api_connection_rejections_total{reason=\"spawn\"} 1"));
+        assert!(text.contains("pharus_api_query_errors_total 2"));
+        assert!(text.contains("pharus_api_internal_errors_total 1"));
+        assert!(text.contains("# TYPE pharus_api_query_duration_seconds summary"));
+        assert!(text.contains("pharus_api_query_duration_seconds_sum 0.012000000"));
+        assert!(text.contains("pharus_api_query_duration_seconds_count 5"));
+    }
+
+    #[test]
+    fn api_metrics_are_collected_without_a_metrics_server_and_shared_with_the_store() {
+        let (publisher, _receiver) = event_channel(8);
+        let store = MetricsStore::from_publisher(["cam0".to_string()], &publisher);
+        let api = store.api_metrics();
+        api.record_request(
+            ApiRoute::Health,
+            ApiStatus::Ok,
+            None,
+            Duration::from_millis(2),
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.api.query_duration_count, 1);
+        assert_eq!(
+            snapshot
+                .api
+                .requests
+                .iter()
+                .find(|metric| metric.route == "health" && metric.status == "200")
+                .map(|metric| metric.value),
+            Some(1)
+        );
+        let rendered = store.render();
+        assert!(rendered.contains("pharus_api_requests_total{route=\"health\",status=\"200\"} 1"));
+        assert!(rendered.contains("pharus_api_query_duration_seconds_count 1"));
     }
 }

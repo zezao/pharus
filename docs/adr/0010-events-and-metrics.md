@@ -10,6 +10,7 @@
   - [ADR 0005](0005-saved-frame-output.md)
   - [ADR 0009](0009-camera-statistics.md)
   - [ADR 0012](0012-http-query-api.md)
+  - [ADR 0013](0013-api-images-metrics-cursors.md)
 
 ## Context
 
@@ -142,6 +143,11 @@ and keeps cumulative B2 counters.
   once; pruning increments `pharus_camera_pruned_total` without reducing saved
   totals. Metrics do not change saved names, sidecars, filters, raw pairing,
   cooldowns, caps, or retention.
+- [ADR 0013](0013-api-images-metrics-cursors.md) appends bounded, fixed-label
+  API request/lifecycle counters (`pharus_api_*`) to the same `/metrics`
+  output. API accounting works even when `metrics.enabled = false`, but only
+  the enabled `/metrics` listener exposes it; existing metric names, labels,
+  and semantics are unchanged.
 
 The listener thread accepts connections with a short poll interval and spawns a
 bounded worker per connection (up to 64 concurrent connections) with short
@@ -228,6 +234,9 @@ binding another address is a deliberate config choice.
   the bounded event stream into a separate bounded writer queue and thread
   ([ADR 0011](0011-sqlite-index.md)); its default is off and existing event
   drop/ordering semantics are unchanged.
+- Done: [ADR 0013](0013-api-images-metrics-cursors.md) exposes API
+  request/route/status, active-connection, rejection, query-error, and query
+  duration metrics through this endpoint without changing existing series.
 - Future consumers (E2 MQTT) can subscribe to the same
   `EventPublisher`/`EventReceiver` path; no media pipeline change is required.
 - Add new B2 fields to both `CameraStats::format_log` and

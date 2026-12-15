@@ -1,6 +1,6 @@
 # RFC 0001: Pharus Phase 1, Detection Frames
 
-- Status: Accepted (revision 14)
+- Status: Accepted (revision 15)
 - Date: 2026-12-11, accepted 2026-12-12, revised 2026-12-14
 - Scope: Phase 1
 - Related ADRs:
@@ -16,6 +16,7 @@
   - [ADR 0010](../adr/0010-events-and-metrics.md)
   - [ADR 0011](../adr/0011-sqlite-index.md)
   - [ADR 0012](../adr/0012-http-query-api.md)
+  - [ADR 0013](../adr/0013-api-images-metrics-cursors.md)
 - Related spike: [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md)
 - Deferred work: [Roadmap](../roadmap.md)
 
@@ -74,10 +75,11 @@ Anything not in this document is in the [roadmap](../roadmap.md).
   saved/rejected frames, detections, inference latency, queue depth, and
   pruning, without per-frame logging.
 - Optionally publish typed daemon events through a bounded non-blocking channel
-  with explicit drop accounting, optionally expose per-camera B2 counters
-  and health metrics in Prometheus text format, optionally record saved
-  frames and their decoded detections in a SQLite index, and optionally serve
-  a loopback-default read-only HTTP query API over that index.
+  with explicit drop accounting, optionally expose per-camera B2 counters,
+  health metrics, and bounded API metrics in Prometheus text format, optionally
+  record saved frames and their decoded detections in a SQLite index, and
+  optionally serve a loopback-default read-only HTTP query API over that index
+  with opt-in saved JPEG/raw image serving and cursor or bounded offset paging.
 - Guarantee by construction that a detection is never attributed to the wrong
   camera.
 - Isolate camera failures: a stalled or disconnected camera reconnects without
@@ -124,6 +126,7 @@ connections in bounded worker threads.
 | D10 | Typed daemon events on a bounded non-blocking channel plus an optional loopback-default Prometheus metrics endpoint | [ADR 0010](../adr/0010-events-and-metrics.md) | Accepted |
 | D11 | Optional SQLite index of saved frames and detections fed by the typed event stream through a bounded writer queue | [ADR 0011](../adr/0011-sqlite-index.md) | Accepted |
 | D12 | Optional read-only, loopback-default HTTP JSON query API over the SQLite index with bounded workers, timeouts, and pages | [ADR 0012](../adr/0012-http-query-api.md) | Accepted |
+| D13 | Opt-in path-safe saved-frame image serving, API metrics in Prometheus, and opaque cursor pagination for the HTTP API | [ADR 0013](../adr/0013-api-images-metrics-cursors.md) | Accepted |
 | D3 | Rust is a thin supervisor: config, pipeline construction, reconnect | [ADR 0003](../adr/0003-thin-rust-supervisor.md) | Accepted |
 | D4 | Detector backends: USB Coral by default, PCI optional, CPU for development | [ADR 0004](../adr/0004-detector-backends-and-hardware.md) | Accepted |
 | D5 | One pipeline per camera with a shared Coral device/context | [ADR 0001](../adr/0001-one-pipeline-per-camera.md) | **Accepted (Spike 0001 passed)** |
@@ -152,7 +155,7 @@ connections in bounded worker threads.
 | Per-camera statistics | Native `videorate` in/out/drop, queue levels, `tensor_filter latency=1`, `multifilesink` stats; Rust supervisor samples properties, counts finalized/rejected/pruned frames, and reuses the appsink decoder for detection counts |
 | Daemon events and metrics | Camera supervisors call non-blocking `try_send` into a bounded `sync_channel`; a consumer thread updates in-memory metrics state; an optional `TcpListener` thread serves `GET /metrics` in Prometheus text format without touching camera pipelines |
 | Optional SQLite index | Event consumer forwards `FrameSaved`/`FramePruned` events with non-blocking `try_send` to a bounded queue; a dedicated `pharus-index` thread owns `rusqlite` and writes saved frames/detections/removals |
-| Optional HTTP query API | A dedicated `pharus-api` listener thread and bounded per-connection workers answer read-only `GET` requests from separate read-only SQLite connections; camera supervisors and the index writer never perform HTTP work |
+| Optional HTTP query API | A dedicated `pharus-api` listener thread and bounded per-connection workers answer read-only `GET` requests from separate read-only SQLite connections; opt-in image serving streams validated files from `output.root`, cursor queries use the indexed keyset order, and API metrics are recorded atomically for the optional Prometheus endpoint; camera supervisors and the index writer never perform HTTP work |
 
 ### 4.2 Primary topology (D5): one pipeline per camera
 
@@ -812,6 +815,7 @@ max_connections = 16            # bounded concurrent workers (1..=256)
 request_timeout_ms = 2000       # request/response deadline (1..=60000 ms)
 default_limit = 50              # default GET /frames page size
 max_limit = 200                 # maximum GET /frames page size (1..=1000)
+serve_images = false            # true serves indexed JPEGs at /frames/{id}/image and /raw
 ```
 
 - The API is a read-only application-layer consumer of the E1 index. With
@@ -822,14 +826,15 @@ max_limit = 200                 # maximum GET /frames page size (1..=1000)
   per-connection worker threads (no new HTTP crate or async runtime). Each
   worker has short socket I/O timeouts, a `request_timeout_ms` deadline, a
   hard 8 KiB request-header limit, and checks an atomic shutdown flag. Excess
-  connections over `max_connections` are dropped. Slow, malformed, or stalled
-  clients cannot block other requests, camera supervisors, events, or index
-  writes.
-- `ApiServer::start` validates read-only SQLite access and the schema version,
-  then binds the listener. It runs in `main` after `IndexService::start`
-  (which creates/opens the schema) and before camera supervisors start, so
-  explicit setup failures fail fast. On shutdown the API server stops before
-  the event consumer and index writer.
+  connections over `max_connections` are dropped and counted. Slow, malformed,
+  or stalled clients cannot block other requests, camera supervisors, events,
+  or index writes.
+- `ApiServer::start`/`start_with_metrics` validates read-only SQLite access and
+  the schema version, validates and canonicalizes `output.root` when
+  `serve_images = true`, then binds the listener. It runs in `main` after
+  `IndexService::start` (which creates/opens the schema) and before camera
+  supervisors start, so explicit setup failures fail fast. On shutdown the API
+  server stops before the event consumer and index writer.
 - All API queries use separate read-only SQLite connections
   (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, five-second busy timeout),
   never write/checkpoint/configure journal mode, and tolerate concurrent WAL
@@ -837,18 +842,45 @@ max_limit = 200                 # maximum GET /frames page size (1..=1000)
 - `GET /health` returns JSON status/version and frame/detection counts.
   `GET /frames` returns newest-first frame summaries
   (`timestamp_unix_ns DESC, camera_id ASC, filename ASC`) with optional
-  `camera`, `label`, inclusive `from_unix_ns`/`to_unix_ns`, `limit`, and
-  `offset` filters and bounded pagination (`limit + 1` fetch for `has_more`;
-  offset capped at `1_000_000`). `GET /frames/{id}` returns one frame with its
-  detections. Only `GET` is accepted; unknown routes return 404, non-GET
-  methods return 405 with `Allow: GET`, bad/malformed/oversized requests return
-  400/408/431, and errors use a JSON error object. There are no mutation or
-  file-serving endpoints.
-- The API is loopback-default and has no TLS/auth/keep-alive; this limitation is
-  documented. Media pipelines, camera supervision, naming, sidecars, filters,
-  raw pairing, caps, retention, B2 stats, B3 events, B4 metrics, and E1 index
-  semantics are unchanged. Details and tradeoffs are in
-  [ADR 0012](../adr/0012-http-query-api.md).
+  `camera`, `label`, inclusive `from_unix_ns`/`to_unix_ns`, `limit`, and either
+  bounded `offset` pagination (`offset <= 1_000_000`) or an opaque `cursor`
+  parameter (mutually exclusive with `offset`; malformed/oversized cursors
+  return `400 invalid_query`). Cursor traversal is keyset-based on
+  `(timestamp_unix_ns, camera_id, filename)` and continues correctly across
+  ties and when the cursor row was pruned; clients must reuse the same filters
+  for every page. Responses keep `frames`, `limit`, `offset`, `count`, and
+  `has_more`, and add nullable `next_cursor` (present when `has_more` is true).
+  `GET /frames/{id}` returns one frame with its detections. Only `GET` is
+  accepted; unknown routes return 404, non-GET methods return 405 with
+  `Allow: GET`, bad/malformed/oversized requests return 400/408/431, and errors
+  use a JSON error object. There are no mutation or sidecar-serving endpoints.
+- With `serve_images = true`, `GET /frames/{id}/image` serves the indexed
+  annotated JPEG and `GET /frames/{id}/raw` serves the indexed `raw_filename`
+  sibling (404 when absent). With the default `false`, both routes return 404
+  before SQLite or filesystem access and startup does not inspect the output
+  root. Enabled image routes accept only `GET` with no query parameters,
+  resolve the path from the SQLite row, validate camera IDs and managed
+  annotated/raw filenames as single safe path components, reject `..`, path
+  separators, NULs, control characters, sidecars, arbitrary files, symlink
+  escapes, and non-regular files, and canonicalize the camera directory and
+  file under the configured `output.root`. Missing/pruned/stale rows or files
+  return clear JSON 404s. Success sends `Content-Type: image/jpeg`,
+  `Content-Length`, and `Connection: close`, streaming in bounded chunks with
+  the same request-deadline and shutdown checks. An unusable output root when
+  `serve_images = true` fails startup clearly.
+- API request/lifecycle metrics are recorded atomically whether or not
+  `metrics.enabled` is true, and exposed only by the existing `GET /metrics`
+  endpoint as additive `pharus_api_*` series: fixed route/status
+  `pharus_api_requests_total`, active connections gauge, fixed-reason
+  connection-limit/spawn rejection counters, query/internal error counters, and
+  query duration sum/count summary. Labels never contain raw paths or query
+  values; existing B4 metric names and output stay compatible.
+- The API is loopback-default and has no TLS/auth/keep-alive/compression; this
+  limitation is documented. Media pipelines, camera supervision, naming,
+  sidecars, filters, raw pairing, caps, retention, B2 stats, B3 events, B4
+  metrics, and E1 index semantics are unchanged. Details and tradeoffs are in
+  [ADR 0012](../adr/0012-http-query-api.md) and
+  [ADR 0013](../adr/0013-api-images-metrics-cursors.md).
 
 ## 8. Camera Lifecycle and Supervision
 
@@ -1011,9 +1043,11 @@ Validation:
 - `api.enabled` defaults to `false` and requires `index.enabled = true`;
   `api.bind` defaults to `127.0.0.1:8080` and must parse as an `IP:PORT`
   `SocketAddr`; `api.max_connections` is in `1..=256`,
-  `api.request_timeout_ms` in `1..=60000`, `api.max_limit` in `1..=1000`, and
-  `api.default_limit` in `1..=api.max_limit`; an enabled listener that cannot
-  bind fails startup with the address in the error;
+  `api.request_timeout_ms` in `1..=60000`, `api.max_limit` in `1..=1000`,
+  `api.default_limit` in `1..=api.max_limit`, and `api.serve_images` defaults
+  to `false`; an enabled listener that cannot bind fails startup with the
+  address in the error, and `serve_images = true` with a missing/unusable
+  directory `output.root` fails startup with the root path;
 - `loop` is only allowed for `file://` URIs;
 - every URI and path inserted into the pipeline template is parse-safe or
   passed through the tested quoting helper.
@@ -1121,14 +1155,24 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   detection appsink branch, counter `post-messages=true`, and omits native
   `max-files` without changing counter locations, staging, or stats hooks.
 - HTTP query API config/query/HTTP: `[api]` defaults disabled loopback with
-  bounded workers/timeouts/limits, rejects bad types/binds/limits and
-  API-without-index; read-only SQLite queries filter by camera/label/time
-  range, order deterministically, paginate with `has_more`, return full frame
+  bounded workers/timeouts/limits and `serve_images = false`, rejects bad
+  types/binds/limits and API-without-index, and parses all example configs;
+  read-only SQLite queries filter by camera/label/time range, order
+  deterministically, paginate with `has_more` and keyset cursors across
+  ties/filters/pruned cursor rows (rejecting malformed, conflicting, and
+  oversized cursors while preserving bounded offset paging), return full frame
   details with detections, and reject writes/unsupported schemas; HTTP
-  endpoints return the JSON health/list/detail schemas, reject unknown
-  methods/routes/bad queries/malformed/oversized requests and limits with JSON
-  errors, isolate slow clients, bound connections, fail clearly on bind or
-  unusable index, and tolerate concurrent WAL writers.
+  endpoints return the JSON health/list/detail schemas with nullable
+  `next_cursor`, reject unknown methods/routes/bad queries/malformed/oversized
+  requests and limits with JSON errors, isolate slow clients, bound
+  connections, fail clearly on bind, unusable index, or unusable image output
+  root, and tolerate concurrent WAL writers; enabled image/raw routes serve
+  only indexed managed JPEGs with image headers and bounded streaming, return
+  JSON 404s for missing/pruned/stale rows and unsafe/symlink/sidecar/
+  non-regular paths, reject query/method abuse, and return 404 with no
+  filesystem access when disabled; API Prometheus series/labels/counters/
+  summary, connection rejections, error accounting, disabled-metrics internal
+  collection, and existing B4 output compatibility are covered.
 - Backoff schedule and reset.
 
 ### 12.2 Integration tests (GStreamer and NNStreamer, CPU backend)
@@ -1177,7 +1221,10 @@ Summary of [ADR 0004](../adr/0004-detector-backends-and-hardware.md):
   indexed during the run, shuts the listener down on SIGINT, and fails fast
   with clear errors when API is enabled without the index or when its bind
   address is occupied. A disabled API does not bind its configured address and
-  leaves output unchanged.
+  leaves output unchanged. With `raw_frames = true`, `serve_images = true`, and
+  `metrics.enabled = true`, a CPU daemon test additionally serves annotated and
+  raw JPEGs matching disk, cursor-paginates through `/frames`, exposes
+  `pharus_api_*` counters at `/metrics`, and stops both listeners on SIGINT.
 - An index-enabled CPU daemon records saved frames (and raw siblings when
   enabled) with timestamps/dimensions/detections in SQLite across restarts,
   writes no sidecars when metadata is off, matches sidecar detections when
@@ -1209,10 +1256,13 @@ stays local because large assets are not committed. Optional structured
 detection metadata (roadmap C1/B1), label filters (roadmap A4), raw frames
 (roadmap A6), per-camera statistics (roadmap B2), typed events (roadmap B3),
 the Prometheus metrics endpoint (roadmap B4), the SQLite index (roadmap E1),
-and the read-only HTTP query API (roadmap E3) are implemented and documented;
-the HTTP query API design is in
-[ADR 0012](../adr/0012-http-query-api.md). Metadata, label filters, raw
-frames, metrics, the SQLite index, and the HTTP query API are opt-in features,
+and the read-only HTTP query API (roadmap E3) with its image-serving, API
+metrics, and cursor-pagination follow-ups are implemented and documented; the
+HTTP query API design is in
+[ADR 0012](../adr/0012-http-query-api.md) and
+[ADR 0013](../adr/0013-api-images-metrics-cursors.md). Metadata, label filters,
+raw frames, metrics, the SQLite index, image serving, and the HTTP query API
+are opt-in features,
 while stats logs are on by default and can be disabled with
 `supervision.stats_interval_seconds = 0`.
 
@@ -1319,10 +1369,16 @@ while stats logs are on by default and can be disabled with
     requires the SQLite index, defaults off and loopback-only, and has no
     TLS/auth. It uses separate read-only SQLite connections with busy timeouts
     and bounded worker threads, pages, and deadlines so slow clients and read
-    contention do not block cameras or the index writer. Responses cover index
-    rows only (no JPEG/file serving or sidecar parsing), pages use bounded
-    offsets, and there are no mutation endpoints. See
-    [ADR 0012](../adr/0012-http-query-api.md).
+    contention do not block cameras or the index writer. Optional
+    `api.serve_images = true` serves only indexed annotated/raw JPEGs resolved
+    from the row and validated/canonicalized under `output.root` (no sidecars,
+    arbitrary paths, or symlink escapes) in bounded chunks; it remains off by
+    default. Offset paging stays bounded and opaque cursor keyset paging was
+    added without changing existing fields; API metrics are additive
+    `pharus_api_*` series on the existing Prometheus endpoint. There are no
+    mutation endpoints or sidecar parsing. See
+    [ADR 0012](../adr/0012-http-query-api.md) and
+    [ADR 0013](../adr/0013-api-images-metrics-cursors.md).
 9. **Coral ecosystem.** `libedgetpu` is community-maintained and `pycoral` has
    Python-version limits. Pharus avoids `pycoral`. The detector sits behind
    `tensor_filter` configuration, so another backend can replace it later.

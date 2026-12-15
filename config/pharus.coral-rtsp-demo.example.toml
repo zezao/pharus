@@ -59,6 +59,7 @@ max_connections = 16          # bounded concurrent API connections/workers
 request_timeout_ms = 2000     # request/response timeout in milliseconds
 default_limit = 50            # default GET /frames page size
 max_limit = 200               # maximum GET /frames page size
+serve_images = false          # true serves indexed JPEGs at /frames/{id}/image and /raw
 
 [pipeline]
 compositor_latency_ms = 100
