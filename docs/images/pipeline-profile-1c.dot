@@ -1,0 +1,1232 @@
+digraph cluster_eg0x71c330004440 {
+ rankdir=LR;
+ labelloc=t;
+ nodesep=.1;
+ ranksep=.1;
+ fontsize="14";
+ style="filled,rounded";
+ color=black;
+ label="pipeline0";
+ node [style="filled", shape=box, fontsize="14", margin="0.1,0.1"];
+ edge [labelfontsize="14", fontsize="14"];
+ fillcolor="#ffffff";
+ label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">?</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">pipeline1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+            
+ subgraph cluster_eg0x71c3300935e0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300935e0_pad_0x71c3300eade0 {
+   style="invis";
+   label="";
+   en0x71c3300935e0_pad_0x71c3300eade0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300935e0_pad_0x71c330093890 {
+   style="invis";
+   label="";
+   en0x71c3300935e0_pad_0x71c330093890 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300935e0_pad_0x71c330093890 -> en0x71c3300935e0_pad_0x71c3300eade0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCapsFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">capsfilter6</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">768 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c3300935e0_pad_0x71c3300eade0 -> en0x71c3300567c0_pad_0x71c330057450 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330092cb0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330092cb0_pad_0x71c33008fb50 {
+   style="invis";
+   label="";
+   en0x71c330092cb0_pad_0x71c33008fb50 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330092cb0_pad_0x71c3300a53a0 {
+   style="invis";
+   label="";
+   en0x71c330092cb0_pad_0x71c3300a53a0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330092cb0_pad_0x71c33008fb50 -> en0x71c330092cb0_pad_0x71c3300a53a0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCapsFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">capsfilter5</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">460 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c330092cb0_pad_0x71c3300a53a0 -> en0x71c33004daa0_pad_0x71c33004e730 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c3300056b0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300056b0_pad_0x71c3300f4750 {
+   style="invis";
+   label="";
+   en0x71c3300056b0_pad_0x71c3300f4750 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300056b0_pad_0x71c33009c400 {
+   style="invis";
+   label="";
+   en0x71c3300056b0_pad_0x71c33009c400 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300056b0_pad_0x71c33009c400 -> en0x71c3300056b0_pad_0x71c3300f4750 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCapsFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">capsfilter4</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">582 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c3300056b0_pad_0x71c3300f4750 -> en0x71c33004a0a0_pad_0x71c33004a550 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33009ba10 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33009ba10_pad_0x71c33009bd00 {
+   style="invis";
+   label="";
+   en0x71c33009ba10_pad_0x71c33009bd00 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33009ba10_pad_0x71c330099320 {
+   style="invis";
+   label="";
+   en0x71c33009ba10_pad_0x71c330099320 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33009ba10_pad_0x71c33009bd00 -> en0x71c33009ba10_pad_0x71c330099320 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCapsFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">capsfilter3</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">675 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c33009ba10_pad_0x71c330099320 -> en0x71c330028c60_pad_0x71c330029920 [label="3.16 MiB"];
+ subgraph cluster_eg0x71c330090780 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330090780_pad_0x71c33009ed80 {
+   style="invis";
+   label="";
+   en0x71c330090780_pad_0x71c33009ed80 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330090780_pad_0x71c33009b120 {
+   style="invis";
+   label="";
+   en0x71c330090780_pad_0x71c33009b120 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330090780_pad_0x71c33009ed80 -> en0x71c330090780_pad_0x71c33009b120 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCapsFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">capsfilter2</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">514 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c330090780_pad_0x71c33009b120 -> en0x71c330027e00_pad_0x71c3300281e0 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33000a560 {
+  fillcolor="#ffffff";
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstURIDecodeBin3</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">source</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+               
+  subgraph cluster_eg0x71c330121e00 {
+   fillcolor="#ffffff";
+   label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstURISourceBin</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">urisourcebin0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+        
+   subgraph cluster_eg0x71c2b00e1170 {
+    fillcolor="#ffffff";
+    subgraph cluster_eg0x71c2b00e1170_pad_0x71c2b00e41f0 {
+     style="invis";
+     label="";
+     en0x71c2b00e1170_pad_0x71c2b00e41f0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+    subgraph cluster_eg0x71c2b00e1170_pad_0x71c2b00e3100 {
+     style="invis";
+     label="";
+     en0x71c2b00e1170_pad_0x71c2b00e3100 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+en0x71c2b00e1170_pad_0x71c2b00e3100 -> en0x71c2b00e1170_pad_0x71c2b00e41f0 [style="invis"];
+    label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstMultiQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">multiqueue1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">56.6 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+          
+   }
+    en0x71c2b00e1170_pad_0x71c2b00e41f0 -> en0x71c2a8003520_pad_0x71c2a80038e0 [label="16.6 MiB"];
+   subgraph cluster_eg0x71c2b0006630 {
+    fillcolor="#ffffff";
+    label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstParseBin</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">parsebin0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+            
+    subgraph cluster_eg0x71c2b0061d60 {
+     fillcolor="#ffffff";
+     subgraph cluster_eg0x71c2b0061d60_pad_0x71c2b0062f80 {
+      style="invis";
+      label="";
+      en0x71c2b0061d60_pad_0x71c2b0062f80 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+     subgraph cluster_eg0x71c2b0061d60_pad_0x71c2b0062b80 {
+      style="invis";
+      label="";
+      en0x71c2b0061d60_pad_0x71c2b0062b80 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+en0x71c2b0061d60_pad_0x71c2b0062b80 -> en0x71c2b0061d60_pad_0x71c2b0062f80 [style="invis"];
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstH264Parse</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">h264parse0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">59.0 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+           
+    }
+     en0x71c2b0061d60_pad_0x71c2b0062f80 -> en0x71c2b00667f0_pad_0x71c2b0066aa0 [label="8.30 MiB"];
+    subgraph cluster_eg0x71c2b00667f0 {
+     fillcolor="#ffffff";
+     subgraph cluster_eg0x71c2b00667f0_pad_0x71c2b0066aa0 {
+      style="invis";
+      label="";
+      en0x71c2b00667f0_pad_0x71c2b0066aa0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+     subgraph cluster_eg0x71c2b00667f0_pad_0x71c2b0066e00 {
+      style="invis";
+      label="";
+      en0x71c2b00667f0_pad_0x71c2b0066e00 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+en0x71c2b00667f0_pad_0x71c2b0066aa0 -> en0x71c2b00667f0_pad_0x71c2b0066e00 [style="invis"];
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCapsFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">capsfilter7</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">13.4 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+    }
+     en0x71c2b00667f0_pad_0x71c2b0066e00 -> en0x71c2b00e1170_pad_0x71c2b00e3100 [label="8.30 MiB"];
+    subgraph cluster_eg0x71c2b005a5c0 {
+     fillcolor="#ffffff";
+     subgraph cluster_eg0x71c2b005a5c0_pad_0x71c2b005ada0 {
+      style="invis";
+      label="";
+      en0x71c2b005a5c0_pad_0x71c2b005ada0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+     subgraph cluster_eg0x71c2b005a5c0_pad_0x71c2b005a910 {
+      style="invis";
+      label="";
+      en0x71c2b005a5c0_pad_0x71c2b005a910 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+en0x71c2b005a5c0_pad_0x71c2b005a910 -> en0x71c2b005a5c0_pad_0x71c2b005ada0 [style="invis"];
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRtpH264Depay</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rtph264depay0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">81.9 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.4%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+        
+    }
+     en0x71c2b005a5c0_pad_0x71c2b005ada0 -> en0x71c2b0061d60_pad_0x71c2b0062b80 [label="8.30 MiB"];
+    subgraph cluster_eg0x71c2b0007530 {
+     fillcolor="#ffffff";
+     subgraph cluster_eg0x71c2b0007530_pad_0x71c2b0007890 {
+      style="invis";
+      label="";
+      en0x71c2b0007530_pad_0x71c2b0007890 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+     subgraph cluster_eg0x71c2b0007530_pad_0x71c2b0007de0 {
+      style="invis";
+      label="";
+      en0x71c2b0007530_pad_0x71c2b0007de0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+en0x71c2b0007530_pad_0x71c2b0007890 -> en0x71c2b0007530_pad_0x71c2b0007de0 [style="invis"];
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTypeFindElement</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">typefind</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">72.8 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.3%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+             
+    }
+     en0x71c2b0007530_pad_0x71c2b0007de0 -> en0x71c2b005a5c0_pad_0x71c2b005a910 [label="8.39 MiB"];
+   }
+   subgraph cluster_eg0x71c3301277e0 {
+    fillcolor="#ffffff";
+    label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRTSPSrc</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rtspsrc0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+             
+    subgraph cluster_eg0x71c2d80703b0 {
+     fillcolor="#ffffff";
+     subgraph cluster_eg0x71c2d80703b0_pad_0x71c2d8070750 {
+      style="invis";
+      label="";
+      en0x71c2d80703b0_pad_0x71c2d8070750 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstUDPSrc</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">udpsrc1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">162 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  2.9%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.3%</TD></TR></TABLE>>;
+              
+    }
+     en0x71c2d80703b0_pad_0x71c2d8070750 -> en0x71c2d807d800_pad_0x71c2d808e490 [label="8.39 MiB"];
+    subgraph cluster_eg0x71c2d8070cb0 {
+     fillcolor="#ffffff";
+     subgraph cluster_eg0x71c2d8070cb0_pad_0x71c2d8071050 {
+      style="invis";
+      label="";
+      en0x71c2d8070cb0_pad_0x71c2d8071050 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstUDPSrc</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">udpsrc2</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">601 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+    }
+     en0x71c2d8070cb0_pad_0x71c2d8071050 -> en0x71c2d807d800_pad_0x71c2d80900f0 [label="912 B"];
+    subgraph cluster_eg0x71c2d8093460 {
+     fillcolor="#ffffff";
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstUDPSink</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">udpsink0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+             
+    }
+    subgraph cluster_eg0x71c2d80968c0 {
+     fillcolor="#ffffff";
+     subgraph cluster_eg0x71c2d80968c0_pad_0x71c2d8096cd0 {
+      style="invis";
+      label="";
+      en0x71c2d80968c0_pad_0x71c2d8096cd0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+     }
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstUDPSink</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">udpsink1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">786 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+             
+    }
+    subgraph cluster_eg0x71c2d80634d0 {
+     fillcolor="#ffffff";
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstFakeSrc</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">fakesrc0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+             
+    }
+    subgraph cluster_eg0x71c2d8079690 {
+     fillcolor="#ffffff";
+     label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRtpBin</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">manager</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+     subgraph cluster_eg0x71c2bc01b2d0 {
+      fillcolor="#ffffff";
+      subgraph cluster_eg0x71c2bc01b2d0_pad_0x71c2b0001ae0 {
+       style="invis";
+       label="";
+       en0x71c2bc01b2d0_pad_0x71c2b0001ae0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2bc01b2d0_pad_0x71c2bc01b480 {
+       style="invis";
+       label="";
+       en0x71c2bc01b2d0_pad_0x71c2bc01b480 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+en0x71c2bc01b2d0_pad_0x71c2bc01b480 -> en0x71c2bc01b2d0_pad_0x71c2b0001ae0 [style="invis"];
+      label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRtpPtDemux</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rtpptdemux0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">45.8 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.8%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+          
+     }
+      en0x71c2bc01b2d0_pad_0x71c2b0001ae0 -> en0x71c2b0007530_pad_0x71c2b0007890 [label="16.8 MiB"];
+     subgraph cluster_eg0x71c2bc017a90 {
+      fillcolor="#ffffff";
+      subgraph cluster_eg0x71c2bc017a90_pad_0x71c2bc01d1a0 {
+       style="invis";
+       label="";
+       en0x71c2bc017a90_pad_0x71c2bc01d1a0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2bc017a90_pad_0x71c2bc0198e0 {
+       style="invis";
+       label="";
+       en0x71c2bc017a90_pad_0x71c2bc0198e0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2bc017a90_pad_0x71c2bc0193c0 {
+       style="invis";
+       label="";
+       en0x71c2bc017a90_pad_0x71c2bc0193c0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+en0x71c2bc017a90_pad_0x71c2bc01d1a0 -> en0x71c2bc017a90_pad_0x71c2bc0193c0 [style="invis"];
+en0x71c2bc017a90_pad_0x71c2bc0198e0 -> en0x71c2bc017a90_pad_0x71c2bc0193c0 [style="invis"];
+      label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRtpJitterBuffer</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rtpjitterbuffer0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">155 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  2.7%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.3%</TD></TR></TABLE>>;
+     
+     }
+      en0x71c2bc017a90_pad_0x71c2bc0193c0 -> en0x71c2bc01b2d0_pad_0x71c2bc01b480 [label="8.39 MiB"];
+     subgraph cluster_eg0x71c2d8082070 {
+      fillcolor="#ffffff";
+      subgraph cluster_eg0x71c2d8082070_pad_0x71c2d8082220 {
+       style="invis";
+       label="";
+       en0x71c2d8082070_pad_0x71c2d8082220 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d8082070_pad_0x71c2bc014db0 {
+       style="invis";
+       label="";
+       en0x71c2d8082070_pad_0x71c2bc014db0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d8082070_pad_0x71c2d80825a0 {
+       style="invis";
+       label="";
+       en0x71c2d8082070_pad_0x71c2d80825a0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d8082070_pad_0x71c2bc0151c0 {
+       style="invis";
+       label="";
+       en0x71c2d8082070_pad_0x71c2bc0151c0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+en0x71c2d8082070_pad_0x71c2d8082220 -> en0x71c2d8082070_pad_0x71c2bc014db0 [style="invis"];
+en0x71c2d8082070_pad_0x71c2d8082220 -> en0x71c2d8082070_pad_0x71c2bc0151c0 [style="invis"];
+en0x71c2d8082070_pad_0x71c2d80825a0 -> en0x71c2d8082070_pad_0x71c2bc014db0 [style="invis"];
+en0x71c2d8082070_pad_0x71c2d80825a0 -> en0x71c2d8082070_pad_0x71c2bc0151c0 [style="invis"];
+      label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRtpSsrcDemux</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rtpssrcdemux0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">50.3 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.9%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+        
+     }
+      en0x71c2d8082070_pad_0x71c2bc014db0 -> en0x71c2bc017a90_pad_0x71c2bc0198e0 [label="8.39 MiB"];
+      en0x71c2d8082070_pad_0x71c2bc0151c0 -> en0x71c2bc017a90_pad_0x71c2bc01d1a0 [label="912 B"];
+     subgraph cluster_eg0x71c2d808be60 {
+      fillcolor="#ffffff";
+      subgraph cluster_eg0x71c2d808be60_pad_0x71c2d808c1a0 {
+       style="invis";
+       label="";
+       en0x71c2d808be60_pad_0x71c2d808c1a0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d808be60_pad_0x71c2d808c6b0 {
+       style="invis";
+       label="";
+       en0x71c2d808be60_pad_0x71c2d808c6b0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+en0x71c2d808be60_pad_0x71c2d808c6b0 -> en0x71c2d808be60_pad_0x71c2d808c1a0 [style="invis"];
+      label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRtpStorage</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rtpstorage0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">47.7 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.8%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+          
+     }
+      en0x71c2d808be60_pad_0x71c2d808c1a0 -> en0x71c2d8082070_pad_0x71c2d8082220 [label="8.39 MiB"];
+     subgraph cluster_eg0x71c2d807d800 {
+      fillcolor="#ffffff";
+      subgraph cluster_eg0x71c2d807d800_pad_0x71c2d808e830 {
+       style="invis";
+       label="";
+       en0x71c2d807d800_pad_0x71c2d808e830 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d807d800_pad_0x71c2d8090520 {
+       style="invis";
+       label="";
+       en0x71c2d807d800_pad_0x71c2d8090520 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d807d800_pad_0x71c2d8097bb0 {
+       style="invis";
+       label="";
+       en0x71c2d807d800_pad_0x71c2d8097bb0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d807d800_pad_0x71c2d80900f0 {
+       style="invis";
+       label="";
+       en0x71c2d807d800_pad_0x71c2d80900f0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+      subgraph cluster_eg0x71c2d807d800_pad_0x71c2d808e490 {
+       style="invis";
+       label="";
+       en0x71c2d807d800_pad_0x71c2d808e490 [shape="box" label="=>[]", fillcolor="#ffffff"];
+      }
+en0x71c2d807d800_pad_0x71c2d80900f0 -> en0x71c2d807d800_pad_0x71c2d808e830 [style="invis"];
+en0x71c2d807d800_pad_0x71c2d80900f0 -> en0x71c2d807d800_pad_0x71c2d8090520 [style="invis"];
+en0x71c2d807d800_pad_0x71c2d80900f0 -> en0x71c2d807d800_pad_0x71c2d8097bb0 [style="invis"];
+en0x71c2d807d800_pad_0x71c2d808e490 -> en0x71c2d807d800_pad_0x71c2d808e830 [style="invis"];
+en0x71c2d807d800_pad_0x71c2d808e490 -> en0x71c2d807d800_pad_0x71c2d8090520 [style="invis"];
+en0x71c2d807d800_pad_0x71c2d808e490 -> en0x71c2d807d800_pad_0x71c2d8097bb0 [style="invis"];
+      label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstRtpSession</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rtpsession0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">83.0 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.5%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+          
+     }
+      en0x71c2d807d800_pad_0x71c2d808e830 -> en0x71c2d808be60_pad_0x71c2d808c6b0 [label="8.39 MiB"];
+      en0x71c2d807d800_pad_0x71c2d8090520 -> en0x71c2d8082070_pad_0x71c2d80825a0 [label="912 B"];
+      en0x71c2d807d800_pad_0x71c2d8097bb0 -> en0x71c2d80968c0_pad_0x71c2d8096cd0 [label="1008 B"];
+    }
+   }
+  }
+  subgraph cluster_eg0x71c33000d3a0 {
+   fillcolor="#ffffff";
+   label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstDecodebin3</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">decodebin3-0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">0 ns</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+         
+   subgraph cluster_eg0x71c2ac09b5d0 {
+    fillcolor="#ffffff";
+    subgraph cluster_eg0x71c2ac09b5d0_pad_0x71c2ac09bda0 {
+     style="invis";
+     label="";
+     en0x71c2ac09b5d0_pad_0x71c2ac09bda0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+    subgraph cluster_eg0x71c2ac09b5d0_pad_0x71c2ac09ba80 {
+     style="invis";
+     label="";
+     en0x71c2ac09b5d0_pad_0x71c2ac09ba80 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+en0x71c2ac09b5d0_pad_0x71c2ac09ba80 -> en0x71c2ac09b5d0_pad_0x71c2ac09bda0 [style="invis"];
+    label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">avdec_h264</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">avdec_h264-0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">2.18 s</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">( 38.4%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  3.6%</TD></TR></TABLE>>;
+         
+   }
+    en0x71c2ac09b5d0_pad_0x71c2ac09bda0 -> en0x71c330012350_pad_0x71c330012850 [label="1.30 GiB"];
+   subgraph cluster_eg0x71c2a8003520 {
+    fillcolor="#ffffff";
+    subgraph cluster_eg0x71c2a8003520_pad_0x71c2a80038e0 {
+     style="invis";
+     label="";
+     en0x71c2a8003520_pad_0x71c2a80038e0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+    subgraph cluster_eg0x71c2a8003520_pad_0x71c2a8003b30 {
+     style="invis";
+     label="";
+     en0x71c2a8003520_pad_0x71c2a8003b30 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+en0x71c2a8003520_pad_0x71c2a80038e0 -> en0x71c2a8003520_pad_0x71c2a8003b30 [style="invis"];
+    label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstIdentity</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">identity0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">37.4 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.7%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+            
+   }
+    en0x71c2a8003520_pad_0x71c2a8003b30 -> en0x71c33000f2a0_pad_0x71c2a8005570 [label="8.30 MiB"];
+   subgraph cluster_eg0x71c33000f2a0 {
+    fillcolor="#ffffff";
+    subgraph cluster_eg0x71c33000f2a0_pad_0x71c2a8005570 {
+     style="invis";
+     label="";
+     en0x71c33000f2a0_pad_0x71c2a8005570 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+    subgraph cluster_eg0x71c33000f2a0_pad_0x71c2a8005930 {
+     style="invis";
+     label="";
+     en0x71c33000f2a0_pad_0x71c2a8005930 [shape="box" label="=>[]", fillcolor="#ffffff"];
+    }
+en0x71c33000f2a0_pad_0x71c2a8005570 -> en0x71c33000f2a0_pad_0x71c2a8005930 [style="invis"];
+    label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstMultiQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">multiqueue0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">89.7 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.6%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+          
+   }
+    en0x71c33000f2a0_pad_0x71c2a8005930 -> en0x71c2ac09b5d0_pad_0x71c2ac09ba80 [label="8.30 MiB"];
+  }
+ }
+ subgraph cluster_eg0x71c330012350 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330012350_pad_0x71c330012850 {
+   style="invis";
+   label="";
+   en0x71c330012350_pad_0x71c330012850 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330012350_pad_0x71c330012da0 {
+   style="invis";
+   label="";
+   en0x71c330012350_pad_0x71c330012da0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330012350_pad_0x71c330012850 -> en0x71c330012350_pad_0x71c330012da0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">79.9 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.4%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c330012350_pad_0x71c330012da0 -> en0x71c330017720_pad_0x71c330017b00 [label="1.30 GiB"];
+ subgraph cluster_eg0x71c330017720 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330017720_pad_0x71c33001e150 {
+   style="invis";
+   label="";
+   en0x71c330017720_pad_0x71c33001e150 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330017720_pad_0x71c330017b00 {
+   style="invis";
+   label="";
+   en0x71c330017720_pad_0x71c330017b00 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330017720_pad_0x71c330017b00 -> en0x71c330017720_pad_0x71c33001e150 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoConvert</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">videoconvert0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">760 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">( 13.4%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  1.3%</TD></TR></TABLE>>;
+        
+ }
+  en0x71c330017720_pad_0x71c33001e150 -> en0x71c33001ee10_pad_0x71c33001f1f0 [label="2.61 GiB"];
+ subgraph cluster_eg0x71c33001ee10 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33001ee10_pad_0x71c33001f1f0 {
+   style="invis";
+   label="";
+   en0x71c33001ee10_pad_0x71c33001f1f0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33001ee10_pad_0x71c33001f650 {
+   style="invis";
+   label="";
+   en0x71c33001ee10_pad_0x71c33001f650 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33001ee10_pad_0x71c33001f1f0 -> en0x71c33001ee10_pad_0x71c33001f650 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoScale</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">videoscale0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">724 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">( 12.7%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  1.2%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c33001ee10_pad_0x71c33001f650 -> en0x71c330005a10_pad_0x71c33008c120 [label="1.16 GiB"];
+ subgraph cluster_eg0x71c3300206d0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300206d0_pad_0x71c3300944f0 {
+   style="invis";
+   label="";
+   en0x71c3300206d0_pad_0x71c3300944f0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300206d0_pad_0x71c330020a00 {
+   style="invis";
+   label="";
+   en0x71c3300206d0_pad_0x71c330020a00 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300206d0_pad_0x71c3300fa4a0 {
+   style="invis";
+   label="";
+   en0x71c3300206d0_pad_0x71c3300fa4a0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300206d0_pad_0x71c3300eaa70 {
+   style="invis";
+   label="";
+   en0x71c3300206d0_pad_0x71c3300eaa70 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300206d0_pad_0x71c330020a00 -> en0x71c3300206d0_pad_0x71c3300944f0 [style="invis"];
+en0x71c3300206d0_pad_0x71c330020a00 -> en0x71c3300206d0_pad_0x71c3300fa4a0 [style="invis"];
+en0x71c3300206d0_pad_0x71c330020a00 -> en0x71c3300206d0_pad_0x71c3300eaa70 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTee</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">raw</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">92.4 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.6%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.2%</TD></TR></TABLE>>;
+                  
+ }
+  en0x71c3300206d0_pad_0x71c3300944f0 -> en0x71c330021000_pad_0x71c3300214b0 [label="1.16 GiB"];
+  en0x71c3300206d0_pad_0x71c3300fa4a0 -> en0x71c33005bc30_pad_0x71c33005c110 [label="1.16 GiB"];
+  en0x71c3300206d0_pad_0x71c3300eaa70 -> en0x71c330052d90_pad_0x71c330053270 [label="1.16 GiB"];
+ subgraph cluster_eg0x71c330021000 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330021000_pad_0x71c330021a00 {
+   style="invis";
+   label="";
+   en0x71c330021000_pad_0x71c330021a00 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330021000_pad_0x71c3300214b0 {
+   style="invis";
+   label="";
+   en0x71c330021000_pad_0x71c3300214b0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330021000_pad_0x71c3300214b0 -> en0x71c330021000_pad_0x71c330021a00 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">65.6 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c330021000_pad_0x71c330021a00 -> en0x71c330026d30_pad_0x71c330027170 [label="1.16 GiB"];
+ subgraph cluster_eg0x71c330026d30 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330026d30_pad_0x71c3300275c0 {
+   style="invis";
+   label="";
+   en0x71c330026d30_pad_0x71c3300275c0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330026d30_pad_0x71c330027170 {
+   style="invis";
+   label="";
+   en0x71c330026d30_pad_0x71c330027170 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330026d30_pad_0x71c330027170 -> en0x71c330026d30_pad_0x71c3300275c0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoRate</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">rate</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">20.0 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.4%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+                 
+ }
+  en0x71c330026d30_pad_0x71c3300275c0 -> en0x71c330090780_pad_0x71c33009ed80 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330027e00 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330027e00_pad_0x71c3300281e0 {
+   style="invis";
+   label="";
+   en0x71c330027e00_pad_0x71c3300281e0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330027e00_pad_0x71c3300285f0 {
+   style="invis";
+   label="";
+   en0x71c330027e00_pad_0x71c3300285f0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330027e00_pad_0x71c3300281e0 -> en0x71c330027e00_pad_0x71c3300285f0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoScale</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">videoscale1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.85 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c330027e00_pad_0x71c3300285f0 -> en0x71c33009ba10_pad_0x71c33009bd00 [label="3.16 MiB"];
+ subgraph cluster_eg0x71c330028c60 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330028c60_pad_0x71c330029d70 {
+   style="invis";
+   label="";
+   en0x71c330028c60_pad_0x71c330029d70 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330028c60_pad_0x71c330029920 {
+   style="invis";
+   label="";
+   en0x71c330028c60_pad_0x71c330029920 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330028c60_pad_0x71c330029920 -> en0x71c330028c60_pad_0x71c330029d70 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorConverter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">tensorconverter1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.29 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+     
+ }
+  en0x71c330028c60_pad_0x71c330029d70 -> en0x71c33002b810_pad_0x71c33002e0c0 [label="3.16 MiB"];
+ subgraph cluster_eg0x71c33002b810 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33002b810_pad_0x71c33002e510 {
+   style="invis";
+   label="";
+   en0x71c33002b810_pad_0x71c33002e510 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33002b810_pad_0x71c33002e0c0 {
+   style="invis";
+   label="";
+   en0x71c33002b810_pad_0x71c33002e0c0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33002b810_pad_0x71c33002e0c0 -> en0x71c33002b810_pad_0x71c33002e510 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">detector</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">18.9 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.3%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+             
+ }
+  en0x71c33002b810_pad_0x71c33002e510 -> en0x71c33002ea50_pad_0x71c33002ee90 [label="5.52 MiB"];
+ subgraph cluster_eg0x71c33002ea50 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33002ea50_pad_0x71c33002f3b0 {
+   style="invis";
+   label="";
+   en0x71c33002ea50_pad_0x71c33002f3b0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33002ea50_pad_0x71c33002ee90 {
+   style="invis";
+   label="";
+   en0x71c33002ea50_pad_0x71c33002ee90 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33002ea50_pad_0x71c33002ee90 -> en0x71c33002ea50_pad_0x71c33002f3b0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue2</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">5.24 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c33002ea50_pad_0x71c33002f3b0 -> en0x71c330032b10_pad_0x71c3300338d0 [label="5.52 MiB"];
+ subgraph cluster_eg0x71c330032b10 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330032b10_pad_0x71c330033d60 {
+   style="invis";
+   label="";
+   en0x71c330032b10_pad_0x71c330033d60 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330032b10_pad_0x71c3300338d0 {
+   style="invis";
+   label="";
+   en0x71c330032b10_pad_0x71c3300338d0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330032b10_pad_0x71c3300338d0 -> en0x71c330032b10_pad_0x71c330033d60 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorTransform</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">tensortransform0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">8.80 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+     
+ }
+  en0x71c330032b10_pad_0x71c330033d60 -> en0x71c330034d60_pad_0x71c330034ff0 [label="22.1 MiB"];
+ subgraph cluster_eg0x71c330034d60 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330034d60_pad_0x71c330034ff0 {
+   style="invis";
+   label="";
+   en0x71c330034d60_pad_0x71c330034ff0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330034d60_pad_0x71c3300f8810 {
+   style="invis";
+   label="";
+   en0x71c330034d60_pad_0x71c3300f8810 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330034d60_pad_0x71c3300ecac0 {
+   style="invis";
+   label="";
+   en0x71c330034d60_pad_0x71c3300ecac0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330034d60_pad_0x71c3300f2950 {
+   style="invis";
+   label="";
+   en0x71c330034d60_pad_0x71c3300f2950 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330034d60_pad_0x71c330034ff0 -> en0x71c330034d60_pad_0x71c3300f8810 [style="invis"];
+en0x71c330034d60_pad_0x71c330034ff0 -> en0x71c330034d60_pad_0x71c3300ecac0 [style="invis"];
+en0x71c330034d60_pad_0x71c330034ff0 -> en0x71c330034d60_pad_0x71c3300f2950 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTee</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">det</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">3.92 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+                  
+ }
+  en0x71c330034d60_pad_0x71c3300f8810 -> en0x71c3300e63b0_pad_0x71c3300e8110 [label="22.1 MiB"];
+  en0x71c330034d60_pad_0x71c3300ecac0 -> en0x71c33005e7a0_pad_0x71c33005ec80 [label="22.1 MiB"];
+  en0x71c330034d60_pad_0x71c3300f2950 -> en0x71c330038f40_pad_0x71c3300393f0 [label="22.1 MiB"];
+ subgraph cluster_eg0x71c330036210 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330036210_pad_0x71c3300941d0 {
+   style="invis";
+   label="";
+   en0x71c330036210_pad_0x71c3300941d0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330036210_pad_0x71c330091b10 {
+   style="invis";
+   label="";
+   en0x71c330036210_pad_0x71c330091b10 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330036210_pad_0x71c330036910 {
+   style="invis";
+   label="";
+   en0x71c330036210_pad_0x71c330036910 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330036210_pad_0x71c3300fa050 {
+   style="invis";
+   label="";
+   en0x71c330036210_pad_0x71c3300fa050 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330036210_pad_0x71c3300941d0 -> en0x71c330036210_pad_0x71c330036910 [style="invis"];
+en0x71c330036210_pad_0x71c330091b10 -> en0x71c330036210_pad_0x71c330036910 [style="invis"];
+en0x71c330036210_pad_0x71c3300fa050 -> en0x71c330036210_pad_0x71c330036910 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorMux</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">mux</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">36.0 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.6%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+                  
+ }
+  en0x71c330036210_pad_0x71c330036910 -> en0x71c330038180_pad_0x71c330038a40 [label="180 MiB"];
+ subgraph cluster_eg0x71c330038180 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330038180_pad_0x71c318002b10 {
+   style="invis";
+   label="";
+   en0x71c330038180_pad_0x71c318002b10 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330038180_pad_0x71c330038a40 {
+   style="invis";
+   label="";
+   en0x71c330038180_pad_0x71c330038a40 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330038180_pad_0x71c318005440 {
+   style="invis";
+   label="";
+   en0x71c330038180_pad_0x71c318005440 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330038180_pad_0x71c330038a40 -> en0x71c330038180_pad_0x71c318002b10 [style="invis"];
+en0x71c330038180_pad_0x71c330038a40 -> en0x71c330038180_pad_0x71c318005440 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorDemux</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">demux</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">3.93 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+                
+ }
+  en0x71c330038180_pad_0x71c318002b10 -> en0x71c33006ba60_pad_0x71c33006bee0 [label="79.1 MiB"];
+  en0x71c330038180_pad_0x71c318005440 -> en0x71c33007d050_pad_0x71c33007d500 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330038f40 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330038f40_pad_0x71c330039b00 {
+   style="invis";
+   label="";
+   en0x71c330038f40_pad_0x71c330039b00 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330038f40_pad_0x71c3300393f0 {
+   style="invis";
+   label="";
+   en0x71c330038f40_pad_0x71c3300393f0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330038f40_pad_0x71c3300393f0 -> en0x71c330038f40_pad_0x71c330039b00 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue3</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">832 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c330038f40_pad_0x71c330039b00 -> en0x71c330036210_pad_0x71c3300941d0 [label="22.1 MiB"];
+ subgraph cluster_eg0x71c330043740 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330043740_pad_0x71c3300f6aa0 {
+   style="invis";
+   label="";
+   en0x71c330043740_pad_0x71c3300f6aa0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330043740_pad_0x71c3300f0850 {
+   style="invis";
+   label="";
+   en0x71c330043740_pad_0x71c3300f0850 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330043740_pad_0x71c330045a20 {
+   style="invis";
+   label="";
+   en0x71c330043740_pad_0x71c330045a20 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330043740_pad_0x71c3300f6aa0 -> en0x71c330043740_pad_0x71c330045a20 [style="invis"];
+en0x71c330043740_pad_0x71c3300f0850 -> en0x71c330043740_pad_0x71c330045a20 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCompositor</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">comp</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">133 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  2.3%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.2%</TD></TR></TABLE>>;
+                 
+ }
+  en0x71c330043740_pad_0x71c330045a20 -> en0x71c330046910_pad_0x71c330046cb0 [label="105 MiB"];
+ subgraph cluster_eg0x71c330046910 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330046910_pad_0x71c330046cb0 {
+   style="invis";
+   label="";
+   en0x71c330046910_pad_0x71c330046cb0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330046910_pad_0x71c330047130 {
+   style="invis";
+   label="";
+   en0x71c330046910_pad_0x71c330047130 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330046910_pad_0x71c330046cb0 -> en0x71c330046910_pad_0x71c330047130 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue4</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">3.99 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c330046910_pad_0x71c330047130 -> en0x71c330049340_pad_0x71c330049750 [label="105 MiB"];
+ subgraph cluster_eg0x71c330049340 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330049340_pad_0x71c330049750 {
+   style="invis";
+   label="";
+   en0x71c330049340_pad_0x71c330049750 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330049340_pad_0x71c330049b40 {
+   style="invis";
+   label="";
+   en0x71c330049340_pad_0x71c330049b40 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330049340_pad_0x71c330049750 -> en0x71c330049340_pad_0x71c330049b40 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoConvert</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">videoconvert1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">17.1 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.3%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+        
+ }
+  en0x71c330049340_pad_0x71c330049b40 -> en0x71c3300056b0_pad_0x71c33009c400 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33004a0a0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33004a0a0_pad_0x71c33004a550 {
+   style="invis";
+   label="";
+   en0x71c33004a0a0_pad_0x71c33004a550 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33004a0a0_pad_0x71c33004aaa0 {
+   style="invis";
+   label="";
+   en0x71c33004a0a0_pad_0x71c33004aaa0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33004a0a0_pad_0x71c33004a550 -> en0x71c33004a0a0_pad_0x71c33004aaa0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue5</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.01 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c33004a0a0_pad_0x71c33004aaa0 -> en0x71c33004cc20_pad_0x71c33004d060 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33004cc20 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33004cc20_pad_0x71c33004d060 {
+   style="invis";
+   label="";
+   en0x71c33004cc20_pad_0x71c33004d060 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33004cc20_pad_0x71c33004d470 {
+   style="invis";
+   label="";
+   en0x71c33004cc20_pad_0x71c33004d470 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33004cc20_pad_0x71c33004d060 -> en0x71c33004cc20_pad_0x71c33004d470 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoRate</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">save_rate</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">1.08 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+            
+ }
+  en0x71c33004cc20_pad_0x71c33004d470 -> en0x71c330092cb0_pad_0x71c33008fb50 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33004daa0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33004daa0_pad_0x71c33004e730 {
+   style="invis";
+   label="";
+   en0x71c33004daa0_pad_0x71c33004e730 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33004daa0_pad_0x71c33004eae0 {
+   style="invis";
+   label="";
+   en0x71c33004daa0_pad_0x71c33004eae0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33004daa0_pad_0x71c33004e730 -> en0x71c33004daa0_pad_0x71c33004eae0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorConverter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">tensorconverter2</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.10 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+     
+ }
+  en0x71c33004daa0_pad_0x71c33004eae0 -> en0x71c330050280_pad_0x71c330050700 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330050280 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330050280_pad_0x71c330050700 {
+   style="invis";
+   label="";
+   en0x71c330050280_pad_0x71c330050700 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330050280_pad_0x71c330050c50 {
+   style="invis";
+   label="";
+   en0x71c330050280_pad_0x71c330050c50 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330050280_pad_0x71c330050700 -> en0x71c330050280_pad_0x71c330050c50 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue6</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.20 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c330050280_pad_0x71c330050c50 -> en0x71c330036210_pad_0x71c330091b10 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330052d90 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330052d90_pad_0x71c330053270 {
+   style="invis";
+   label="";
+   en0x71c330052d90_pad_0x71c330053270 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330052d90_pad_0x71c3300537c0 {
+   style="invis";
+   label="";
+   en0x71c330052d90_pad_0x71c3300537c0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330052d90_pad_0x71c330053270 -> en0x71c330052d90_pad_0x71c3300537c0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue7</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">66.1 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c330052d90_pad_0x71c3300537c0 -> en0x71c330055940_pad_0x71c330055d80 [label="1.16 GiB"];
+ subgraph cluster_eg0x71c330055940 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330055940_pad_0x71c330056190 {
+   style="invis";
+   label="";
+   en0x71c330055940_pad_0x71c330056190 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330055940_pad_0x71c330055d80 {
+   style="invis";
+   label="";
+   en0x71c330055940_pad_0x71c330055d80 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330055940_pad_0x71c330055d80 -> en0x71c330055940_pad_0x71c330056190 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoRate</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">save_rate_raw</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">19.8 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.3%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+        
+ }
+  en0x71c330055940_pad_0x71c330056190 -> en0x71c3300935e0_pad_0x71c330093890 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c3300567c0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300567c0_pad_0x71c330057800 {
+   style="invis";
+   label="";
+   en0x71c3300567c0_pad_0x71c330057800 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300567c0_pad_0x71c330057450 {
+   style="invis";
+   label="";
+   en0x71c3300567c0_pad_0x71c330057450 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300567c0_pad_0x71c330057450 -> en0x71c3300567c0_pad_0x71c330057800 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorConverter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">tensorconverter3</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">6.24 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+     
+ }
+  en0x71c3300567c0_pad_0x71c330057800 -> en0x71c330059120_pad_0x71c3300595a0 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330059120 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330059120_pad_0x71c3300595a0 {
+   style="invis";
+   label="";
+   en0x71c330059120_pad_0x71c3300595a0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330059120_pad_0x71c330059af0 {
+   style="invis";
+   label="";
+   en0x71c330059120_pad_0x71c330059af0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330059120_pad_0x71c3300595a0 -> en0x71c330059120_pad_0x71c330059af0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue8</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">1.07 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c330059120_pad_0x71c330059af0 -> en0x71c330036210_pad_0x71c3300fa050 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33005bc30 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33005bc30_pad_0x71c33005c110 {
+   style="invis";
+   label="";
+   en0x71c33005bc30_pad_0x71c33005c110 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33005bc30_pad_0x71c33005c660 {
+   style="invis";
+   label="";
+   en0x71c33005bc30_pad_0x71c33005c660 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33005bc30_pad_0x71c33005c110 -> en0x71c33005bc30_pad_0x71c33005c660 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue9</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">66.2 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  1.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.1%</TD></TR></TABLE>>;
+               
+ }
+  en0x71c33005bc30_pad_0x71c33005c660 -> en0x71c330043740_pad_0x71c3300f0850 [label="1.16 GiB"];
+ subgraph cluster_eg0x71c33005e7a0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33005e7a0_pad_0x71c33005ec80 {
+   style="invis";
+   label="";
+   en0x71c33005e7a0_pad_0x71c33005ec80 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33005e7a0_pad_0x71c33005f1d0 {
+   style="invis";
+   label="";
+   en0x71c33005e7a0_pad_0x71c33005f1d0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33005e7a0_pad_0x71c33005ec80 -> en0x71c33005e7a0_pad_0x71c33005f1d0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue10</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">3.90 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c33005e7a0_pad_0x71c33005f1d0 -> en0x71c330062dc0_pad_0x71c3300636f0 [label="22.1 MiB"];
+ subgraph cluster_eg0x71c330062dc0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330062dc0_pad_0x71c330063b40 {
+   style="invis";
+   label="";
+   en0x71c330062dc0_pad_0x71c330063b40 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330062dc0_pad_0x71c3300636f0 {
+   style="invis";
+   label="";
+   en0x71c330062dc0_pad_0x71c3300636f0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330062dc0_pad_0x71c3300636f0 -> en0x71c330062dc0_pad_0x71c330063b40 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorDecoder</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">decoder</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">12.8 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c330062dc0_pad_0x71c330063b40 -> en0x71c3300e9bf0_pad_0x71c3300e9f40 [label="105 MiB"];
+ subgraph cluster_eg0x71c3300e9bf0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300e9bf0_pad_0x71c3300e9f40 {
+   style="invis";
+   label="";
+   en0x71c3300e9bf0_pad_0x71c3300e9f40 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300e9bf0_pad_0x71c3300a5cd0 {
+   style="invis";
+   label="";
+   en0x71c3300e9bf0_pad_0x71c3300a5cd0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300e9bf0_pad_0x71c3300e9f40 -> en0x71c3300e9bf0_pad_0x71c3300a5cd0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue11</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.16 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c3300e9bf0_pad_0x71c3300a5cd0 -> en0x71c330043740_pad_0x71c3300f6aa0 [label="105 MiB"];
+ subgraph cluster_eg0x71c3300e63b0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300e63b0_pad_0x71c3300e8110 {
+   style="invis";
+   label="";
+   en0x71c3300e63b0_pad_0x71c3300e8110 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300e63b0_pad_0x71c3300e8600 {
+   style="invis";
+   label="";
+   en0x71c3300e63b0_pad_0x71c3300e8600 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300e63b0_pad_0x71c3300e8110 -> en0x71c3300e63b0_pad_0x71c3300e8600 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue12</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.07 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c3300e63b0_pad_0x71c3300e8600 -> en0x71c33006b120_pad_0x71c33006b430 [label="22.1 MiB"];
+ subgraph cluster_eg0x71c33006b120 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33006b120_pad_0x71c33006b430 {
+   style="invis";
+   label="";
+   en0x71c33006b120_pad_0x71c33006b430 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstAppSink</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">metadata_sink</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">1.51 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+        
+ }
+ subgraph cluster_eg0x71c33006ba60 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33006ba60_pad_0x71c33006c400 {
+   style="invis";
+   label="";
+   en0x71c33006ba60_pad_0x71c33006c400 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33006ba60_pad_0x71c33006bee0 {
+   style="invis";
+   label="";
+   en0x71c33006ba60_pad_0x71c33006bee0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33006ba60_pad_0x71c33006bee0 -> en0x71c33006ba60_pad_0x71c33006c400 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue13</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">3.60 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c33006ba60_pad_0x71c33006c400 -> en0x71c33006e570_pad_0x71c33006ee70 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33006e570 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33006e570_pad_0x71c33006ee70 {
+   style="invis";
+   label="";
+   en0x71c33006e570_pad_0x71c33006ee70 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33006e570_pad_0x71c33006f260 {
+   style="invis";
+   label="";
+   en0x71c33006e570_pad_0x71c33006f260 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33006e570_pad_0x71c33006ee70 -> en0x71c33006e570_pad_0x71c33006f260 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorDecoder</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">tensordecoder0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">7.71 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+       
+ }
+  en0x71c33006e570_pad_0x71c33006f260 -> en0x71c330070480_pad_0x71c330070860 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330070480 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330070480_pad_0x71c330070860 {
+   style="invis";
+   label="";
+   en0x71c330070480_pad_0x71c330070860 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330070480_pad_0x71c330070cf0 {
+   style="invis";
+   label="";
+   en0x71c330070480_pad_0x71c330070cf0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330070480_pad_0x71c330070860 -> en0x71c330070480_pad_0x71c330070cf0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoConvert</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">videoconvert2</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">621 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+        
+ }
+  en0x71c330070480_pad_0x71c330070cf0 -> en0x71c3300740b0_pad_0x71c330074db0 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c3300740b0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300740b0_pad_0x71c330075240 {
+   style="invis";
+   label="";
+   en0x71c3300740b0_pad_0x71c330075240 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300740b0_pad_0x71c330074db0 {
+   style="invis";
+   label="";
+   en0x71c3300740b0_pad_0x71c330074db0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300740b0_pad_0x71c330074db0 -> en0x71c3300740b0_pad_0x71c330075240 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstJpegEnc</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">jpegenc0</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">138 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  2.4%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.2%</TD></TR></TABLE>>;
+             
+ }
+  en0x71c3300740b0_pad_0x71c330075240 -> en0x71c330075820_pad_0x71c330075cd0 [label="16.3 MiB"];
+ subgraph cluster_eg0x71c330075820 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330075820_pad_0x71c330075cd0 {
+   style="invis";
+   label="";
+   en0x71c330075820_pad_0x71c330075cd0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330075820_pad_0x71c330076220 {
+   style="invis";
+   label="";
+   en0x71c330075820_pad_0x71c330076220 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330075820_pad_0x71c330075cd0 -> en0x71c330075820_pad_0x71c330076220 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue14</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.60 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c330075820_pad_0x71c330076220 -> en0x71c33007c740_pad_0x71c33007cb00 [label="16.3 MiB"];
+ subgraph cluster_eg0x71c33007c740 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33007c740_pad_0x71c33007cb00 {
+   style="invis";
+   label="";
+   en0x71c33007c740_pad_0x71c33007cb00 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstMultiFileSink</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">frame_sink</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">19.0 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.3%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+           
+ }
+ subgraph cluster_eg0x71c33007d050 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33007d050_pad_0x71c33007d500 {
+   style="invis";
+   label="";
+   en0x71c33007d050_pad_0x71c33007d500 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33007d050_pad_0x71c33007da50 {
+   style="invis";
+   label="";
+   en0x71c33007d050_pad_0x71c33007da50 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33007d050_pad_0x71c33007d500 -> en0x71c33007d050_pad_0x71c33007da50 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue15</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">3.75 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c33007d050_pad_0x71c33007da50 -> en0x71c33007fbc0_pad_0x71c3300804c0 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c33007fbc0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c33007fbc0_pad_0x71c3300804c0 {
+   style="invis";
+   label="";
+   en0x71c33007fbc0_pad_0x71c3300804c0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c33007fbc0_pad_0x71c3300808b0 {
+   style="invis";
+   label="";
+   en0x71c33007fbc0_pad_0x71c3300808b0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c33007fbc0_pad_0x71c3300804c0 -> en0x71c33007fbc0_pad_0x71c3300808b0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstTensorDecoder</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">tensordecoder1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">8.75 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+       
+ }
+  en0x71c33007fbc0_pad_0x71c3300808b0 -> en0x71c330080e50_pad_0x71c330081230 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330080e50 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330080e50_pad_0x71c330081230 {
+   style="invis";
+   label="";
+   en0x71c330080e50_pad_0x71c330081230 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330080e50_pad_0x71c330081680 {
+   style="invis";
+   label="";
+   en0x71c330080e50_pad_0x71c330081680 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330080e50_pad_0x71c330081230 -> en0x71c330080e50_pad_0x71c330081680 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstVideoConvert</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">videoconvert3</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">560 us</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.0%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+        
+ }
+  en0x71c330080e50_pad_0x71c330081680 -> en0x71c330081c70_pad_0x71c330082940 [label="79.1 MiB"];
+ subgraph cluster_eg0x71c330081c70 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330081c70_pad_0x71c330082d90 {
+   style="invis";
+   label="";
+   en0x71c330081c70_pad_0x71c330082d90 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330081c70_pad_0x71c330082940 {
+   style="invis";
+   label="";
+   en0x71c330081c70_pad_0x71c330082940 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330081c70_pad_0x71c330082940 -> en0x71c330081c70_pad_0x71c330082d90 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstJpegEnc</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">jpegenc1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">139 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  2.4%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.2%</TD></TR></TABLE>>;
+             
+ }
+  en0x71c330081c70_pad_0x71c330082d90 -> en0x71c3300833c0_pad_0x71c330083870 [label="16.2 MiB"];
+ subgraph cluster_eg0x71c3300833c0 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c3300833c0_pad_0x71c330083870 {
+   style="invis";
+   label="";
+   en0x71c3300833c0_pad_0x71c330083870 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c3300833c0_pad_0x71c330083dc0 {
+   style="invis";
+   label="";
+   en0x71c3300833c0_pad_0x71c330083dc0 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c3300833c0_pad_0x71c330083870 -> en0x71c3300833c0_pad_0x71c330083dc0 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstQueue</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">queue16</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">4.48 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.1%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+              
+ }
+  en0x71c3300833c0_pad_0x71c330083dc0 -> en0x71c330086110_pad_0x71c330086490 [label="16.2 MiB"];
+ subgraph cluster_eg0x71c330086110 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330086110_pad_0x71c330086490 {
+   style="invis";
+   label="";
+   en0x71c330086110_pad_0x71c330086490 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstMultiFileSink</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">raw_frame_sink</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">18.3 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.3%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+       
+ }
+ subgraph cluster_eg0x71c330005a10 {
+  fillcolor="#ffffff";
+  subgraph cluster_eg0x71c330005a10_pad_0x71c330094940 {
+   style="invis";
+   label="";
+   en0x71c330005a10_pad_0x71c330094940 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+  subgraph cluster_eg0x71c330005a10_pad_0x71c33008c120 {
+   style="invis";
+   label="";
+   en0x71c330005a10_pad_0x71c33008c120 [shape="box" label="=>[]", fillcolor="#ffffff"];
+  }
+en0x71c330005a10_pad_0x71c33008c120 -> en0x71c330005a10_pad_0x71c330094940 [style="invis"];
+  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD COLSPAN="2" ALIGN="RIGHT">GstCapsFilter</TD></TR><TR><TD COLSPAN="2" ALIGN="RIGHT">capsfilter1</TD></TR><TR><TD ALIGN="RIGHT">Time:</TD><TD ALIGN="RIGHT">8.87 ms</TD></TR><TR><TD ALIGN="RIGHT"></TD><TD ALIGN="RIGHT">(  0.2%)</TD></TR><TR><TD ALIGN="RIGHT">CPU:</TD><TD ALIGN="RIGHT">  0.0%</TD></TR></TABLE>>;
+          
+ }
+  en0x71c330005a10_pad_0x71c330094940 -> en0x71c3300206d0_pad_0x71c330020a00 [label="1.16 GiB"];
+}
