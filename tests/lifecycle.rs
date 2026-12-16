@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
@@ -28,7 +30,14 @@ fn model_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir().join("models"));
     let path = directory.join(name);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Some(path)
+    } else {
+        if common::require_all() {
+            panic!("required test model is not available: {}", path.display());
+        }
+        None
+    }
 }
 
 fn video_path(name: &str) -> Option<PathBuf> {
@@ -36,7 +45,14 @@ fn video_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir().join("videos"));
     let path = directory.join(name);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Some(path)
+    } else {
+        if common::require_all() {
+            panic!("required test video is not available: {}", path.display());
+        }
+        None
+    }
 }
 
 fn write_labels(path: &Path) {
@@ -50,7 +66,7 @@ fn skip_without_nnstreamer() -> bool {
     if pharus::nnstreamer_available() {
         return false;
     }
-    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    common::skip_required("NNStreamer GStreamer elements are not available");
     true
 }
 

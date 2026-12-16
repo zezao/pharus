@@ -5,6 +5,8 @@
 //! `~/.local/lib/pharus-rtsp/test-launch`, `~/.local/bin/test-launch`, or in
 //! `PATH`. They skip cleanly when the server, videos, or model are missing.
 
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -28,7 +30,14 @@ fn model_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir().join("models"));
     let path = directory.join(name);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Some(path)
+    } else {
+        if common::require_all() {
+            panic!("required test model is not available: {}", path.display());
+        }
+        None
+    }
 }
 
 fn video_path(name: &str) -> Option<PathBuf> {
@@ -36,7 +45,14 @@ fn video_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir().join("videos"));
     let path = directory.join(name);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Some(path)
+    } else {
+        if common::require_all() {
+            panic!("required test video is not available: {}", path.display());
+        }
+        None
+    }
 }
 
 fn write_labels(path: &Path) {
@@ -50,7 +66,7 @@ fn skip_without_nnstreamer() -> bool {
     if pharus::nnstreamer_available() {
         return false;
     }
-    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    common::skip_required("NNStreamer GStreamer elements are not available");
     true
 }
 
@@ -230,11 +246,11 @@ fn two_rtsp_pipelines_use_the_real_videos() {
         return;
     }
     let Some(first_server) = RtspServer::start(&first_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
     let Some(second_server) = RtspServer::start(&second_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
 
@@ -316,11 +332,11 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         return;
     }
     let Some(first_server) = RtspServer::start(&first_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
     let Some(second_server) = RtspServer::start(&second_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
     let first_port = first_server.port;
@@ -389,8 +405,8 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
     );
 
     let Some(first_server) = RtspServer::start_on(first_port, &first_video) else {
-        eprintln!("skipping: the RTSP server did not restart");
         second_runner.stop();
+        common::skip_required("the RTSP server did not restart");
         return;
     };
     let restarted_output = OutputSpec {

@@ -3,6 +3,8 @@
 //! The test needs the `inter` plugin from `gstreamer1.0-plugins-bad`. It skips
 //! cleanly when `intervideosink` or `intervideosrc` is missing.
 
+mod common;
+
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -30,7 +32,7 @@ fn inter_video_available() -> bool {
 fn tiled_display_runs_with_two_intervideo_channels() {
     gst::init().unwrap();
     if !inter_video_available() {
-        eprintln!("skipping: the GStreamer inter plugin is not available");
+        common::skip_required("the GStreamer inter plugin is not available");
         return;
     }
 
@@ -75,7 +77,7 @@ fn tiled_display_runs_with_two_intervideo_channels() {
 fn tiled_display_stays_alive_before_cameras_start() {
     gst::init().unwrap();
     if !inter_video_available() {
-        eprintln!("skipping: the GStreamer inter plugin is not available");
+        common::skip_required("the GStreamer inter plugin is not available");
         return;
     }
 

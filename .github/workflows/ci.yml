@@ -62,3 +62,4 @@ jobs:
         run: cargo test
         env:
           PHARUS_TEST_DISABLE_CORAL: "1"
+          PHARUS_TEST_REQUIRE_ALL: "1"
