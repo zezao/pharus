@@ -187,6 +187,9 @@ export function FramesBrowser({
 }: FramesBrowserProps) {
   const { filters, cursor } = state;
   const [draft, setDraft] = useState<FilterDraft>(() => draftFromFilters(filters));
+  const draftRef = useRef<FilterDraft>(draft);
+  const [activePreset, setActivePreset] = useState<TimePresetSelection>(draft.preset);
+  const presetRangeRef = useRef<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [frames, setFrames] = useState<FrameSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -202,8 +205,15 @@ export function FramesBrowser({
   const moreControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    setDraft(draftFromFilters(filters));
+    const next = draftFromFilters(filters);
+    draftRef.current = next;
+    setDraft(next);
     setFormError(null);
+    const rangeKey = `${filters.fromUnixNs}|${filters.toUnixNs}`;
+    if (presetRangeRef.current !== rangeKey) {
+      presetRangeRef.current = null;
+      setActivePreset(next.preset);
+    }
   }, [
     filters.camera,
     filters.label,
@@ -291,52 +301,77 @@ export function FramesBrowser({
     return [...PAGE_SIZE_OPTIONS, draft.limit].sort((left, right) => left - right);
   }, [draft.limit]);
 
-  function selectPreset(preset: TimePreset) {
-    setFormError(null);
-    setDraft((current) => ({ ...current, preset, fromInput: '', toInput: '' }));
-  }
-
-  function applyFilters(event: Event) {
-    event.preventDefault();
+  function submitDraft(next: FilterDraft): FrameFilters | null {
     let fromUnixNs = '';
     let toUnixNs = '';
-    if (draft.preset === 'custom') {
-      const parsedFrom = utcInputToNs(draft.fromInput);
-      const parsedTo = utcInputToNs(draft.toInput);
+    if (next.preset === 'custom') {
+      const parsedFrom = utcInputToNs(next.fromInput);
+      const parsedTo = utcInputToNs(next.toInput);
       if (parsedFrom === null || parsedTo === null) {
         setFormError(
           'Enter valid UTC dates as YYYY-MM-DD HH:MM:SS UTC or YYYY-MM-DDTHH:MM:SS.',
         );
-        return;
+        return null;
       }
       if (parsedFrom && parsedTo && BigInt(parsedFrom) > BigInt(parsedTo)) {
         setFormError('The From time must not be after the To time.');
-        return;
+        return null;
       }
       fromUnixNs = parsedFrom;
       toUnixNs = parsedTo;
     } else {
-      const range = presetRange(draft.preset);
+      const range = presetRange(next.preset);
       fromUnixNs = range.fromUnixNs;
       toUnixNs = range.toUnixNs;
     }
     setFormError(null);
     const nextFilters: FrameFilters = {
-      camera: draft.camera.trim(),
-      label: draft.label.trim(),
+      camera: next.camera.trim(),
+      label: next.label.trim(),
       fromUnixNs,
       toUnixNs,
-      limit: draft.limit,
-      sort: draft.sort,
+      limit: next.limit,
+      sort: next.sort,
     };
     const hash = buildFramesHash({ filters: nextFilters, cursor: null });
     onResultFrames([]);
     onNavigate(hash);
+    return nextFilters;
+  }
+
+  function updateDraft(patch: Partial<FilterDraft>) {
+    const next = { ...draftRef.current, ...patch };
+    draftRef.current = next;
+    setDraft(next);
+    return next;
+  }
+
+  function updateDraftAndApply(patch: Partial<FilterDraft>) {
+    submitDraft(updateDraft(patch));
+  }
+
+  function selectPreset(preset: TimePreset) {
+    const next = updateDraft({ preset, fromInput: '', toInput: '' });
+    const applied = submitDraft(next);
+    if (!applied) {
+      return;
+    }
+    presetRangeRef.current = `${applied.fromUnixNs}|${applied.toUnixNs}`;
+    setActivePreset(preset);
+  }
+
+  function applyFilters(event: Event) {
+    event.preventDefault();
+    submitDraft(draftRef.current);
   }
 
   function clearFilters() {
     setFormError(null);
-    setDraft(draftFromFilters({ ...EMPTY_FILTERS, limit: DEFAULT_LIMIT }));
+    presetRangeRef.current = null;
+    setActivePreset('all');
+    const next = draftFromFilters({ ...EMPTY_FILTERS, limit: DEFAULT_LIMIT });
+    draftRef.current = next;
+    setDraft(next);
     onNavigate(buildFramesHash({ filters: { ...EMPTY_FILTERS }, cursor: null }));
   }
 
@@ -349,6 +384,13 @@ export function FramesBrowser({
       next.add(id);
       return next;
     });
+  }
+
+  function backToNewest() {
+    if (cursor === null) {
+      setRetryNonce((value) => value + 1);
+    }
+    onNavigate(buildFramesHash({ filters, cursor: null }));
   }
 
   async function loadMore() {
@@ -428,10 +470,9 @@ export function FramesBrowser({
                 className="field-select"
                 value={draft.camera}
                 onChange={(event) =>
-                  setDraft((current) => ({
-                    ...current,
+                  updateDraftAndApply({
                     camera: (event.currentTarget as HTMLSelectElement).value,
-                  }))
+                  })
                 }
               >
                 <option value="">All cameras</option>
@@ -451,10 +492,9 @@ export function FramesBrowser({
                 className="field-select"
                 value={draft.label}
                 onChange={(event) =>
-                  setDraft((current) => ({
-                    ...current,
+                  updateDraftAndApply({
                     label: (event.currentTarget as HTMLSelectElement).value,
-                  }))
+                  })
                 }
               >
                 <option value="">All labels</option>
@@ -474,10 +514,9 @@ export function FramesBrowser({
                 className="field-select"
                 value={draft.sort}
                 onChange={(event) =>
-                  setDraft((current) => ({
-                    ...current,
+                  updateDraftAndApply({
                     sort: (event.currentTarget as HTMLSelectElement).value as FrameSort,
-                  }))
+                  })
                 }
               >
                 <option value="newest">Newest first</option>
@@ -490,7 +529,7 @@ export function FramesBrowser({
                   key={preset.value}
                   type="button"
                   className="seg-btn"
-                  aria-pressed={draft.preset === preset.value}
+                  aria-pressed={activePreset === preset.value}
                   onClick={() => selectPreset(preset.value)}
                 >
                   {preset.label}
@@ -510,12 +549,14 @@ export function FramesBrowser({
                   placeholder="YYYY-MM-DD HH:MM:SS UTC"
                   onInput={(event) => {
                     setFormError(null);
-                    setDraft((current) => ({
-                      ...current,
+                    presetRangeRef.current = null;
+                    setActivePreset('custom');
+                    updateDraft({
                       preset: 'custom',
                       fromInput: (event.currentTarget as HTMLInputElement).value,
-                    }));
+                    });
                   }}
+                  onChange={() => submitDraft(draftRef.current)}
                 />
               </div>
               <div className="utc-input-wrap">
@@ -530,12 +571,14 @@ export function FramesBrowser({
                   placeholder="YYYY-MM-DD HH:MM:SS UTC"
                   onInput={(event) => {
                     setFormError(null);
-                    setDraft((current) => ({
-                      ...current,
+                    presetRangeRef.current = null;
+                    setActivePreset('custom');
+                    updateDraft({
                       preset: 'custom',
                       toInput: (event.currentTarget as HTMLInputElement).value,
-                    }));
+                    });
                   }}
+                  onChange={() => submitDraft(draftRef.current)}
                 />
               </div>
             </div>
@@ -548,10 +591,9 @@ export function FramesBrowser({
                 className="field-select"
                 value={draft.limit}
                 onChange={(event) =>
-                  setDraft((current) => ({
-                    ...current,
+                  updateDraftAndApply({
                     limit: Number((event.currentTarget as HTMLSelectElement).value),
-                  }))
+                  })
                 }
               >
                 {limitOptions.map((limit) => (
@@ -647,7 +689,7 @@ export function FramesBrowser({
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => onNavigate(buildFramesHash({ filters, cursor: null }))}
+                    onClick={backToNewest}
                   >
                     Back to newest
                   </button>

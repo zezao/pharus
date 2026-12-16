@@ -546,7 +546,9 @@ export function FrameDetailView({
                           aria-hidden="true"
                         />
                         <span>{detection.label}</span>
-                        <span className="class-id">#{detection.class_id}</span>
+                        <span className="class-id" title="Model class ID">
+                          class {detection.class_id}
+                        </span>
                       </span>
                     </td>
                     <td>{detection.score.toFixed(3)}</td>

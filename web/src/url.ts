@@ -1,5 +1,5 @@
-export const DEFAULT_LIMIT = 50;
-export const PAGE_SIZE_OPTIONS = [10, 20, 50, 100, 200];
+export const DEFAULT_LIMIT = 48;
+export const PAGE_SIZE_OPTIONS = [12, 24, 48, 96, 192];
 
 export type FrameSort = 'newest' | 'oldest';
 

@@ -38,7 +38,7 @@ function framePage(
 ): FrameList {
   return {
     frames,
-    limit: options.limit ?? 50,
+    limit: options.limit ?? 48,
     offset: 0,
     count: frames.length,
     has_more: options.hasMore ?? false,
@@ -201,14 +201,14 @@ describe('Pharus web UI', () => {
 
     fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'cam0' } });
     fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'person' } });
-    fireEvent.change(screen.getByLabelText('Page size'), { target: { value: '10' } });
+    fireEvent.change(screen.getByLabelText('Page size'), { target: { value: '12' } });
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
     await waitFor(() => {
-      expect(window.location.hash).toBe('#/frames?camera=cam0&label=person&limit=10');
+      expect(window.location.hash).toBe('#/frames?camera=cam0&label=person&limit=12');
     });
     await waitFor(() => {
-      expect(calls).toContain('/frames?camera=cam0&label=person&limit=10&include_total=true');
+      expect(calls).toContain('/frames?camera=cam0&label=person&limit=12&include_total=true');
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
@@ -216,7 +216,7 @@ describe('Pharus web UI', () => {
       expect(window.location.hash).toBe('#/frames');
     });
     await waitFor(() => {
-      expect(calls).toContain('/frames?limit=50&include_total=true');
+      expect(calls).toContain('/frames?limit=48&include_total=true');
     });
   });
 
@@ -264,13 +264,15 @@ describe('Pharus web UI', () => {
 
     render(<App />);
     const presetGroup = screen.getByRole('group', { name: 'UTC time presets' });
-    fireEvent.click(within(presetGroup).getByRole('button', { name: '15m' }));
+    const preset15m = within(presetGroup).getByRole('button', { name: '15m' });
+    fireEvent.click(preset15m);
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
     await waitFor(() => {
       expect(window.location.hash).toBe(
         '#/frames?from_unix_ns=1699999100000000000&to_unix_ns=1700000000000000000',
       );
     });
+    expect(preset15m.getAttribute('aria-pressed')).toBe('true');
     nowSpy.mockRestore();
 
     fireEvent.input(screen.getByLabelText('From (UTC)'), {
@@ -304,6 +306,52 @@ describe('Pharus web UI', () => {
         'Enter valid UTC dates as YYYY-MM-DD HH:MM:SS UTC or YYYY-MM-DDTHH:MM:SS.',
       ),
     ).toBeTruthy();
+  });
+
+  it('keeps the selected UTC preset highlighted across toolbar changes', async () => {
+    resetLocation('/#/frames');
+    installFetch((url, init) => {
+      if (url.startsWith('/frames?')) {
+        return jsonResponse(framePage([]));
+      }
+      return baseHandler()(url, init);
+    });
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+
+    render(<App />);
+    const presetGroup = screen.getByRole('group', { name: 'UTC time presets' });
+    const oneHour = within(presetGroup).getByRole('button', { name: '1h' });
+    fireEvent.click(oneHour);
+    await waitFor(() => {
+      expect(window.location.hash).toBe(
+        '#/frames?from_unix_ns=1699996400000000000&to_unix_ns=1700000000000000000',
+      );
+    });
+    await waitFor(() => {
+      expect(oneHour.getAttribute('aria-pressed')).toBe('true');
+    });
+
+    fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'oldest' } });
+    await waitFor(() => {
+      expect(window.location.hash).toBe(
+        '#/frames?from_unix_ns=1699996400000000000&to_unix_ns=1700000000000000000&sort=oldest',
+      );
+    });
+    expect(oneHour.getAttribute('aria-pressed')).toBe('true');
+
+    const day = within(presetGroup).getByRole('button', { name: '24h' });
+    fireEvent.click(day);
+    await waitFor(() => {
+      expect(day.getAttribute('aria-pressed')).toBe('true');
+    });
+    expect(oneHour.getAttribute('aria-pressed')).toBe('false');
+
+    const all = within(presetGroup).getByRole('button', { name: 'All' });
+    fireEvent.click(all);
+    await waitFor(() => {
+      expect(all.getAttribute('aria-pressed')).toBe('true');
+    });
+    nowSpy.mockRestore();
   });
 
   it('drives cursor pagination with next_cursor and preserves cursor state in the URL', async () => {
@@ -351,6 +399,47 @@ describe('Pharus web UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Back to newest' }));
     await waitFor(() => {
       expect(window.location.hash).toBe('#/frames?camera=cam0&limit=2');
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('frame00000004.jpg')).toBeNull();
+    });
+    expect(screen.getByText('frame00000005.jpg')).toBeTruthy();
+    expect(screen.getByText('Showing 1 of 2 matching frames')).toBeTruthy();
+    expect(
+      calls.filter((url) => url === '/frames?camera=cam0&limit=2&include_total=true').length,
+    ).toBe(2);
+  });
+
+  it('applies toolbar select changes immediately without pressing Apply', async () => {
+    resetLocation('/#/frames');
+    const calls: string[] = [];
+    installFetch((url, init) => {
+      calls.push(url);
+      if (url.startsWith('/frames?')) {
+        return jsonResponse(framePage([frameSummary()]));
+      }
+      return baseHandler()(url, init);
+    });
+
+    render(<App />);
+    expect(await screen.findByText('frame00000001.jpg')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'oldest' } });
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/frames?sort=oldest');
+    });
+    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'person' } });
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/frames?label=person&sort=oldest');
+    });
+    fireEvent.change(screen.getByLabelText('Page size'), { target: { value: '12' } });
+    await waitFor(() => {
+      expect(window.location.hash).toBe('#/frames?label=person&limit=12&sort=oldest');
+    });
+    await waitFor(() => {
+      expect(calls).toContain(
+        '/frames?label=person&limit=12&sort=oldest&include_total=true',
+      );
     });
   });
 
@@ -495,7 +584,7 @@ describe('Pharus web UI', () => {
     expect(calls).toContain('/frames/1');
     const detailsTable = screen.getByRole('table');
     expect(within(detailsTable).getByText('person')).toBeTruthy();
-    expect(within(detailsTable).getByText('#0')).toBeTruthy();
+    expect(within(detailsTable).getByText('class 0')).toBeTruthy();
     expect(within(detailsTable).getByText('0.912')).toBeTruthy();
     expect(within(detailsTable).getByText('[10, 20, 30, 40]')).toBeTruthy();
     expect(within(detailsTable).getByText('[0.100, 0.200, 0.300, 0.400]')).toBeTruthy();
@@ -799,7 +888,7 @@ describe('Pharus web UI', () => {
       expect(window.location.hash).toBe('#/frames?sort=oldest');
     });
     await waitFor(() => {
-      expect(calls).toContain('/frames?limit=50&sort=oldest&include_total=true');
+      expect(calls).toContain('/frames?limit=48&sort=oldest&include_total=true');
     });
     expect(await screen.findByText('Showing 1 of 12 matching frames')).toBeTruthy();
     expect(
@@ -878,7 +967,7 @@ describe('Pharus web UI', () => {
         label: '',
         fromUnixNs: '',
         toUnixNs: '',
-        limit: 50,
+        limit: 48,
         sort: 'newest' as const,
       },
       cursor: null,

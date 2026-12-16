@@ -24,9 +24,10 @@ export function presetRange(
     return { fromUnixNs: '', toUnixNs: '' };
   }
   const duration = PRESET_DURATIONS_MS[preset];
+  const alignedNowMs = Math.floor(nowMs / 1000) * 1000;
   return {
-    fromUnixNs: nsFromNonNegativeMs(nowMs - duration),
-    toUnixNs: nsFromNonNegativeMs(nowMs),
+    fromUnixNs: nsFromNonNegativeMs(alignedNowMs - duration),
+    toUnixNs: nsFromNonNegativeMs(alignedNowMs),
   };
 }
 
