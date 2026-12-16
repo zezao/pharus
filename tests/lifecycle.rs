@@ -74,7 +74,7 @@ fn has_jpeg(directory: &Path) -> bool {
                 entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| name.starts_with("frame") && name.ends_with(".jpg"))
+                    .is_some_and(|name| parse_frame_name(name).is_some())
             })
         })
         .unwrap_or(false)
@@ -119,7 +119,7 @@ jpeg_quality = 85
 stall_timeout_seconds = 15
 
 [pipeline]
-compositor_latency_ms = 100
+compositor_latency_ms = 1000
 
 [[cameras]]
 id = "crowded"
@@ -875,7 +875,7 @@ fn tracking_collector_emits_ordered_lifecycle_events_and_ignores_detection_gaps(
          caps=\"other/tensors,format=static,num-tensors=4,\
          types=\\\"float32,float32,float32,float32\\\"\" \
          ! appsink name=metadata_sink sync=false async=false emit-signals=false \
-           max-buffers=16 leaky-type=downstream";
+           max-buffers=16 drop=true";
     let runner = PipelineRunner::build(description).unwrap();
     let mut collector = MetadataCollector::new(&runner, &detector, &camera).unwrap();
     let tracker = ObjectTracker::new(TrackingConfig {

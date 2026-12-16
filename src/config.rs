@@ -551,7 +551,7 @@ impl Default for PipelineConfig {
 }
 
 fn default_compositor_latency_ms() -> u64 {
-    100
+    1000
 }
 
 #[derive(Debug, Clone, Deserialize)]
