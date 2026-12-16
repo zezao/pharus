@@ -128,7 +128,9 @@ RTSP camera or video file
   UI, SQLite index, HTTP API, and optional metrics consume those events without
   blocking cameras or the media path.
 
-![Pharus saving annotated detection frames](docs/images/demo.gif)
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Pharus saving annotated detection frames">
+</p>
 
 ### Per-camera media pipeline
 
