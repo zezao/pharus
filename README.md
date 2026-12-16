@@ -47,8 +47,10 @@ configuration page.
   configuration page.
 - One GStreamer/NNStreamer pipeline per camera, so a failing camera can
   reconnect without disturbing the others.
-- USB Coral or CPU detection, with one Coral model shared across cameras.
-  The CPU backend and plain video-file sources let you try it without hardware.
+- USB Coral or CPU detection, with one Coral model shared across cameras
+  through NNStreamer's patched `shared-tensor-filter-key` subplugin (until
+  upstreamed). The CPU backend and plain video-file sources let you try it
+  without hardware.
 - Native detection, box drawing, score gating, JPEG encoding, and saving.
   Names default to counters (`frame00000001.jpg`); UTC timestamp names
   (`frame_20261213T161845.123456789Z.jpg`) are optional.
