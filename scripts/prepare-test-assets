@@ -5,6 +5,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 model_dir="${PHARUS_MODEL_DIR:-$root/models}"
 video_dir="${PHARUS_VIDEO_DIR:-$root/videos}"
 model_name=ssd_mobilenet_v1_coco_quant_postprocess.tflite
+labels_name=coco_labels.txt
 model_url='https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip'
 
 die() {
@@ -14,7 +15,7 @@ die() {
 
 mkdir -p "$model_dir" "$video_dir"
 
-if [[ ! -s "$model_dir/$model_name" ]]; then
+if [[ ! -s "$model_dir/$model_name" || ! -s "$model_dir/$labels_name" ]]; then
   command -v curl >/dev/null 2>&1 || die "curl is required to download the test model"
   command -v unzip >/dev/null 2>&1 || die "unzip is required to extract the test model"
   tmp=$(mktemp -d)
@@ -23,6 +24,8 @@ if [[ ! -s "$model_dir/$model_name" ]]; then
   curl -LfsS -A 'PharusCI/0.1' "$model_url" -o "$tmp/model.zip"
   unzip -q "$tmp/model.zip" -d "$tmp/model"
   install -m644 "$tmp/model/detect.tflite" "$model_dir/$model_name"
+  grep -vx '???' "$tmp/model/labelmap.txt" > "$model_dir/$labels_name"
+  chmod 644 "$model_dir/$labels_name"
   rm -rf "$tmp"
   trap - EXIT
 fi
