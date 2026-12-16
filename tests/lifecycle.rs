@@ -516,7 +516,7 @@ fn make_moving_video(path: &Path, buffers: u64) {
 }
 
 fn make_short_video(path: &Path) {
-    make_pattern_video(path, "ball");
+    make_pattern_video(path, "smpte");
 }
 
 fn write_motion_config(
