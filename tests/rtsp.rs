@@ -538,9 +538,6 @@ jpeg_quality = 85
 stall_timeout_seconds = 3
 stats_interval_seconds = 0
 
-[pipeline]
-compositor_latency_ms = 1000
-
 [[cameras]]
 id = "rtsp-daemon"
 uri = "{}"

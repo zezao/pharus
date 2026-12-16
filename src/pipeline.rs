@@ -1659,7 +1659,7 @@ mod tests {
         let pipeline =
             render_pipeline(&detector, &camera(), &output(), &PipelineConfig::default()).unwrap();
         assert!(pipeline.contains(
-            "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency=1000000000 \
+            "compositor name=comp sink_0::zorder=1 sink_1::zorder=2 latency=100000000 \
              ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0 \
              ! videoconvert n-threads=1 ! video/x-raw,format=RGB"
         ));

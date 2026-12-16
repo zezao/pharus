@@ -58,7 +58,7 @@ serve_images = false          # true serves indexed JPEGs at /frames/{id}/image 
 serve_ui = false              # true serves the embedded read-only web UI at /ui (requires api.enabled)
 
 [pipeline]
-compositor_latency_ms = 1000
+compositor_latency_ms = 100
 
 [[cameras]]
 id = "crowded"

@@ -134,9 +134,6 @@ jpeg_quality = 85
 [supervision]
 stall_timeout_seconds = 15
 
-[pipeline]
-compositor_latency_ms = 1000
-
 [[cameras]]
 id = "crowded"
 uri = "file://{}"
