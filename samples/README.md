@@ -4,7 +4,7 @@ The repository does not commit models or videos. They are large and their
 licenses vary. Put local assets in `models/` and `videos/`; both directories
 are ignored by Git.
 
-The README's `docs/demo.gif` is a short recording of Pharus running on a
+The README's `docs/images/demo.gif` is a short recording of Pharus running on a
 public-domain traffic clip: [Bangkok Traffic During Enduring Partners 26
 (1009429)](https://commons.wikimedia.org/wiki/File:Bangkok_Traffic_During_Enduring_Partners_26_(1009429).webm)
 from Wikimedia Commons. The clip is public domain; the source video itself is
