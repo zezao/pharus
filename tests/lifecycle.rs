@@ -501,6 +501,20 @@ fn make_pattern_video_with_buffers(path: &Path, pattern: &str, buffers: u64) {
     runner.stop();
 }
 
+fn make_moving_video(path: &Path, buffers: u64) {
+    gst::init().unwrap();
+    let description = format!(
+        "videotestsrc num-buffers={buffers} pattern=smpte horizontal-speed=8 \
+         ! video/x-raw,width=320,height=240,framerate=5/1 \
+         ! vp8enc deadline=1 ! webmmux ! filesink location={}",
+        quote_gst(&path.to_string_lossy())
+    );
+    let runner = PipelineRunner::build(&description).unwrap();
+    runner.play().unwrap();
+    runner.wait_for_eos(Duration::from_secs(30)).unwrap();
+    runner.stop();
+}
+
 fn make_short_video(path: &Path) {
     make_pattern_video(path, "ball");
 }
@@ -582,7 +596,7 @@ fn motion_gating_skips_static_clips_and_runs_moving_clips() {
     let static_video = directory.path().join("static.webm");
     let moving_video = directory.path().join("moving.webm");
     make_pattern_video(&static_video, "black");
-    make_pattern_video(&moving_video, "ball");
+    make_moving_video(&moving_video, 5);
 
     let static_root = directory.path().join("static-detections");
     let static_database = directory.path().join("static.sqlite3");
@@ -1128,7 +1142,7 @@ fn tracking_enabled_camera_emits_ordered_lifecycle_events_and_stats() {
     let labels = directory.path().join("labels.txt");
     write_labels(&labels);
     let video = directory.path().join("tracking.webm");
-    make_pattern_video_with_buffers(&video, "ball", 20);
+    make_moving_video(&video, 20);
     let output_root = directory.path().join("detections");
     let config_path = directory.path().join("tracking.toml");
     fs::write(
@@ -1876,7 +1890,7 @@ fn periodic_stats_logs_are_not_per_frame() {
     let labels = directory.path().join("labels.txt");
     write_labels(&labels);
     let video = directory.path().join("loop.webm");
-    make_short_video(&video);
+    make_moving_video(&video, 5);
     let output_root = directory.path().join("detections");
     let camera_directory = output_root.join("periodic");
     let config = directory.path().join("periodic.toml");
@@ -3001,7 +3015,7 @@ fn raw_frames_respect_retention_and_caps_with_sidecars() {
     make_short_video(&video);
     let output_root = directory.path().join("detections");
     let camera_directory = output_root.join("raw");
-    let expired = write_frame(&camera_directory, 1);
+    let expired = write_frame(&camera_directory, 100);
     let expired_raw = pharus::raw_frame_path(&expired);
     fs::write(&expired_raw, b"raw").unwrap();
     let expired_sidecar = write_frame_sidecar(&expired);
