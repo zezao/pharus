@@ -3,16 +3,16 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Edgetpu,
     Cpu,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
     Usb,
@@ -28,7 +28,7 @@ impl Device {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DetectorConfig {
     pub backend: Backend,
     #[serde(default)]
@@ -64,7 +64,7 @@ fn default_shared_key() -> String {
     "pharus-detector".to_string()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DisplayMode {
     #[default]
@@ -72,7 +72,7 @@ pub enum DisplayMode {
     Windows,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NamingMode {
     #[default]
@@ -80,7 +80,7 @@ pub enum NamingMode {
     Timestamp,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OutputConfig {
     pub root: PathBuf,
     pub jpeg_quality: u32,
@@ -164,7 +164,7 @@ pub const MAX_MOTION_PIXEL_THRESHOLD: u32 = 255;
 pub const MAX_MOTION_HOLD_SECONDS: f64 = 300.0;
 pub const MAX_MOTION_EVALUATION_INTERVAL_MS: u64 = 60_000;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct MotionConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -265,7 +265,7 @@ pub const MAX_TRACKING_MAX_AGE: u32 = 1000;
 pub const MAX_TRACKING_MIN_HITS: u32 = 1000;
 pub const MAX_TRACKING_MAX_TRACKS: usize = 1024;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TrackingConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -339,7 +339,7 @@ pub const MAX_API_CONNECTIONS: usize = 256;
 pub const MAX_API_REQUEST_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_API_LIMIT: usize = 1000;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ApiConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -428,7 +428,7 @@ fn default_api_max_limit() -> usize {
     DEFAULT_API_MAX_LIMIT
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IndexConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -464,7 +464,7 @@ fn default_index_path() -> PathBuf {
     PathBuf::from(DEFAULT_INDEX_PATH)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetricsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -511,7 +511,7 @@ fn default_event_queue_capacity() -> usize {
     DEFAULT_EVENT_QUEUE_CAPACITY
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SupervisionConfig {
     #[serde(default = "default_stall_timeout")]
     pub stall_timeout_seconds: u64,
@@ -536,7 +536,7 @@ fn default_stats_interval() -> u64 {
     DEFAULT_STATS_INTERVAL_SECONDS
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PipelineConfig {
     #[serde(default = "default_compositor_latency_ms")]
     pub compositor_latency_ms: u64,
@@ -554,7 +554,7 @@ fn default_compositor_latency_ms() -> u64 {
     100
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CameraConfig {
     pub id: String,
     pub uri: String,
@@ -565,7 +565,7 @@ pub struct CameraConfig {
     pub loop_: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     pub detector: DetectorConfig,
     pub output: OutputConfig,

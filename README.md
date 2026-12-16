@@ -73,7 +73,8 @@ cameras, and optional per-camera file caps and age retention are available.
 The [setup guide](docs/setup.md) covers Debian/Ubuntu, Rust, GStreamer,
 NNStreamer, the Coral runtime, and WSL2. The demo models, labels, and videos
 are local assets; [`samples/README.md`](samples/README.md) lists the expected
-names and licensing.
+names and licensing. Every TOML section, option, default, and validation bound
+is listed in the [configuration reference](docs/configuration.md).
 
 CPU backend on a file, no camera or Coral:
 
@@ -323,8 +324,9 @@ RTSP camera or video file
   overlapping requests, last-good-frame on transient errors). Latest polls
   `/frames?limit=1` and fetches `GET /frames/{id}` detail when the newest frame
   id changes to populate detected objects (the annotated JPEG already carries
-  the box overlay). Additive read-only helpers `GET /cameras` and
-  `GET /labels` support the filters. Disabled `/ui` routes return 404 without
+  the box overlay), plus a read-only Configuration page showing the effective
+  startup settings from `GET /config`. Additive read-only helpers
+  `GET /cameras` and `GET /labels` support the filters. Disabled `/ui` routes return 404 without
   filesystem or index access; enabled routes serve only the embedded allowlist
   with strict GET/no-query handling, same-origin CSP
   (`default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'`),
@@ -534,6 +536,7 @@ config/
   pharus.yolov5.example.toml
 samples/          # local-asset instructions and expected layout
 docs/
+  configuration.md # complete TOML configuration reference
   setup.md        # Ubuntu/Debian, Coral, NNStreamer, RTSP demo
   deployment.md   # trusted reverse-proxy TLS/auth boundary
   roadmap.md
@@ -572,6 +575,7 @@ extracts the Ubuntu packages into `target/rtsp-tools`.
 
 ## Documentation
 
+- [Configuration Reference](docs/configuration.md)
 - [Setup Guide: Ubuntu and Debian](docs/setup.md)
 - [RFC 0001: Pharus Phase 1, Detection Frames](docs/rfc/0001-phase1-detection-frames.md)
 - [ADR 0001: One Pipeline per Camera with a Shared Detector](docs/adr/0001-one-pipeline-per-camera.md)
@@ -708,8 +712,11 @@ Package names and versions are in the [setup guide](docs/setup.md).
   [ADR 0015](docs/adr/0015-api-ui-follow-ups-and-proxy-boundary.md).
 - The web UI is opt-in, read-only, and static: `api.serve_ui = true` (default
   false, requires `api.enabled = true` and the index) serves embedded assets
-  only under `/ui` on the existing API listener; `/cameras` and `/labels` are
-  additive read-only JSON helpers. It is not live video: the latest view polls
+  only under `/ui` on the existing API listener; `/cameras`, `/labels`, and
+  `/config` are additive read-only JSON helpers. The Configuration view shows
+  the effective startup settings from `/config` and exposes paths and camera
+  URIs, so keep the API protected by the loopback or trusted-proxy boundary.
+  It is not live video: the latest view polls
   `/frames?limit=1` for the newest saved detection frame, and images/raw still
   require `api.serve_images = true` with the path-safe image routes. Disabled
   UI routes return 404 without filesystem/index access; enabled routes serve an

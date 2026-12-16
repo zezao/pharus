@@ -84,3 +84,113 @@ export interface FrameDetail {
   height: number;
   detections: Detection[];
 }
+
+export interface DetectorConfig {
+  backend: string;
+  device: string | null;
+  model: string;
+  labels: string;
+  score_threshold: number;
+  shared_key: string;
+  input_width: number | null;
+  input_height: number | null;
+  decoder_mode: string | null;
+  output_order: string | null;
+  output_type: string | null;
+  output_scale: number | null;
+  output_zero_point: number | null;
+  decoder_option3: string | null;
+  gate_score_tensor: number | null;
+  gate: boolean | null;
+}
+
+export interface OutputConfig {
+  root: string;
+  jpeg_quality: number;
+  naming: string;
+  display: boolean;
+  display_mode: string;
+  display_sink: string;
+  display_columns: number | null;
+  max_files_per_camera: number | null;
+  retention_days: number | null;
+  cooldown_seconds: number | null;
+  metadata: boolean;
+  label_filter: string[];
+  raw_frames: boolean;
+}
+
+export interface SupervisionConfig {
+  stall_timeout_seconds: number;
+  stats_interval_seconds: number;
+}
+
+export interface PipelineConfig {
+  compositor_latency_ms: number;
+}
+
+export interface MotionConfig {
+  enabled: boolean;
+  analysis_width: number;
+  analysis_height: number;
+  pixel_threshold: number;
+  min_changed_ratio: number;
+  hold_seconds: number;
+  evaluation_interval_ms: number;
+}
+
+export interface TrackingConfig {
+  enabled: boolean;
+  iou_threshold: number;
+  max_age: number;
+  min_hits: number;
+  max_tracks: number;
+}
+
+export interface MetricsConfig {
+  enabled: boolean;
+  bind: string;
+  event_queue_capacity: number;
+}
+
+export interface IndexConfig {
+  enabled: boolean;
+  path: string;
+}
+
+export interface ApiConfig {
+  enabled: boolean;
+  bind: string;
+  max_connections: number;
+  request_timeout_ms: number;
+  default_limit: number;
+  max_limit: number;
+  serve_images: boolean;
+  serve_ui: boolean;
+}
+
+export interface CameraConfig {
+  id: string;
+  uri: string;
+  detect_fps: number;
+  width: number;
+  height: number;
+  loop: boolean;
+}
+
+export interface PharusConfig {
+  detector: DetectorConfig;
+  output: OutputConfig;
+  supervision: SupervisionConfig;
+  pipeline: PipelineConfig;
+  metrics: MetricsConfig;
+  index: IndexConfig;
+  api: ApiConfig;
+  motion: MotionConfig;
+  tracking: TrackingConfig;
+  cameras: CameraConfig[];
+}
+
+export interface ConfigResponse {
+  config: PharusConfig;
+}

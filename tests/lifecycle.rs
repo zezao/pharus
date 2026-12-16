@@ -4652,6 +4652,17 @@ fn api_serves_indexed_images_cursor_pages_and_metrics_with_the_daemon() {
     let labels = api_response_json(&labels_response);
     assert!(labels["labels"].is_array(), "{labels}");
 
+    let config_response = api_http_get(api_address, "/config").unwrap();
+    assert!(
+        config_response.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{config_response}"
+    );
+    let config_body = api_response_json(&config_response);
+    assert_eq!(config_body["config"]["detector"]["backend"], "cpu");
+    assert_eq!(config_body["config"]["output"]["raw_frames"], true);
+    assert_eq!(config_body["config"]["api"]["serve_ui"], true);
+    assert_eq!(config_body["config"]["cameras"][0]["id"], "api");
+
     let latest_response = api_http_get(api_address, "/frames?limit=1").unwrap();
     assert!(
         latest_response.starts_with("HTTP/1.1 200 OK\r\n"),

@@ -90,10 +90,11 @@ fn main() -> Result<()> {
     };
     let api_server = if config.api.enabled {
         Some(
-            ApiServer::start_with_metrics(
+            ApiServer::start_with_config_and_metrics(
                 &config.index.path,
                 &config.output.root,
                 &config.api,
+                &config,
                 metrics_store.api_metrics(),
             )
             .with_context(|| {

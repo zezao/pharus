@@ -12,6 +12,7 @@ export default defineConfig({
       '/frames': apiTarget,
       '/cameras': apiTarget,
       '/labels': apiTarget,
+      '/config': apiTarget,
     },
   },
   build: {

@@ -1,4 +1,5 @@
 # Pharus example: USB Coral with RTSP cameras.
+# Full option reference: docs/configuration.md
 # Copy to config/pharus.toml and edit. See docs/rfc/0001-phase1-detection-frames.md, section 9.
 
 [detector]

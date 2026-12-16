@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { App } from './app';
 import { FrameDetailView } from './frame-detail';
-import type { FrameDetail, FrameList, FrameSummary } from './types';
+import type { FrameDetail, FrameList, FrameSummary, PharusConfig } from './types';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return {
@@ -70,6 +70,92 @@ function frameDetail(overrides: Partial<FrameDetail> = {}): FrameDetail {
   };
 }
 
+function sampleConfig(): PharusConfig {
+  return {
+    detector: {
+      backend: 'edgetpu',
+      device: 'usb',
+      model: '/models/yolov5s-int8-96_edgetpu.tflite',
+      labels: '/models/coco_labels.txt',
+      score_threshold: 0.25,
+      shared_key: 'pharus-demo',
+      input_width: null,
+      input_height: null,
+      decoder_mode: 'yolov5',
+      output_order: null,
+      output_type: 'uint8',
+      output_scale: 0.009883733,
+      output_zero_point: 3,
+      decoder_option3: null,
+      gate_score_tensor: null,
+      gate: false,
+    },
+    output: {
+      root: '/tmp/pharus-demo/detections',
+      jpeg_quality: 85,
+      naming: 'counter',
+      display: true,
+      display_mode: 'tiled',
+      display_sink: 'ximagesink',
+      display_columns: null,
+      max_files_per_camera: null,
+      retention_days: null,
+      cooldown_seconds: null,
+      metadata: true,
+      label_filter: ['person', 'car'],
+      raw_frames: true,
+    },
+    supervision: { stall_timeout_seconds: 15, stats_interval_seconds: 60 },
+    pipeline: { compositor_latency_ms: 100 },
+    metrics: { enabled: false, bind: '127.0.0.1:9100', event_queue_capacity: 256 },
+    index: { enabled: true, path: '/tmp/pharus-demo/pharus-index.sqlite3' },
+    api: {
+      enabled: true,
+      bind: '127.0.0.1:8080',
+      max_connections: 16,
+      request_timeout_ms: 2000,
+      default_limit: 50,
+      max_limit: 200,
+      serve_images: true,
+      serve_ui: true,
+    },
+    motion: {
+      enabled: false,
+      analysis_width: 64,
+      analysis_height: 48,
+      pixel_threshold: 25,
+      min_changed_ratio: 0.02,
+      hold_seconds: 2,
+      evaluation_interval_ms: 0,
+    },
+    tracking: {
+      enabled: true,
+      iou_threshold: 0.3,
+      max_age: 5,
+      min_hits: 2,
+      max_tracks: 64,
+    },
+    cameras: [
+      {
+        id: 'crowded',
+        uri: 'rtsp://127.0.0.1:8554/crowded',
+        detect_fps: 2,
+        width: 640,
+        height: 360,
+        loop: false,
+      },
+      {
+        id: 'pedestrians',
+        uri: 'rtsp://127.0.0.1:8555/pedestrians',
+        detect_fps: 2,
+        width: 640,
+        height: 360,
+        loop: false,
+      },
+    ],
+  };
+}
+
 type FetchHandler = (url: string, init?: RequestInit) => Response | Promise<Response>;
 
 function installFetch(handler: FetchHandler) {
@@ -95,6 +181,9 @@ function baseHandler(
     if (overrides['/labels'] && url === '/labels') {
       return overrides['/labels']();
     }
+    if (overrides['/config'] && url === '/config') {
+      return overrides['/config']();
+    }
     if (url === '/health') {
       return jsonResponse({ status: 'ok', version: '1.2.3', frames: 9, detections: 14 });
     }
@@ -118,6 +207,9 @@ function baseHandler(
     }
     if (url === '/labels') {
       return jsonResponse({ labels: ['car', 'person'] });
+    }
+    if (url === '/config') {
+      return jsonResponse({ config: sampleConfig() });
     }
     return jsonResponse({ error: { code: 'not_found', message: 'route not found' } }, 404);
   };
@@ -1020,6 +1112,54 @@ describe('Pharus web UI', () => {
       (first.getByRole('button', { name: /Next frame/ }) as HTMLButtonElement).disabled,
     ).toBe(true);
     first.unmount();
+  });
+
+  it('shows the effective configuration read-only and retries a failed request', async () => {
+    resetLocation('/#/config');
+    let attempts = 0;
+    installFetch((url, init) => {
+      if (url === '/config') {
+        attempts += 1;
+        if (attempts === 1) {
+          return jsonResponse(
+            { error: { code: 'internal_error', message: 'configuration unavailable' } },
+            500,
+          );
+        }
+      }
+      return baseHandler()(url, init);
+    });
+
+    render(<App />);
+    expect(await screen.findByText('Could not load configuration')).toBeTruthy();
+    expect(screen.getByText('configuration unavailable')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    expect(
+      await screen.findByText(
+        'Effective startup configuration — read-only. Edit the TOML file and restart Pharus to change options.',
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Configuration' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Config' }).getAttribute('aria-current')).toBe(
+      'page',
+    );
+    expect(screen.getByText('GET /config')).toBeTruthy();
+
+    const detector = screen.getByRole('region', { name: 'Detector' });
+    expect(within(detector).getByText('edgetpu')).toBeTruthy();
+    expect(within(detector).getByText('yolov5')).toBeTruthy();
+    expect(within(detector).getAllByText('not set').length).toBeGreaterThan(0);
+    const output = screen.getByRole('region', { name: 'Output' });
+    expect(within(output).getByText('person, car')).toBeTruthy();
+    expect(within(output).getByText('/tmp/pharus-demo/detections')).toBeTruthy();
+    const api = screen.getByRole('region', { name: 'API and UI' });
+    expect(within(api).getByText('127.0.0.1:8080')).toBeTruthy();
+    const cameras = screen.getByRole('region', { name: 'Cameras' });
+    expect(within(cameras).getByText('crowded')).toBeTruthy();
+    expect(within(cameras).getByText('rtsp://127.0.0.1:8555/pedestrians')).toBeTruthy();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
   });
 
 });

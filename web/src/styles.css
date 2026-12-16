@@ -1315,6 +1315,105 @@ kbd {
   border-bottom: none;
 }
 
+.config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.config-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.config-card--wide {
+  grid-column: 1 / -1;
+}
+
+.config-card-head {
+  padding: 10px 14px;
+  background-color: var(--bg-container);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.config-card-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.config-toml-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.config-card-desc {
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.config-card .kv-list {
+  border-bottom: none;
+}
+
+.config-card .kv-row {
+  padding: 7px 14px;
+}
+
+.config-card .kv-row dt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.config-field-key {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--outline);
+}
+
+.config-card .kv-row dd.config-value {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.config-value.is-unset {
+  color: var(--outline);
+}
+
+.config-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  background-color: var(--bg-card);
+}
+
+.config-table td,
+.config-table th {
+  text-align: left;
+  white-space: nowrap;
+}
+
+.config-table td.config-uri {
+  white-space: normal;
+  word-break: break-all;
+  min-width: 220px;
+}
+
 .label-cell {
   display: inline-flex;
   align-items: center;
@@ -1493,6 +1592,10 @@ kbd {
 @media (max-width: 1024px) {
   .frames-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .config-grid {
+    grid-template-columns: 1fr;
   }
 
   .split-main {

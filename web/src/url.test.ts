@@ -83,6 +83,7 @@ describe('hash routing and URL filter state', () => {
       name: 'latest',
       state: { filters: { camera: 'cam0', label: 'car' } },
     });
+    expect(parseHash('#/config')).toEqual({ name: 'config' });
     expect(parseHash('#/missing')).toMatchObject({ name: 'not-found' });
   });
 

@@ -1,4 +1,5 @@
 # Pharus Coral demo: pharus-rtsp-server serves the local videos, and the
+# Full option reference: docs/configuration.md
 # daemon detects on the USB Coral. Use the same file for both commands.
 # See docs/setup.md and docs/spikes/0001-shared-inference-on-usb-coral.md.
 

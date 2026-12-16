@@ -159,6 +159,9 @@ file. For the Coral demo use an EdgeTPU-compiled model.
 
 ## 6. CPU demo on a file
 
+Every TOML section, option, default, and validation bound is listed in the
+[configuration reference](configuration.md).
+
 ```bash
 cp config/pharus.demo-cpu.example.toml config/pharus.toml
 $EDITOR config/pharus.toml          # set the video, model, and labels paths
@@ -646,6 +649,11 @@ Endpoints and behavior:
   `GET /labels` returns distinct indexed `{"labels":[...]}` ordered
   alphabetically. Both are read-only, GET-only, reject query parameters, and
   return empty arrays for an empty index.
+- `GET /config` returns `{"config":{...}}` with the effective daemon
+  configuration (all sections plus cameras, defaults applied). It is
+  read-only, GET-only, rejects query parameters, and includes configured paths
+  and camera URIs (including any embedded RTSP credentials), so protect it
+  with the same loopback/authenticated-proxy boundary as the rest of the API.
 - With `api.serve_images = true`, `GET /frames/{id}/image` serves the indexed
   annotated JPEG and `GET /frames/{id}/raw` serves its indexed raw sibling
   (`404` when the row has no raw sibling). With the default `false`, both
@@ -751,7 +759,11 @@ The UI is a Preact + TypeScript + Vite static bundle committed under
   retention with status/error on transient failures. When the newest frame id
   changes it fetches `GET /frames/{id}` detail for detected objects and the
   inspector detections and annotations already drawn in the JPEG, with an Open
-  in Frame Detail action.
+  in Frame Detail action;
+- a read-only Configuration view (`#/config`) that fetches `GET /config` and
+  displays every effective section option (including derived defaults and unset
+  optional overrides) plus the camera table. Changing options requires editing
+  the TOML file and restarting Pharus.
 
 Only `/ui`, `/ui/`, `/ui/index.html`, `/ui/assets/app.js`,
 `/ui/assets/app.css`, and `/ui/favicon.svg` are served; unknown/traversal

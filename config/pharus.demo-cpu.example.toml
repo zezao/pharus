@@ -1,4 +1,5 @@
 # Pharus demo: CPU backend on a video file. No camera and no Coral needed.
+# Full option reference: docs/configuration.md
 # See docs/rfc/0001-phase1-detection-frames.md, section 11.
 
 [detector]

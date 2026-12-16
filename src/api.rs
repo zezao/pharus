@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
-use crate::config::{is_safe_camera_id, ApiConfig};
+use crate::config::{is_safe_camera_id, ApiConfig, Config};
 use crate::index::{
     CameraSummary, FrameContextQuery, FrameCursor, FrameQuery, FrameSort, FrameSummary, SqliteIndex,
 };
@@ -41,6 +41,7 @@ struct ApiState {
     request_timeout: Duration,
     default_limit: usize,
     max_limit: usize,
+    config: Option<Config>,
     metrics: ApiMetrics,
 }
 
@@ -53,13 +54,54 @@ pub struct ApiServer {
 
 impl ApiServer {
     pub fn start(index_path: &Path, output_root: &Path, config: &ApiConfig) -> Result<Self> {
-        Self::start_with_metrics(index_path, output_root, config, ApiMetrics::new())
+        Self::start_internal(index_path, output_root, config, None, ApiMetrics::new())
     }
 
     pub fn start_with_metrics(
         index_path: &Path,
         output_root: &Path,
         config: &ApiConfig,
+        metrics: ApiMetrics,
+    ) -> Result<Self> {
+        Self::start_internal(index_path, output_root, config, None, metrics)
+    }
+
+    pub fn start_with_config(
+        index_path: &Path,
+        output_root: &Path,
+        api_config: &ApiConfig,
+        config: &Config,
+    ) -> Result<Self> {
+        Self::start_internal(
+            index_path,
+            output_root,
+            api_config,
+            Some(config.clone()),
+            ApiMetrics::new(),
+        )
+    }
+
+    pub fn start_with_config_and_metrics(
+        index_path: &Path,
+        output_root: &Path,
+        api_config: &ApiConfig,
+        config: &Config,
+        metrics: ApiMetrics,
+    ) -> Result<Self> {
+        Self::start_internal(
+            index_path,
+            output_root,
+            api_config,
+            Some(config.clone()),
+            metrics,
+        )
+    }
+
+    fn start_internal(
+        index_path: &Path,
+        output_root: &Path,
+        config: &ApiConfig,
+        app_config: Option<Config>,
         metrics: ApiMetrics,
     ) -> Result<Self> {
         config.validate().context("invalid API configuration")?;
@@ -93,6 +135,7 @@ impl ApiServer {
             request_timeout: Duration::from_millis(config.request_timeout_ms),
             default_limit: config.default_limit,
             max_limit: config.max_limit,
+            config: app_config,
             metrics,
         });
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -527,6 +570,11 @@ struct LabelsResponse {
 }
 
 #[derive(Serialize)]
+struct ConfigResponse<'a> {
+    config: &'a Config,
+}
+
+#[derive(Serialize)]
 struct ErrorResponse<'a> {
     error: ErrorBody<'a>,
 }
@@ -609,6 +657,37 @@ fn handle_get(
             }
         };
         return respond_frames(stream, state, shutdown, &filter, accounting);
+    }
+
+    if path == "/config" {
+        let pairs = match parse_query(query) {
+            Ok(pairs) => pairs,
+            Err(message) => {
+                return send_error(
+                    stream,
+                    "400 Bad Request",
+                    "",
+                    "invalid_query",
+                    &message,
+                    shutdown,
+                    state.request_timeout,
+                    accounting,
+                );
+            }
+        };
+        if !pairs.is_empty() {
+            return send_error(
+                stream,
+                "400 Bad Request",
+                "",
+                "invalid_query",
+                "this endpoint accepts no query parameters",
+                shutdown,
+                state.request_timeout,
+                accounting,
+            );
+        }
+        return respond_config(stream, state, shutdown, accounting);
     }
 
     if path == "/cameras" || path == "/labels" {
@@ -961,6 +1040,36 @@ fn respond_cameras(
         }
     };
     let response = CamerasResponse { cameras };
+    send_json(
+        stream,
+        "200 OK",
+        "",
+        &response,
+        shutdown,
+        state.request_timeout,
+        accounting,
+    )
+}
+
+fn respond_config(
+    stream: &mut TcpStream,
+    state: &ApiState,
+    shutdown: &AtomicBool,
+    accounting: &mut RequestAccounting<'_>,
+) -> io::Result<()> {
+    let Some(config) = state.config.as_ref() else {
+        return send_error(
+            stream,
+            "404 Not Found",
+            "",
+            "not_found",
+            "configuration unavailable",
+            shutdown,
+            state.request_timeout,
+            accounting,
+        );
+    };
+    let response = ConfigResponse { config };
     send_json(
         stream,
         "200 OK",
@@ -3735,6 +3844,114 @@ mod tests {
             b"GET /cameras HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         assert_error(&response, "500 Internal Server Error", "internal_error");
+        server.stop();
+    }
+
+    #[test]
+    fn config_endpoint_returns_effective_config_read_only_and_is_strict() {
+        let (directory, path) = fixture();
+        let model = directory.path().join("model.tflite");
+        let labels = directory.path().join("labels.txt");
+        fs::write(&model, b"model").unwrap();
+        fs::write(&labels, b"person\n").unwrap();
+        let text = format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.5
+
+[output]
+root = "{}"
+jpeg_quality = 85
+naming = "timestamp"
+label_filter = ["person"]
+
+[motion]
+enabled = true
+analysis_width = 32
+
+[tracking]
+enabled = true
+max_tracks = 16
+
+[index]
+enabled = true
+path = "{}"
+
+[api]
+enabled = true
+bind = "127.0.0.1:0"
+
+[[cameras]]
+id = "cam0"
+uri = "file:///tmp/clip.mp4"
+detect_fps = 2
+width = 320
+height = 240
+loop = true
+"#,
+            model.display(),
+            labels.display(),
+            directory.path().display(),
+            path.display(),
+        );
+        let full_config: Config = toml::from_str(&text).unwrap();
+        full_config.validate().unwrap();
+        let before = fs::read(&path).unwrap();
+        let server =
+            ApiServer::start_with_config(&path, directory.path(), &full_config.api, &full_config)
+                .unwrap();
+        let address = server.local_addr();
+
+        let (headers, body) = get_json(address, "/config");
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+        assert!(headers.contains("Content-Type: application/json; charset=utf-8"));
+        let config_json = &body["config"];
+        assert_eq!(config_json["detector"]["backend"], "cpu");
+        assert_eq!(config_json["detector"]["device"], serde_json::Value::Null);
+        assert_eq!(config_json["detector"]["shared_key"], "pharus-detector");
+        assert_eq!(config_json["detector"]["gate"], serde_json::Value::Null);
+        assert_eq!(config_json["output"]["naming"], "timestamp");
+        assert_eq!(
+            config_json["output"]["label_filter"],
+            serde_json::json!(["person"])
+        );
+        assert_eq!(
+            config_json["output"]["max_files_per_camera"],
+            serde_json::Value::Null
+        );
+        assert_eq!(config_json["motion"]["enabled"], true);
+        assert_eq!(config_json["motion"]["analysis_width"], 32);
+        assert_eq!(config_json["motion"]["analysis_height"], 48);
+        assert_eq!(config_json["tracking"]["max_tracks"], 16);
+        assert_eq!(config_json["tracking"]["min_hits"], 2);
+        assert_eq!(config_json["api"]["enabled"], true);
+        assert_eq!(config_json["cameras"].as_array().unwrap().len(), 1);
+        assert_eq!(config_json["cameras"][0]["id"], "cam0");
+        assert_eq!(config_json["cameras"][0]["loop"], true);
+        assert_eq!(config_json["cameras"][0]["detect_fps"], 2);
+
+        for route in ["/config?x=1", "/config?x"] {
+            let response = send_request(
+                address,
+                format!("GET {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+            );
+            assert_error(&response, "400 Bad Request", "invalid_query");
+        }
+        let response = send_request(address, b"POST /config HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_error(&response, "405 Method Not Allowed", "method_not_allowed");
+        assert!(response.contains("Allow: GET\r\n"), "{response}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        server.stop();
+
+        let server = ApiServer::start(&path, directory.path(), &config()).unwrap();
+        let response = send_request(
+            server.local_addr(),
+            b"GET /config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_error(&response, "404 Not Found", "not_found");
         server.stop();
     }
 

@@ -1,5 +1,6 @@
 import type {
   CamerasResponse,
+  ConfigResponse,
   FrameDetail,
   FrameList,
   FrameNeighbors,
@@ -101,6 +102,10 @@ export function fetchCameras(signal?: AbortSignal): Promise<CamerasResponse> {
 
 export function fetchLabels(signal?: AbortSignal): Promise<LabelsResponse> {
   return fetchJson<LabelsResponse>('/labels', signal);
+}
+
+export function fetchConfig(signal?: AbortSignal): Promise<ConfigResponse> {
+  return fetchJson<ConfigResponse>('/config', signal);
 }
 
 export function fetchFrames(

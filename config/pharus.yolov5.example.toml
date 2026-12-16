@@ -1,4 +1,5 @@
 # Pharus example: YOLOv5 on the USB Coral.
+# Full option reference: docs/configuration.md
 # The model metadata below comes from the TFLite file, not from pipeline code.
 
 [detector]

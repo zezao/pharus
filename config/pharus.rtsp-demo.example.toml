@@ -1,4 +1,5 @@
 # Pharus RTSP demo: pharus-rtsp-server serves each camera at the RTSP URI below.
+# Full option reference: docs/configuration.md
 # The same file is then passed to the Pharus daemon.
 # See docs/rfc/0001-phase1-detection-frames.md and the README.
 

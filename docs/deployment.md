@@ -41,7 +41,8 @@ The proxy should:
 
 - terminate TLS with a valid certificate and redirect HTTP to HTTPS;
 - require authentication for **all** routes, including `/ui`, assets, images,
-  and JSON endpoints;
+  and JSON endpoints (`GET /config` exposes effective settings, paths, and
+  camera URIs, including any embedded RTSP credentials);
 - preserve the `Range` and `Content-Range` headers for
   `/frames/{id}/image` and `/frames/{id}/raw` byte-range requests;
 - apply request/connection rate limits and reasonable header/body limits

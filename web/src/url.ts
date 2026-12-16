@@ -39,6 +39,7 @@ export type Route =
   | { name: 'frames'; state: FramesRouteState }
   | { name: 'frame-detail'; id: number; state: FramesRouteState }
   | { name: 'latest'; state: LatestRouteState }
+  | { name: 'config' }
   | { name: 'not-found'; path: string };
 
 function normalizeNsParam(value: string | null): string {
@@ -101,6 +102,9 @@ export function parseHash(hash: string): Route {
   }
   if (path === '/latest') {
     return { name: 'latest', state: parseLatestParams(params) };
+  }
+  if (path === '/config') {
+    return { name: 'config' };
   }
   const detail = /^\/frames\/(\d+)$/.exec(path);
   if (detail) {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import { errorMessage, fetchCameras, fetchHealth, fetchLabels } from './api';
+import { ConfigView } from './config-view';
 import { FramesBrowser } from './frames';
 import { FrameDetailView } from './frame-detail';
 import { LatestView } from './latest';
@@ -216,6 +217,7 @@ export function App() {
 
   const framesActive = route.name === 'frames' || route.name === 'frame-detail';
   const latestActive = route.name === 'latest';
+  const configActive = route.name === 'config';
 
   const healthOk = health?.status === 'ok';
   const statusLabel = healthLoading
@@ -257,6 +259,13 @@ export function App() {
                 aria-current={latestActive ? 'page' : undefined}
               >
                 Latest
+              </a>
+              <a
+                href="#/config"
+                className="nav-link"
+                aria-current={configActive ? 'page' : undefined}
+              >
+                Config
               </a>
             </nav>
           </div>
@@ -319,6 +328,8 @@ export function App() {
           onNavigate={navigate}
           onResultFrames={setResultFrames}
         />
+      ) : route.name === 'config' ? (
+        <ConfigView />
       ) : (
         <main className="container main-wrap">
           <section className="empty-state">
