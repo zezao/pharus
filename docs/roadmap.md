@@ -116,7 +116,7 @@ HLS, or streaming endpoints.
 
 | # | Item | Why later | Notes |
 |---|---|---|---|
-| G1 | CI running the Rust tests and the CPU integration tests | **Done:** CI runs fmt, clippy, the RTSP helper build, and `cargo test`; it downloads and caches the CPU model plus small synthetic MP4 clips so the CPU integration tests run | Coral tests remain disabled in CI because the runner has no device |
+| G1 | CI running the Rust tests and the CPU integration tests | **Done:** CI runs fmt, clippy, the RTSP helper build, and `cargo test`; it installs NNStreamer from `ppa:nnstreamer/ppa`, caches the CPU model and small synthetic MP4 clips, and sets `PHARUS_TEST_REQUIRE_ALL=1` so required assets and tools fail instead of skipping. CPU inference and RTSP tests, including daemon RTSP reconnect, run in CI | Coral/EdgeTPU and YOLOv5 model tests remain exempt; Coral tests stay disabled because the runner has no device |
 | G2 | Demo GIF or short video in the README | **Done:** `docs/demo.gif` shows annotated detection frames from a public-domain clip | Record again if the display or output changes visibly |
 | G3 | Custom Rust GStreamer plugins: fair N-to-1 `roundrobin` and route-based 1-to-N `streamrouter` | Solves a problem Phase 1 does not have | Build as a generic, standalone crate with its own tests. A good showcase once Phase 1 is done |
 | G4 | A TFLite-based Rust detector without NNStreamer | Last resort | Only if the shared detector cannot be made to work |

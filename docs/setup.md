@@ -817,11 +817,15 @@ without NNStreamer or hardware. Rebuild `web/dist` with the npm commands above
 when changing `web/` source; normal `cargo build` and `cargo test` use the
 committed bundle.
 The GitHub Actions workflow runs `cargo fmt --check`, clippy, the RTSP helper
-build, and `cargo test` on Ubuntu. It downloads the public CPU model and
-generates small synthetic MP4 clips with `scripts/prepare-test-assets`, then
-caches both. The runner does not install NNStreamer, so the CPU inference
-integration tests skip there unless the NNStreamer plugins are available; the
-Coral tests stay disabled in CI.
+build, and `cargo test` on Ubuntu 24.04. It installs NNStreamer and its
+TensorFlow Lite subplugin from `ppa:nnstreamer/ppa`, checks the required tensor
+elements, and downloads the public CPU model plus small synthetic MP4 clips
+with `scripts/prepare-test-assets`, then caches the assets. CI sets
+`PHARUS_TEST_REQUIRE_ALL=1` so missing NNStreamer elements, CPU model, videos,
+the `inter` plugin, or the RTSP test server fail instead of skipping. CPU
+inference and RTSP tests, including the daemon RTSP reconnect test, run in CI;
+only the Coral/EdgeTPU and YOLOv5 model tests are exempt, and the Coral tests
+stay disabled because the runner has no device.
 
 ## 9. Troubleshooting
 
