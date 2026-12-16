@@ -1343,6 +1343,11 @@ height = 240
 
     #[test]
     fn example_configs_parse_with_default_api_options() {
+        let directory = tempfile::tempdir().unwrap();
+        let model = directory.path().join("model.tflite");
+        let labels = directory.path().join("labels.txt");
+        fs::write(&model, b"model").unwrap();
+        fs::write(&labels, b"person\n").unwrap();
         for name in [
             "pharus.demo-cpu.example.toml",
             "pharus.coral-usb.example.toml",
@@ -1354,7 +1359,7 @@ height = 240
                 .join("config")
                 .join(name);
             let text = fs::read_to_string(&path).unwrap();
-            let config: Config = toml::from_str(&text)
+            let mut config: Config = toml::from_str(&text)
                 .unwrap_or_else(|error| panic!("cannot parse {}: {error}", path.display()));
             assert!(!config.api.enabled, "{name}");
             assert_eq!(config.api.bind, DEFAULT_API_BIND, "{name}");
@@ -1379,6 +1384,8 @@ height = 240
             assert_eq!(config.motion, MotionConfig::default(), "{name}");
             assert!(!config.tracking.enabled, "{name}");
             assert_eq!(config.tracking, TrackingConfig::default(), "{name}");
+            config.detector.model = model.clone();
+            config.detector.labels = labels.clone();
             config.validate().unwrap();
         }
     }

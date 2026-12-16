@@ -214,7 +214,7 @@ pub fn render_pipeline_with_features_and_motion_and_tracking(
     let metadata_branch = if needs_detections {
         format!(
             "det. ! {Q_DROP_20} ! appsink name=metadata_sink sync=false async=false \
-             emit-signals=false max-buffers=16 leaky-type=downstream"
+             emit-signals=false max-buffers=16 drop=true"
         )
     } else {
         String::new()
@@ -1451,7 +1451,7 @@ mod tests {
         assert!(pipeline.contains(
             "det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0 \
              ! appsink name=metadata_sink sync=false async=false emit-signals=false \
-             max-buffers=16 leaky-type=downstream"
+             max-buffers=16 drop=true"
         ));
         assert!(pipeline.contains(
             "location=\"/tmp/detections with space/cam0/frame%08d.jpg\" \

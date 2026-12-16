@@ -293,7 +293,7 @@ det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time
 # (one branch when any of these are enabled).
 det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
      ! appsink name=metadata_sink sync=false async=false emit-signals=false
-               max-buffers=16 leaky-type=downstream
+               max-buffers=16 drop=true
 
 compositor name=comp sink_0::zorder=1 sink_1::zorder=2
     ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0

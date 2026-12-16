@@ -16,16 +16,27 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install GStreamer build dependencies
+      - name: Install GStreamer and NNStreamer dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config unzip \
+            build-essential pkg-config unzip software-properties-common \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-ugly gstreamer1.0-libav \
             libgstrtspserver-1.0-dev
+          sudo add-apt-repository -y ppa:nnstreamer/ppa
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nnstreamer nnstreamer-tensorflow2-lite
+          for element in tensor_converter tensor_filter tensor_decoder \
+            tensor_mux tensor_if tensor_demux; do
+            gst-inspect-1.0 "$element" >/dev/null || {
+              echo "missing required GStreamer element: $element" >&2
+              exit 1
+            }
+          done
       - uses: actions/cache/restore@v4
         id: test-assets
         with:
@@ -51,3 +62,4 @@ jobs:
         run: cargo test
         env:
           PHARUS_TEST_DISABLE_CORAL: "1"
+          PHARUS_TEST_REQUIRE_ALL: "1"

@@ -5,6 +5,8 @@
 //! `~/.local/lib/pharus-rtsp/test-launch`, `~/.local/bin/test-launch`, or in
 //! `PATH`. They skip cleanly when the server, videos, or model are missing.
 
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -28,7 +30,14 @@ fn model_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir().join("models"));
     let path = directory.join(name);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Some(path)
+    } else {
+        if common::require_all() {
+            panic!("required test model is not available: {}", path.display());
+        }
+        None
+    }
 }
 
 fn video_path(name: &str) -> Option<PathBuf> {
@@ -36,7 +45,14 @@ fn video_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir().join("videos"));
     let path = directory.join(name);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Some(path)
+    } else {
+        if common::require_all() {
+            panic!("required test video is not available: {}", path.display());
+        }
+        None
+    }
 }
 
 fn write_labels(path: &Path) {
@@ -50,7 +66,7 @@ fn skip_without_nnstreamer() -> bool {
     if pharus::nnstreamer_available() {
         return false;
     }
-    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    common::skip_required("NNStreamer GStreamer elements are not available");
     true
 }
 
@@ -198,6 +214,49 @@ impl Drop for RtspServer {
     }
 }
 
+struct DaemonProcess {
+    child: Child,
+}
+
+impl DaemonProcess {
+    fn spawn(config: &Path, stderr_path: &Path) -> Self {
+        let stderr = fs::File::create(stderr_path).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_pharus"))
+            .arg(config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap();
+        Self { child }
+    }
+
+    fn assert_running(&mut self, log_path: &Path) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            let log = fs::read_to_string(log_path).unwrap_or_default();
+            panic!("pharus exited before reconnecting: {status}\n{log}");
+        }
+    }
+}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_until(deadline: Instant, mut condition: impl FnMut() -> bool) -> bool {
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn run_for(runners: &[&PipelineRunner], duration: Duration) {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
@@ -230,11 +289,11 @@ fn two_rtsp_pipelines_use_the_real_videos() {
         return;
     }
     let Some(first_server) = RtspServer::start(&first_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
     let Some(second_server) = RtspServer::start(&second_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
 
@@ -316,11 +375,11 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         return;
     }
     let Some(first_server) = RtspServer::start(&first_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
     let Some(second_server) = RtspServer::start(&second_video) else {
-        eprintln!("skipping: test-launch is not available");
+        common::skip_required("test-launch is not available");
         return;
     };
     let first_port = first_server.port;
@@ -389,8 +448,8 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
     );
 
     let Some(first_server) = RtspServer::start_on(first_port, &first_video) else {
-        eprintln!("skipping: the RTSP server did not restart");
         second_runner.stop();
+        common::skip_required("the RTSP server did not restart");
         return;
     };
     let restarted_output = OutputSpec {
@@ -429,4 +488,122 @@ fn rtsp_reconnect_continues_numbering_and_keeps_the_other_camera_running() {
         next_free_index(&second_directory).unwrap() > second_after_outage,
         "the unaffected camera stopped writing"
     );
+}
+
+#[test]
+fn daemon_reconnects_after_the_rtsp_server_restarts() {
+    gst::init().unwrap();
+    let Some(video) = video_path("crowded_city.mp4") else {
+        eprintln!("skipping: videos/crowded_city.mp4 is not available");
+        return;
+    };
+    let Some(model) = model_path("ssd_mobilenet_v1_coco_quant_postprocess.tflite") else {
+        eprintln!("skipping: the CPU test model is not available");
+        return;
+    };
+    if skip_without_nnstreamer() {
+        return;
+    }
+    let Some(server) = RtspServer::start(&video) else {
+        common::skip_required("test-launch is not available");
+        return;
+    };
+    let port = server.port;
+    let uri = server.uri();
+
+    let directory = tempfile::tempdir().unwrap();
+    let labels = directory.path().join("labels.txt");
+    write_labels(&labels);
+    let output_root = directory.path().join("detections");
+    let camera_directory = output_root.join("rtsp-daemon");
+    let config_path = directory.path().join("pharus.toml");
+    let log_path = directory.path().join("pharus.log");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[detector]
+backend = "cpu"
+model = "{}"
+labels = "{}"
+score_threshold = 0.3
+shared_key = "pharus-rtsp-daemon-reconnect"
+gate = false
+
+[output]
+root = "{}"
+jpeg_quality = 85
+
+[supervision]
+stall_timeout_seconds = 3
+stats_interval_seconds = 0
+
+[[cameras]]
+id = "rtsp-daemon"
+uri = "{}"
+detect_fps = 2
+width = 640
+height = 360
+"#,
+            model.display(),
+            labels.display(),
+            output_root.display(),
+            uri
+        ),
+    )
+    .unwrap();
+
+    let mut daemon = DaemonProcess::spawn(&config_path, &log_path);
+    let initial_deadline = Instant::now() + Duration::from_secs(60);
+    let initial_frames = wait_until(initial_deadline, || {
+        daemon.assert_running(&log_path);
+        next_free_index(&camera_directory).unwrap() > 2
+    });
+    assert!(
+        initial_frames,
+        "pharus wrote no frames before the RTSP outage\n{}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
+
+    drop(server);
+    let outage_deadline = Instant::now() + Duration::from_secs(60);
+    let outage_seen = wait_until(outage_deadline, || {
+        daemon.assert_running(&log_path);
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        log.contains("pipeline stopped") || log.contains("cannot start pipeline")
+    });
+    assert!(
+        outage_seen,
+        "pharus did not detect the RTSP outage\n{}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
+
+    let restart_deadline = Instant::now() + Duration::from_secs(60);
+    let mut restarted = None;
+    while Instant::now() < restart_deadline {
+        if let Some(server) = RtspServer::start_on(port, &video) {
+            restarted = Some(server);
+            break;
+        }
+        daemon.assert_running(&log_path);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(server) = restarted else {
+        common::skip_required("the RTSP server did not restart");
+        return;
+    };
+
+    let frames_before_reconnect = next_free_index(&camera_directory).unwrap();
+    let reconnect_deadline = Instant::now() + Duration::from_secs(60);
+    let reconnected = wait_until(reconnect_deadline, || {
+        daemon.assert_running(&log_path);
+        next_free_index(&camera_directory).unwrap() > frames_before_reconnect
+    });
+    assert!(
+        reconnected,
+        "pharus wrote no new frames after the RTSP server restarted\n{}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
+    daemon.assert_running(&log_path);
+    drop(server);
 }

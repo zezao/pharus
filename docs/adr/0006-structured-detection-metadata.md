@@ -43,7 +43,7 @@ optional branch from `det.` (only once even if both are enabled):
 ```text
 det. ! queue leaky=downstream max-size-buffers=20 max-size-bytes=0 max-size-time=0
      ! appsink name=metadata_sink sync=false async=false emit-signals=false
-               max-buffers=16 leaky-type=downstream
+               max-buffers=16 drop=true
 ```
 
 The rest of the pipeline is unchanged. `multifilesink` also gets

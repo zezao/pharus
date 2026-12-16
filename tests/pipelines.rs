@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,14 @@ fn manifest_dir() -> PathBuf {
 }
 
 fn model_path(name: &str) -> Option<PathBuf> {
+    let path = exempt_model_path(name);
+    if path.is_none() && common::require_all() {
+        panic!("required test model is not available: {name}");
+    }
+    path
+}
+
+fn exempt_model_path(name: &str) -> Option<PathBuf> {
     let directory = std::env::var_os("PHARUS_MODEL_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir().join("models"));
@@ -35,7 +45,7 @@ fn skip_without_nnstreamer() -> bool {
     if pharus::nnstreamer_available() {
         return false;
     }
-    eprintln!("skipping: NNStreamer GStreamer elements are not available");
+    common::skip_required("NNStreamer GStreamer elements are not available");
     true
 }
 
@@ -194,11 +204,12 @@ fn coral_present() -> bool {
 
 #[test]
 fn changing_the_model_changes_the_rendered_pipeline() {
-    let Some(yolo_model) = model_path("yolov5s-int8-96_edgetpu.tflite") else {
+    let Some(yolo_model) = exempt_model_path("yolov5s-int8-96_edgetpu.tflite") else {
         eprintln!("skipping: the YOLOv5 model is not available");
         return;
     };
-    let Some(ssd_model) = model_path("ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite")
+    let Some(ssd_model) =
+        exempt_model_path("ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite")
     else {
         eprintln!("skipping: the SSD model is not available");
         return;
@@ -681,7 +692,7 @@ fn timestamp_pipeline_writes_unique_frames_across_restarts() {
 #[test]
 fn two_coral_pipelines_share_a_key_and_reach_eos() {
     gst::init().unwrap();
-    let Some(model) = model_path("yolov5s-int8-96_edgetpu.tflite") else {
+    let Some(model) = exempt_model_path("yolov5s-int8-96_edgetpu.tflite") else {
         eprintln!("skipping: the EdgeTPU test model is not available");
         return;
     };
