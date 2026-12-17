@@ -337,6 +337,37 @@ The daemon logged one start per camera, the known startup GStreamer warnings,
 and the clean shutdown. RSS rose by 284 kB over the hour, which is within the
 noise of the sampled counters.
 
+### Sustained four-camera run (2026-12-17)
+
+Four RTSP cameras from `pharus-rtsp-server` ran through the real `pharus`
+daemon for 3604 s on the USB Coral. Each camera used a different video
+(`crowded_city`, `pedestrians`, `town_center_clip`, and `walking`),
+`detect_fps = 2`, 640x360 frames, the SSD MobileNet v2 EdgeTPU model with the
+score gate enabled (`score_threshold = 0.5`), and the shared `pharus-soak4`
+key. The run used
+[`config/pharus.coral-rtsp-soak4.example.toml`](../../config/pharus.coral-rtsp-soak4.example.toml);
+[`scripts/soak-sample`](../../scripts/soak-sample) sampled `/proc` and
+`GET /metrics` every 60 s. The videos looped in the RTSP server, so no
+pipeline reached EOS.
+
+| Metric | Result |
+|---|---|
+| Saved frames, cam0 | 7196 (1.997 fps) |
+| Saved frames, cam1 | 7184 (1.993 fps) |
+| Saved frames, cam2 | 7198 (1.997 fps) |
+| Saved frames, cam3 | 7198 (1.997 fps) |
+| File range | cam0 `frame00000001` to `frame00007196`; cam1 `frame00000001` to `frame00007184`; cam2 and cam3 `frame00000001` to `frame00007198` |
+| First frames | distinct, valid 640x360 JPEGs |
+| Process RSS | 335752 to 360204 kB (327.9 to 351.8 MiB), no upward trend; flat at 327.9 MiB at the end |
+| Process CPU | 36.1% to 45.5%, average 41.7% |
+| Queue depth | `queue_max` cam0 20, cam1 20, cam2 1, cam3 2; zero save drops |
+| Restarts or errors | none; zero dropped events; all four pipelines stopped cleanly on SIGINT |
+| Output | 28776 JPEGs, 4.1 GiB |
+
+RSS reached its 360204 kB peak at 121 s, then fell and stayed flat near
+335752 kB without growth over the hour. The daemon logged one start per camera
+and the clean shutdown, with no errors or warnings.
+
 Sharing variant observed: shared interpreter, device, and context.
 
 `output_order` for the SSD model: `0:1:2:3`. YOLOv5 has one output tensor and
@@ -351,7 +382,8 @@ interpreter variant.
 ## Follow-up
 
 - Keep the Pharus two-pipeline and RTSP tests as regression tests.
-- Done: measured four Coral pipelines and ran two RTSP cameras for one hour.
+- Done: measured four Coral pipelines and ran two- and four-RTSP-camera
+  hour-long soaks.
 - Done: added the 1 / 2 / 4 CPU comparison on the same harness.
 - Keep the NNStreamer patch in the
   [contribution note](../contributions/nnstreamer-shared-edgetpu.md) up to date

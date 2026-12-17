@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: soak-sample --pid PID [OPTIONS]
+
+Sample a running Pharus daemon every INTERVAL seconds into CSV files:
+  OUT          process RSS, high-water RSS, interval CPU, and aggregate metrics
+  OUT-cameras  per-camera counters and latency from GET /metrics
+
+Options:
+  --pid PID          Pharus process ID to sample (required)
+  --interval SECS    Sampling interval in seconds (default: 60)
+  --out FILE         Output CSV path (default: soak-samples.csv)
+  --metrics-url URL  Prometheus metrics URL (default: http://127.0.0.1:9100/metrics)
+  --samples N        Stop after N samples (default: until PID exits or signalled)
+  -h, --help         Show this help
+
+The per-camera CSV path is OUT with .csv replaced by -cameras.csv.
+EOF
+}
+
+die() {
+  printf 'soak-sample: %s\n' "$*" >&2
+  exit 1
+}
+
+pid=''
+interval=60
+out='soak-samples.csv'
+metrics_url='http://127.0.0.1:9100/metrics'
+samples=0
+
+while (($#)); do
+  case $1 in
+    --pid)
+      (($# >= 2)) || die "--pid needs a value"
+      pid=$2
+      shift 2
+      ;;
+    --interval)
+      (($# >= 2)) || die "--interval needs a value"
+      interval=$2
+      shift 2
+      ;;
+    --out)
+      (($# >= 2)) || die "--out needs a value"
+      out=$2
+      shift 2
+      ;;
+    --metrics-url)
+      (($# >= 2)) || die "--metrics-url needs a value"
+      metrics_url=$2
+      shift 2
+      ;;
+    --samples)
+      (($# >= 2)) || die "--samples needs a value"
+      samples=$2
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option: $1"
+      ;;
+  esac
+done
+
+[[ -n "$pid" ]] || die "--pid is required"
+[[ "$pid" =~ ^[0-9]+$ ]] || die "PID must be an integer: $pid"
+[[ "$interval" =~ ^[1-9][0-9]*$ ]] || die "interval must be a positive integer: $interval"
+[[ "$samples" =~ ^[0-9]+$ ]] || die "samples must be a non-negative integer: $samples"
+command -v curl >/dev/null 2>&1 || die "curl is required to read metrics"
+kill -0 "$pid" 2>/dev/null || die "process $pid is not running"
+
+case $out in
+  *.csv) cameras_out="${out%.csv}-cameras.csv" ;;
+  *) cameras_out="${out}-cameras.csv" ;;
+esac
+mkdir -p "$(dirname "$out")" "$(dirname "$cameras_out")"
+
+if [[ ! -s "$out" ]]; then
+  printf '%s\n' 'timestamp,elapsed_s,rss_kb,hwm_kb,cpu_pct,metrics_ok,up_cameras,camera_restarts_total,camera_errors_total,process_errors_total,events_dropped_total,saved_total,detections_total' > "$out"
+fi
+if [[ ! -s "$cameras_out" ]]; then
+  printf '%s\n' 'timestamp,elapsed_s,camera,up,restarts_total,errors_total,frames_in_total,frames_out_total,saved_total,rejected_total,detections_total,latency_ms,queue_max' > "$cameras_out"
+fi
+
+clock_ticks=$(getconf CLK_TCK 2>/dev/null || printf '100')
+start_epoch=$(date +%s)
+previous_ticks=''
+previous_epoch=''
+count=0
+
+proc_status_kb() {
+  awk -v field="$1:" '$1 == field { print $2; exit }' "/proc/$pid/status" 2>/dev/null || true
+}
+
+proc_cpu_ticks() {
+  local stat rest
+  stat=$(<"/proc/$pid/stat") || return 1
+  rest=${stat##*) }
+  printf '%s\n' "$rest" | awk '{ print $12 + $13 }'
+}
+
+metric_scalar() {
+  printf '%s\n' "$metrics" | awk -v name="$1" '$1 == name { print $2; exit }'
+}
+
+metric_sum() {
+  printf '%s\n' "$metrics" | awk -v prefix="$1{" 'index($1, prefix) == 1 { sum += $2 } END { print sum + 0 }'
+}
+
+while [[ -r "/proc/$pid/stat" ]]; do
+  now_epoch=$(date +%s)
+  now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  elapsed=$((now_epoch - start_epoch))
+  rss_kb=$(proc_status_kb VmRSS)
+  hwm_kb=$(proc_status_kb VmHWM)
+
+  cpu_pct=''
+  if ticks=$(proc_cpu_ticks); then
+    if [[ -n "$previous_ticks" ]]; then
+      delta_seconds=$((now_epoch - previous_epoch))
+      if ((delta_seconds > 0)); then
+        cpu_pct=$(awk -v ticks="$((ticks - previous_ticks))" \
+          -v seconds="$delta_seconds" -v hz="$clock_ticks" \
+          'BEGIN { printf "%.1f", 100.0 * ticks / hz / seconds }')
+      fi
+    fi
+    previous_ticks=$ticks
+    previous_epoch=$now_epoch
+  fi
+
+  metrics=''
+  metrics_ok=0
+  if metrics=$(curl -fsS --max-time 5 "$metrics_url" 2>/dev/null); then
+    metrics_ok=1
+  fi
+
+  up_cameras=''
+  camera_restarts=''
+  camera_errors=''
+  process_errors=''
+  events_dropped=''
+  saved_total=''
+  detections_total=''
+  if ((metrics_ok)); then
+    up_cameras=$(metric_sum pharus_camera_up)
+    camera_restarts=$(metric_sum pharus_camera_restarts_total)
+    camera_errors=$(metric_sum pharus_camera_errors_total)
+    process_errors=$(metric_scalar pharus_process_errors_total)
+    events_dropped=$(metric_scalar pharus_events_dropped_total)
+    saved_total=$(metric_sum pharus_camera_saved_total)
+    detections_total=$(metric_sum pharus_camera_detections_total)
+  fi
+
+  printf '%s\n' "$now_iso,$elapsed,$rss_kb,$hwm_kb,$cpu_pct,$metrics_ok,$up_cameras,$camera_restarts,$camera_errors,$process_errors,$events_dropped,$saved_total,$detections_total" >> "$out"
+
+  if ((metrics_ok)); then
+    printf '%s\n' "$metrics" | awk -v timestamp="$now_iso" -v elapsed="$elapsed" '
+      $1 ~ /^pharus_camera_/ {
+        line = $1
+        value = $2
+        name = line
+        sub(/\{.*/, "", name)
+        sub(/^pharus_camera_/, "", name)
+        if (match(line, /camera="[^"]*"/)) {
+          camera = substr(line, RSTART + 8, RLENGTH - 9)
+        } else {
+          next
+        }
+        if (!(camera in seen)) {
+          order[++total] = camera
+          seen[camera] = 1
+        }
+        values[camera, name] = value
+      }
+      END {
+        for (i = 1; i <= total; i++) {
+          camera = order[i]
+          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", \
+            timestamp, elapsed, camera, \
+            values[camera, "up"], \
+            values[camera, "restarts_total"], \
+            values[camera, "errors_total"], \
+            values[camera, "frames_in_total"], \
+            values[camera, "frames_out_total"], \
+            values[camera, "saved_total"], \
+            values[camera, "rejected_total"], \
+            values[camera, "detections_total"], \
+            values[camera, "inference_latency_milliseconds"], \
+            values[camera, "queue_max"]
+        }
+      }' >> "$cameras_out"
+  fi
+
+  count=$((count + 1))
+  if ((samples > 0 && count >= samples)); then
+    break
+  fi
+  sleep "$interval"
+done

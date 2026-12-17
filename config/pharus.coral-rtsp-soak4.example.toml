@@ -1,0 +1,78 @@
+# Pharus example: four RTSP cameras on one USB Coral for soak testing.
+# Run both commands from the repository root with this file:
+#   target/release/pharus-rtsp-server config/pharus.coral-rtsp-soak4.example.toml
+#   target/release/pharus config/pharus.coral-rtsp-soak4.example.toml
+# Full option reference: docs/configuration.md
+
+[detector]
+backend = "edgetpu"
+device = "usb"
+model = "models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite"
+labels = "models/coco_labels.txt"
+score_threshold = 0.5
+shared_key = "pharus-soak4"
+gate = true
+
+[rtsp_server]
+host = "127.0.0.1"
+base_port = 8554
+loop = true
+
+[output]
+root = "detections/soak4"       # large enough for ~29k frames (~4.1 GiB)
+jpeg_quality = 85
+naming = "counter"
+metadata = false
+raw_frames = false
+display = false
+
+[supervision]
+stall_timeout_seconds = 15
+stats_interval_seconds = 60
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9100"
+event_queue_capacity = 256
+
+[index]
+enabled = false
+path = "detections/soak4/pharus-index.sqlite3"
+
+[api]
+enabled = false
+
+[pipeline]
+compositor_latency_ms = 100
+
+[[cameras]]
+id = "cam0"
+uri = "rtsp://127.0.0.1:8554/cam0"
+video = "videos/crowded_city.mp4"
+detect_fps = 2
+width = 640
+height = 360
+
+[[cameras]]
+id = "cam1"
+uri = "rtsp://127.0.0.1:8555/cam1"
+video = "videos/pedestrians.mp4"
+detect_fps = 2
+width = 640
+height = 360
+
+[[cameras]]
+id = "cam2"
+uri = "rtsp://127.0.0.1:8556/cam2"
+video = "videos/town_center_clip.mp4"
+detect_fps = 2
+width = 640
+height = 360
+
+[[cameras]]
+id = "cam3"
+uri = "rtsp://127.0.0.1:8557/cam3"
+video = "videos/walking.mp4"
+detect_fps = 2
+width = 640
+height = 360
