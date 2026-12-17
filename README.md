@@ -72,6 +72,7 @@ configuration page.
 | 1, 2, and 4 pipelines at 5 fps on one Coral | Pass. 100% inferred; 4-pipeline median 18.4 ms, p95 35.7 ms, RSS 207.8 MiB |
 | CPU backend, 1, 2, and 4 pipelines at 5 fps | 100% at 1 and 2; about 62.5% at 4. 4-pipeline median 318.3 ms |
 | Two RTSP cameras for one hour | Pass. 7195 and 7183 frames at 2 fps; no restarts or errors |
+| Four RTSP cameras for one hour | Pass. 7196, 7184, 7198, and 7198 frames at 2 fps; RSS 327.9 to 351.8 MiB; no restarts or errors |
 
 Full method and tables are in the
 [Coral benchmark notes](docs/spikes/0001-shared-inference-on-usb-coral.md).

@@ -113,6 +113,14 @@ Spike 0001 ran on 2026-12-12 with the patched EdgeTPU subplugin
   21.2%. There were no restarts or errors; both pipelines stopped cleanly on
   SIGINT. The log is summarized in
   [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md#sustained-two-camera-run-2026-12-12).
+- Four RTSP cameras then ran through the Pharus daemon for 3604 s on the USB
+  Coral at 2 fps each. The four cameras saved 7196, 7184, 7198, and 7198 frames
+  (about 1.99 fps each). Process RSS stayed at 327.9 to 351.8 MiB with no
+  upward trend and CPU averaged 41.7%. There were no restarts, errors, or
+  dropped events; all four pipelines stopped cleanly on SIGINT. The run used
+  `config/pharus.coral-rtsp-soak4.example.toml` and `scripts/soak-sample`, and
+  is summarized in
+  [Spike 0001](../spikes/0001-shared-inference-on-usb-coral.md#sustained-four-camera-run-2026-12-17).
 
 ### Ownership rules
 
